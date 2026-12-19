@@ -731,7 +731,8 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
             k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg,
             tree_on ? d_tree_rope_pos : nullptr,
             cur_mrope_pos,
-            cur_mrope_pos ? 0 : cur_mrope_delta);
+            cur_mrope_pos ? 0 : cur_mrope_delta,
+            is_multi_slot ? d_batch_mrope_delta : nullptr);
 
         if (overlap_idx_full || overlap_idx_post) {
             CUDA_CHECK(cudaStreamWaitEvent(stream, ev_idx_done, 0));

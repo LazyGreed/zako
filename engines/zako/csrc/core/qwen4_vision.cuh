@@ -323,6 +323,114 @@ inline bool build_qwen4_multimodal_plan(
     return true;
 }
 
+// Synthetic 64-bit cache-key token IDs for <|image_pad|> positions:
+// Bit 62 set, bit 63 clear => positive int64_t in [2^62, 2^63 - 1],
+// completely disjoint from Qwen4 vocab [0..248319].
+static constexpr int64_t QWEN4_VIS_CACHE_KEY_TAG = (1LL << 62);
+
+inline void hash_zkvi_image_128(
+    const ZkviPayload& payload,
+    uint32_t img_idx,
+    uint32_t patch_offset,
+    uint64_t& out_h0,
+    uint64_t& out_h1
+) {
+    const auto& g = payload.grids[img_idx];
+    uint64_t h0 = 14695981039346656037ULL ^ (static_cast<uint64_t>(img_idx) * 0x9e3779b97f4a7c15ULL);
+    uint64_t h1 = 0x243f6a8885a308d3ULL ^ (static_cast<uint64_t>(g.grid_h) << 32) ^ static_cast<uint64_t>(g.grid_w);
+    auto mix64 = [&](uint64_t v) {
+        h0 ^= v;
+        h0 *= 1099511628211ULL;
+        h1 ^= v + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2);
+        h1 *= 0xbf58476d1ce4e5b9ULL;
+    };
+    mix64((static_cast<uint64_t>(g.grid_h) << 32) | static_cast<uint64_t>(g.grid_w));
+    mix64((static_cast<uint64_t>(g.n_patches) << 32) | static_cast<uint64_t>(g.n_soft_tokens));
+    const size_t coord_base = static_cast<size_t>(patch_offset) * 2;
+    const size_t coord_end = std::min(payload.coords.size(), coord_base + static_cast<size_t>(g.n_patches) * 2);
+    for (size_t i = coord_base; i + 1 < coord_end; i += 2) {
+        uint64_t c = (static_cast<uint64_t>(static_cast<uint32_t>(payload.coords[i])) << 32) |
+                     static_cast<uint64_t>(static_cast<uint32_t>(payload.coords[i + 1]));
+        mix64(c);
+    }
+    const size_t p_base = static_cast<size_t>(patch_offset) * static_cast<size_t>(payload.patch_dim);
+    const size_t p_len = static_cast<size_t>(g.n_patches) * static_cast<size_t>(payload.patch_dim);
+    const size_t p_end = std::min(payload.patches_f32.size(), p_base + p_len);
+    size_t i = p_base;
+    for (; i + 1 < p_end; i += 2) {
+        uint32_t u0 = 0, u1 = 0;
+        float f0 = payload.patches_f32[i];
+        float f1 = payload.patches_f32[i + 1];
+        if (f0 == 0.0f) f0 = 0.0f;
+        if (f1 == 0.0f) f1 = 0.0f;
+        std::memcpy(&u0, &f0, sizeof(uint32_t));
+        std::memcpy(&u1, &f1, sizeof(uint32_t));
+        mix64((static_cast<uint64_t>(u0) << 32) | static_cast<uint64_t>(u1));
+    }
+    if (i < p_end) {
+        uint32_t u0 = 0;
+        float f0 = payload.patches_f32[i];
+        if (f0 == 0.0f) f0 = 0.0f;
+        std::memcpy(&u0, &f0, sizeof(uint32_t));
+        mix64(static_cast<uint64_t>(u0));
+    }
+    out_h0 = h0;
+    out_h1 = h1;
+}
+
+inline bool build_qwen4_cache_key_ids(
+    const std::vector<int64_t>& prompt_ids,
+    const ZkviPayload& payload,
+    std::vector<int64_t>& out_cache_key_ids,
+    int& out_last_image_end,
+    std::string* err = nullptr
+) {
+    out_cache_key_ids = prompt_ids;
+    out_last_image_end = 0;
+    const size_t n = prompt_ids.size();
+    size_t img_idx = 0;
+    uint32_t patch_offset = 0;
+    size_t i = 0;
+    while (i < n) {
+        if (prompt_ids[i] == QWEN4_IMAGE_TOKEN_ID) {
+            if (img_idx >= payload.grids.size()) {
+                if (err) *err = "more image token runs in prompt than images in ZKVI";
+                return false;
+            }
+            const auto& g = payload.grids[img_idx];
+            const size_t expected = static_cast<size_t>(g.n_soft_tokens);
+            if (i + expected > n) {
+                if (err) *err = "image soft token count mismatch";
+                return false;
+            }
+            uint64_t h0 = 0, h1 = 0;
+            hash_zkvi_image_128(payload, static_cast<uint32_t>(img_idx), patch_offset, h0, h1);
+            for (size_t k = 0; k < expected; ++k) {
+                if (prompt_ids[i + k] != QWEN4_IMAGE_TOKEN_ID) {
+                    if (err) *err = "non-contiguous image_pad token run";
+                    return false;
+                }
+                uint64_t z = h0 ^ (h1 * 0x9e3779b97f4a7c15ULL + static_cast<uint64_t>(k) * 0xbf58476d1ce4e5b9ULL);
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                z = z ^ (z >> 31);
+                out_cache_key_ids[i + k] = QWEN4_VIS_CACHE_KEY_TAG | static_cast<int64_t>(z & ((1ULL << 62) - 1ULL));
+            }
+            patch_offset += g.n_patches;
+            img_idx++;
+            i += expected;
+            out_last_image_end = static_cast<int>(i);
+        } else {
+            i += 1;
+        }
+    }
+    if (img_idx != payload.grids.size()) {
+        if (err) *err = "unused images in ZKVI payload";
+        return false;
+    }
+    return true;
+}
+
 #ifdef __CUDACC__
 
 // ============================================================================

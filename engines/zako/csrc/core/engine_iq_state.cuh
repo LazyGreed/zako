@@ -740,7 +740,8 @@ struct Qwen4IQEngine {
     void*          h_gdn_state_bf16_mapped[30]{};
     float*         d_gdn_conv_state_all[30]{};
     int*           d_batch_slots    = nullptr; // [256] per-token slot id
-    int*           d_batch_pos      = nullptr; // [256] per-token pos
+    int*           d_batch_pos         = nullptr; // [256] per-token pos
+    int*           d_batch_mrope_delta = nullptr; // [256] per-token M-RoPE decode delta
     int*           d_batch_kv_base  = nullptr; // [256] per-token kv_base
     int*           d_batch_slot_ids = nullptr; // [MAX_BATCH_SLOTS] unique slot ids for B_slots
     int*           d_batch_n_acc    = nullptr; // [MAX_BATCH_SLOTS] accepted counts per slot for batched verify commit
@@ -762,7 +763,7 @@ struct Qwen4IQEngine {
     __nv_bfloat16* h_embed_hyper_pf_alt = nullptr; // Wave 113: double-buffered prefill embed (8 MiB)
     __nv_bfloat16* h_df_anchor_emb   = nullptr; // [2048] pinned (4 KB)
     __nv_bfloat16* d_df_mask7        = nullptr; // [7, 2048] VRAM (28 KB)
-    struct PinnedStepIO { StepIn in; StepIn batch_in[MAX_BATCH_SLOTS]; StepOut out; int64_t draft_blk[256]; int64_t verify_ids[256]; float df_probs[8]; int64_t df_q_ids[7 * 16]; float df_q_probs[7 * 16]; float lm_top32_v[256 * 32]; int32_t lm_top32_i[256 * 32]; int64_t batch_toks[MAX_BATCH_SLOTS]; int batch_slots[MAX_BATCH_SLOTS]; int batch_pos[MAX_BATCH_SLOTS]; int batch_kv_base[MAX_BATCH_SLOTS]; int64_t batch_out_ids[MAX_BATCH_SLOTS]; int batch_flat_slots[256]; int batch_flat_pos[256]; int batch_flat_kv_base[256]; int batch_slot_ids[MAX_BATCH_SLOTS]; int batch_n_acc[MAX_BATCH_SLOTS]; int df_commit_src_rows[256]; int df_commit_lanes[256]; int df_commit_pos[256]; };
+    struct PinnedStepIO { StepIn in; StepIn batch_in[MAX_BATCH_SLOTS]; StepOut out; int64_t draft_blk[256]; int64_t verify_ids[256]; float df_probs[8]; int64_t df_q_ids[7 * 16]; float df_q_probs[7 * 16]; float lm_top32_v[256 * 32]; int32_t lm_top32_i[256 * 32]; int64_t batch_toks[MAX_BATCH_SLOTS]; int batch_slots[MAX_BATCH_SLOTS]; int batch_pos[MAX_BATCH_SLOTS]; int batch_kv_base[MAX_BATCH_SLOTS]; int batch_mrope_delta[MAX_BATCH_SLOTS]; int64_t batch_out_ids[MAX_BATCH_SLOTS]; int batch_flat_slots[256]; int batch_flat_pos[256]; int batch_flat_kv_base[256]; int batch_flat_mrope_delta[256]; int batch_slot_ids[MAX_BATCH_SLOTS]; int batch_n_acc[MAX_BATCH_SLOTS]; int df_commit_src_rows[256]; int df_commit_lanes[256]; int df_commit_pos[256]; };
     float*   d_lm_top32_v = nullptr;
     int*     d_lm_top32_i = nullptr;
     PinnedStepIO* h_io = nullptr;
@@ -1045,27 +1046,42 @@ struct Qwen4IQEngine {
     int                           cur_mrope_delta        = 0;
     int                           slot_mrope_delta[MAX_BATCH_SLOTS] = {};
 
-    bool prepare_vision_buffers(
+    bool prepare_vision_plan_cpu(
         const std::string& vis_shm,
         const std::vector<int64_t>& prompt_ids,
-        __nv_bfloat16** out_emb,
-        int32_t** out_map,
-        int3** out_mrope,
-        int* out_delta,
+        q4vis::ZkviPayload& out_payload,
+        std::vector<std::array<int32_t, 3>>& out_mrope_pos,
+        std::vector<int32_t>& out_vis_map,
+        std::vector<int64_t>& out_cache_key_ids,
+        int& out_delta,
+        int& out_last_image_end,
         std::string* err = nullptr
     ) {
         if (!vision_enc.loaded) {
             if (err) *err = "vision_not_loaded";
             return false;
         }
-        q4vis::ZkviPayload payload;
-        if (!q4vis::read_zkvi_shm(vis_shm, payload, err)) return false;
-        std::vector<std::array<int32_t, 3>> mrope_pos;
-        std::vector<int32_t> vis_map;
+        if (!q4vis::read_zkvi_shm(vis_shm, out_payload, err)) return false;
         int32_t delta = 0;
-        if (!q4vis::build_qwen4_multimodal_plan(prompt_ids, payload.grids, mrope_pos, vis_map, delta, err)) {
+        if (!q4vis::build_qwen4_multimodal_plan(prompt_ids, out_payload.grids, out_mrope_pos, out_vis_map, delta, err)) {
             return false;
         }
+        if (!q4vis::build_qwen4_cache_key_ids(prompt_ids, out_payload, out_cache_key_ids, out_last_image_end, err)) {
+            return false;
+        }
+        out_delta = delta;
+        return true;
+    }
+
+    bool upload_and_encode_vision(
+        const q4vis::ZkviPayload& payload,
+        const std::vector<std::array<int32_t, 3>>& mrope_pos,
+        const std::vector<int32_t>& vis_map,
+        __nv_bfloat16** out_emb,
+        int32_t** out_map,
+        int3** out_mrope,
+        std::string* err = nullptr
+    ) {
         __nv_bfloat16* d_emb = nullptr;
         int n_soft = 0;
         if (!vision_enc.encode(payload, cublas_h, stream, &d_emb, &n_soft)) {
@@ -1074,7 +1090,7 @@ struct Qwen4IQEngine {
         }
         int32_t* d_map = nullptr;
         int3* d_mrope = nullptr;
-        const size_t n = prompt_ids.size();
+        const size_t n = mrope_pos.size();
         if (cudaMalloc(&d_map, n * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc(&d_mrope, n * sizeof(int3)) != cudaSuccess) {
             if (d_emb) cudaFree(d_emb);
@@ -1091,6 +1107,29 @@ struct Qwen4IQEngine {
         *out_emb = d_emb;
         *out_map = d_map;
         *out_mrope = d_mrope;
+        return true;
+    }
+
+    bool prepare_vision_buffers(
+        const std::string& vis_shm,
+        const std::vector<int64_t>& prompt_ids,
+        __nv_bfloat16** out_emb,
+        int32_t** out_map,
+        int3** out_mrope,
+        int* out_delta,
+        std::string* err = nullptr
+    ) {
+        q4vis::ZkviPayload payload;
+        std::vector<std::array<int32_t, 3>> mrope_pos;
+        std::vector<int32_t> vis_map;
+        std::vector<int64_t> cache_key_ids;
+        int delta = 0, last_img_end = 0;
+        if (!prepare_vision_plan_cpu(vis_shm, prompt_ids, payload, mrope_pos, vis_map, cache_key_ids, delta, last_img_end, err)) {
+            return false;
+        }
+        if (!upload_and_encode_vision(payload, mrope_pos, vis_map, out_emb, out_map, out_mrope, err)) {
+            return false;
+        }
         *out_delta = delta;
         return true;
     }
@@ -1442,7 +1481,7 @@ struct Qwen4IQEngine {
     template <typename EmitFn>
     void flush_radix_telemetry_stdout(EmitFn&& emit);
     bool qsa_prefill_sparse(int tokens) const;
-    bool prefill_slot_chunk(int slot, const std::vector<int64_t>& prompt_ids, int off, int B, bool is_last, bool populate_dflash, int64_t* out_first_tok, int matched_idx = -1);
+    bool prefill_slot_chunk(int slot, const std::vector<int64_t>& prompt_ids, int off, int B, bool is_last, bool populate_dflash, int64_t* out_first_tok, int matched_idx = -1, const std::vector<int64_t>* cache_key_ids = nullptr);
     int64_t prefill_slot(int slot, const std::vector<int64_t>& prompt_ids, int& out_pos, double& pf_sec, bool populate_dflash = false);
     bool can_use_batch_cudagraph(int B, bool topk32) const;
     void clear_batch_decode_graphs();

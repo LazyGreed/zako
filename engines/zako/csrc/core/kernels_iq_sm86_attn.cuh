@@ -531,14 +531,16 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     half* const* __restrict__ d_vs_page_ptrs = nullptr,
     const int* __restrict__ d_batch_rope_pos = nullptr,
     const int3* __restrict__ d_mrope_pos = nullptr,
-    int mrope_delta = 0
+    int mrope_delta = 0,
+    const int* __restrict__ d_batch_mrope_delta = nullptr
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
     int d = threadIdx.x;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
     int pos = (d_batch_pos != nullptr) ? d_batch_pos[b] : (base_pos + b);
-    int rope_pos = ((d_batch_rope_pos != nullptr) ? d_batch_rope_pos[b] : pos) + mrope_delta;
+    int delta = (d_batch_mrope_delta != nullptr) ? d_batch_mrope_delta[b] : mrope_delta;
+    int rope_pos = ((d_batch_rope_pos != nullptr) ? d_batch_rope_pos[b] : pos) + delta;
     int kv_pos;
     int phys_pg = -1;
     const bool use_page_ptrs = (d_kv_page_table != nullptr && d_k_page_ptrs != nullptr);

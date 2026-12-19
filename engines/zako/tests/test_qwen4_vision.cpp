@@ -71,9 +71,46 @@ static void test_zkvi_roundtrip_bf16() {
     assert(!q4vis::read_zkvi_shm("../etc/passwd", p, &err, "/tmp"));
 }
 
+static void test_vision_cache_key_ids() {
+    auto make_payload = [](float fill, float tweak) {
+        q4vis::ZkviPayload p;
+        p.n_images = 1;
+        p.total_patches = 8;
+        p.patch_dim = q4vis::Q4VIS_PATCH_DIM;
+        p.flags = 0;
+        p.grids = {{2, 4, 8, 2}};
+        p.coords.resize(16, 0);
+        p.patches_f32.assign(8 * q4vis::Q4VIS_PATCH_DIM, fill);
+        p.patches_f32[17] = tweak;
+        return p;
+    };
+    const int64_t IMG = q4vis::QWEN4_IMAGE_TOKEN_ID;
+    std::vector<int64_t> prompt = {10, 20, IMG, IMG, 30, 40};
+    auto p1a = make_payload(0.25f, 0.5f);
+    auto p1b = make_payload(0.25f, 0.5f);
+    auto p2  = make_payload(0.25f, 0.75f);
+
+    std::vector<int64_t> k1a, k1b, k2;
+    int end1a = -1, end1b = -1, end2 = -1;
+    std::string err;
+    assert(q4vis::build_qwen4_cache_key_ids(prompt, p1a, k1a, end1a, &err));
+    assert(q4vis::build_qwen4_cache_key_ids(prompt, p1b, k1b, end1b, &err));
+    assert(q4vis::build_qwen4_cache_key_ids(prompt, p2,  k2,  end2,  &err));
+
+    assert(end1a == 4 && end1b == 4 && end2 == 4);
+    assert(k1a == k1b);
+    assert(k1a[0] == 10 && k1a[1] == 20 && k1a[4] == 30 && k1a[5] == 40);
+    assert(k1a[2] >= q4vis::QWEN4_VIS_CACHE_KEY_TAG);
+    assert(k1a[3] >= q4vis::QWEN4_VIS_CACHE_KEY_TAG);
+    assert(k1a[2] != k1a[3]);
+    assert(k1a[2] != k2[2]);
+    assert(k1a[3] != k2[3]);
+}
+
 int main() {
     test_mrope_plan_text_and_vision();
     test_zkvi_roundtrip_bf16();
+    test_vision_cache_key_ids();
     printf("[test_qwen4_vision] ALL PASSED\n");
     return 0;
 }

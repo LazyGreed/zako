@@ -728,6 +728,8 @@ int main(int argc, char** argv) {
             int32_t* d_vis_map = nullptr;
             int3* d_mrope_pos = nullptr;
             int mrope_delta = 0;
+            int last_image_end = 0;
+            std::vector<int64_t> cache_key_ids;
             void free_vision() {
                 if (d_vis_emb)   { cudaFree(d_vis_emb);   d_vis_emb = nullptr; }
                 if (d_vis_map)   { cudaFree(d_vis_map);   d_vis_map = nullptr; }
@@ -1258,12 +1260,15 @@ int main(int argc, char** argv) {
                 next_r.pop_df = allow_batch_dflash;
                 if (free_sl >= 0 && free_sl < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_mrope_delta[free_sl] = 0;
 
+                q4vis::ZkviPayload vis_payload;
+                std::vector<std::array<int32_t, 3>> vis_mrope_pos;
+                std::vector<int32_t> vis_map;
                 if (!next_r.vis_shm.empty()) {
                     std::string vis_err;
-                    if (!eng.prepare_vision_buffers(
+                    if (!eng.prepare_vision_plan_cpu(
                             next_r.vis_shm, next_r.prompt,
-                            &next_r.d_vis_emb, &next_r.d_vis_map, &next_r.d_mrope_pos,
-                            &next_r.mrope_delta, &vis_err)) {
+                            vis_payload, vis_mrope_pos, vis_map, next_r.cache_key_ids,
+                            next_r.mrope_delta, next_r.last_image_end, &vis_err)) {
                         if (ipc_any) ipc_error(next_r.id, std::string("vision_error: ") + vis_err);
                         else proto_writer.push(fmt_proto("ERR %s vision_error %s\n", next_r.id.c_str(), vis_err.c_str()));
                         eng.slot_scheduler.release_slot(free_sl);
@@ -1272,14 +1277,15 @@ int main(int argc, char** argv) {
                     if (free_sl >= 0 && free_sl < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_mrope_delta[free_sl] = next_r.mrope_delta;
                 }
 
+                const std::vector<int64_t>& lookup_keys = next_r.cache_key_ids.empty() ? next_r.prompt : next_r.cache_key_ids;
                 auto t_admit0 = std::chrono::high_resolution_clock::now();
                 bool exact_hit_done = false;
                 bool radix_restored = false;
-                if (next_r.vis_shm.empty() && eng.use_prefix_cache && eng.d_kv_page_table != nullptr) {
+                if (eng.use_prefix_cache && eng.d_kv_page_table != nullptr) {
                     int radix_toks = 0;
                     bool radix_has_next = false;
                     int64_t radix_next = 0;
-                    if (eng.restore_slot_radix_prefix(free_sl, next_r.prompt, radix_toks, &radix_has_next, &radix_next) && radix_toks > 0) {
+                    if (eng.restore_slot_radix_prefix(free_sl, lookup_keys, radix_toks, &radix_has_next, &radix_next) && radix_toks > 0) {
                         eng.prefix_cache_hits++;
                         next_r.pf_off = radix_toks;
                         next_r.cached_tokens = radix_toks;
@@ -1295,8 +1301,8 @@ int main(int argc, char** argv) {
                         radix_restored = true;
                     }
                 }
-                int matched_idx = (next_r.vis_shm.empty() && !radix_restored && eng.use_prefix_cache && eng.d_kv_page_table == nullptr)
-                    ? eng.find_best_prefix_cache(next_r.prompt, Qwen4IQEngine::PrefixLayout::BatchSlot) : -1;
+                int matched_idx = (!radix_restored && eng.use_prefix_cache && eng.d_kv_page_table == nullptr)
+                    ? eng.find_best_prefix_cache(lookup_keys, Qwen4IQEngine::PrefixLayout::BatchSlot) : -1;
                 if (radix_restored) {
                     // Zero-copy Radix KV pages + boundary GDN checkpoint already attached!
                 } else if (matched_idx >= 0) {
@@ -1315,7 +1321,7 @@ int main(int argc, char** argv) {
                         next_r.matched_prefix_idx = matched_idx;
                         next_r.pf_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_admit0).count();
                         if (P == N && cached_has_next) {
-                            eng.register_slot_prefix_pages(free_sl, next_r.prompt);
+                            eng.register_slot_prefix_pages(free_sl, lookup_keys);
                             next_r.pos = N;
                             next_r.cur_tok = cached_next;
                             exact_hit_done = true;
@@ -1331,6 +1337,20 @@ int main(int argc, char** argv) {
                     eng.prefix_cache_misses++;
                     next_r.pf_off = 0;
                     next_r.matched_prefix_idx = -1;
+                }
+
+                // Only run the 27L ViT encoder when uncached prefix still overlaps at least one image token!
+                if (!next_r.vis_shm.empty() && next_r.pf_off < next_r.last_image_end) {
+                    std::string vis_err;
+                    if (!eng.upload_and_encode_vision(
+                            vis_payload, vis_mrope_pos, vis_map,
+                            &next_r.d_vis_emb, &next_r.d_vis_map, &next_r.d_mrope_pos, &vis_err)) {
+                        if (ipc_any) ipc_error(next_r.id, std::string("vision_error: ") + vis_err);
+                        else proto_writer.push(fmt_proto("ERR %s vision_error %s\n", next_r.id.c_str(), vis_err.c_str()));
+                        eng.release_slot_kv_pages(free_sl);
+                        eng.slot_scheduler.release_slot(free_sl);
+                        continue;
+                    }
                 }
 
                 // reset_slot (also used by radix restore) clears the previous reservation.
@@ -1425,12 +1445,14 @@ int main(int argc, char** argv) {
                     eng.d_active_vis_emb = pr.d_vis_emb;
                     eng.d_active_vis_map = pr.d_vis_map;
                     eng.d_active_mrope_pos = pr.d_mrope_pos;
-                    eng.cur_mrope_delta = 0;
+                    eng.cur_mrope_delta = (pr.d_mrope_pos == nullptr) ? pr.mrope_delta : 0;
                     bool pf_ok = eng.prefill_slot_chunk(
-                        pr.slot, pr.prompt, pr.pf_off, B, is_last, do_df, &first_tok, pr.matched_prefix_idx);
+                        pr.slot, pr.prompt, pr.pf_off, B, is_last, do_df, &first_tok, pr.matched_prefix_idx,
+                        pr.cache_key_ids.empty() ? nullptr : &pr.cache_key_ids);
                     eng.d_active_vis_emb = nullptr;
                     eng.d_active_vis_map = nullptr;
                     eng.d_active_mrope_pos = nullptr;
+                    eng.cur_mrope_delta = 0;
                     pr.pf_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_pf0).count();
                     pf_budget -= B;
                     if (cancelled(pr)) {

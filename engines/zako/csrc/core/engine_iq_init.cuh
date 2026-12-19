@@ -173,6 +173,8 @@ inline void Qwen4IQEngine::init(
     CUDA_CHECK(cudaHostGetDevicePointer(&d_cold_dst_idx, h_cold_dst_idx, 0));
     vram_alloc(&d_batch_slots, 256 * sizeof(int), "d_batch_slots");
     vram_alloc(&d_batch_pos, 256 * sizeof(int), "d_batch_pos");
+    vram_alloc(&d_batch_mrope_delta, 256 * sizeof(int), "d_batch_mrope_delta");
+    CUDA_CHECK(cudaMemset(d_batch_mrope_delta, 0, 256 * sizeof(int)));
     vram_alloc(&d_batch_kv_base, 256 * sizeof(int), "d_batch_kv_base");
     vram_alloc(&d_batch_slot_ids, MAX_BATCH_SLOTS * sizeof(int), "d_batch_slot_ids");
     vram_alloc(&d_batch_n_acc, MAX_BATCH_SLOTS * sizeof(int), "d_batch_n_acc");
