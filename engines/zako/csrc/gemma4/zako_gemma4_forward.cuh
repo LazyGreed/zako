@@ -8,12 +8,20 @@ inline bool gemma4_batch_invariant_enabled() {
     return enabled;
 }
 
-inline bool gemma4_moe_tc_enabled() {
-    static const bool enabled = []() {
+// Empirically tuned on GB10 sm_121a: at B=16 decode (cnt ~ 1..2/expert), scalar cp.async
+// (154.5 tok/s) beats m16n8k16 TC (139.6 tok/s) due to 256B coalesced K-reads and zero N-padding.
+// Route TC to B >= 32 (prefill/large-batch where cnt fills N=8); ZAKO_GEMMA4_MOE_TC=2 forces B>=8, =0 disables.
+inline bool gemma4_moe_tc_enabled_for_batch(int B) {
+    static const int mode = []() {
         const char* e = std::getenv("ZAKO_GEMMA4_MOE_TC");
-        return !(e && std::string(e) == "0");
+        if (!e) return 1;
+        if (std::string(e) == "0") return 0;
+        if (std::string(e) == "2") return 2;
+        return 1;
     }();
-    return enabled;
+    if (mode == 0) return false;
+    if (mode == 2) return B >= 8;
+    return B >= 32;
 }
 
 
@@ -754,7 +762,7 @@ inline void Gemma4Engine::forward_device(
                 moe_bucket_tokens_kernel<<<1, 256, 0, stream>>>(
                     d_topk_ids, d_exp_counts, d_exp_offsets, d_exp_slots, d_exp_inv_slots,
                     total_pairs, cfg.num_experts);
-                if (gemma4_moe_tc_enabled() && (cfg.moe_intermediate_size % 16 == 0) && (D % 16 == 0)) {
+                if (gemma4_moe_tc_enabled_for_batch(B) && (cfg.moe_intermediate_size % 16 == 0) && (D % 16 == 0)) {
                     constexpr int kTcWarps = 4;
                     dim3 g_gu((cfg.moe_intermediate_size + kTcWarps * 16 - 1) / (kTcWarps * 16), cfg.num_experts);
                     moe_nvfp4_grouped_gate_up_geglu_tc_kernel<<<g_gu, kTcWarps * 32, 0, stream>>>(
@@ -1594,7 +1602,7 @@ inline void launch_decode_batch_slots_kernels(
                 moe_bucket_tokens_kernel<<<1, 256, 0, eng.stream>>>(
                     eng.d_topk_ids, eng.d_exp_counts, eng.d_exp_offsets, eng.d_exp_slots, eng.d_exp_inv_slots,
                     total_pairs, eng.cfg.num_experts);
-                if (gemma4_moe_tc_enabled() && (eng.cfg.moe_intermediate_size % 16 == 0) && (D % 16 == 0)) {
+                if (gemma4_moe_tc_enabled_for_batch(B) && (eng.cfg.moe_intermediate_size % 16 == 0) && (D % 16 == 0)) {
                     constexpr int kTcWarps = 4;
                     dim3 g_gu((eng.cfg.moe_intermediate_size + kTcWarps * 16 - 1) / (kTcWarps * 16), eng.cfg.num_experts);
                     moe_nvfp4_grouped_gate_up_geglu_tc_kernel<<<g_gu, kTcWarps * 32, 0, eng.stream>>>(
