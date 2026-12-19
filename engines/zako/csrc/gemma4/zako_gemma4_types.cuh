@@ -53,6 +53,8 @@
         }                                                                                \
     } while (0)
 
+namespace zako_ipc { class ZkipUdsClient; }
+
 namespace gemma4 {
 
 static inline float bf16_bits_to_f32(uint16_t bits) {
@@ -758,7 +760,7 @@ public:
     static zako_grammar::GrammarMode parse_grammar_mode_str(const std::string& s);
     static void parse_csv_strings(const std::string& csv, std::vector<std::string>& out);
     static bool parse_i32_csv_local(const std::string& csv, std::vector<int32_t>& out);
-    int run_serve_batch(const SamplingParams& default_sp);
+    int run_serve_batch(const SamplingParams& default_sp, zako_ipc::ZkipUdsClient* uds_client = nullptr);
 };
 
 } // namespace gemma4

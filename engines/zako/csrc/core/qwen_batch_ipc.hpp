@@ -6,6 +6,7 @@
 #include <csignal>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 
 namespace zako_ipc {
 
@@ -127,6 +128,129 @@ public:
     ~BatchBridge() {
         stop();
         for (auto& p : peers) if (p.reader.joinable()) p.reader.join();
+    }
+};
+
+
+// Single-socket req_id-multiplexed UDS bridge for continuous batching (max_slots > 1).
+// Does not set CAP_NATIVE_BATCH so zako-worker multiplexes up to max_slots in-flight requests
+// over one socket, routing frames by wire req_id.
+class MuxBatchBridge {
+    ZkipUdsServer server;
+    ZkipUdsClient client;
+    std::thread reader;
+    std::mutex mutex;
+    std::unordered_map<std::string, uint64_t> active;
+    std::unordered_map<uint64_t, std::string> by_wire;
+    std::atomic<bool> stopped{false};
+
+    void stop() {
+        if (!stopped.exchange(true)) {
+            if (client.is_open()) ::shutdown(client.fd(), SHUT_RDWR);
+        }
+    }
+
+    template<class Send>
+    void emit(const std::string& id, bool terminal, Send send) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = active.find(id);
+        if (it == active.end() || stopped.load()) return;
+        const uint64_t wire_id = it->second;
+        if (!send(client, wire_id)) stop();
+        if (terminal) {
+            by_wire.erase(wire_id);
+            active.erase(it);
+        }
+    }
+
+    template<class Add, class Cancel>
+    void read_requests(Add add, Cancel cancel) {
+        ZkipHeader h{};
+        std::vector<uint8_t> payload;
+        uint64_t generation = 0;
+        while (!stopped.load() && poll_readable(client.fd(), -1) && client.recv_frame(h, payload)) {
+            auto op = static_cast<Opcode>(h.msg_type);
+            if (op == Opcode::QUIT) break;
+            std::unique_lock<std::mutex> lock(mutex);
+            if (op == Opcode::PING) {
+                if (!client.send_pong(h.req_id, payload.data(), h.payload_len)) break;
+            } else if (op == Opcode::CANCEL) {
+                if (h.req_id == 0) {
+                    std::vector<std::string> ids;
+                    ids.reserve(active.size());
+                    for (const auto& kv : active) ids.push_back(kv.first);
+                    lock.unlock();
+                    for (const auto& id : ids) cancel(id);
+                } else {
+                    auto it = by_wire.find(h.req_id);
+                    if (it != by_wire.end()) {
+                        auto id = it->second;
+                        lock.unlock();
+                        cancel(id);
+                    }
+                }
+            } else if (op != Opcode::ADD) {
+                if (!client.send_err(h.req_id, 1, "unsupported_opcode")) break;
+            } else if (by_wire.find(h.req_id) != by_wire.end()) {
+                if (!client.send_err(h.req_id, 5, "busy")) break;
+            } else {
+                ZkipAddReq req;
+                if (!decode_add_payload(payload.data(), payload.size(), req) || req.prompt_ids.empty()) {
+                    if (!client.send_err(h.req_id, 2, "bad_add_payload")) break;
+                    continue;
+                }
+                if (req.hdr.mode_id || req.hdr.grammar_mode || !req.vis_shm.empty() ||
+                    !req.schema_keys.empty() || (h.flags & (FLAG_HAS_GRAMMAR | FLAG_HAS_VIS_SHM))) {
+                    if (!client.send_err(h.req_id, 3, "unsupported_batch_options")) break;
+                    continue;
+                }
+                auto id = "m:" + std::to_string(++generation);
+                active.emplace(id, h.req_id);
+                by_wire.emplace(h.req_id, id);
+                lock.unlock();
+                add(id, h.flags, req);
+            }
+        }
+    }
+
+public:
+    template<class Add, class Cancel, class Quit>
+    bool start(const std::string& path, uint32_t max_slots, uint32_t ctx, uint32_t caps,
+               Add add, Cancel cancel, Quit quit) {
+        std::signal(SIGPIPE, SIG_IGN);
+        if (!server.listen_path(path)) return false;
+        pollfd fds[] = {{server.fd(), POLLIN, 0}};
+        if (::poll(fds, 1, 30000) <= 0 || !(fds[0].revents & POLLIN) ||
+            !server.accept_client(client)) return false;
+        const timeval timeout{5, 0};
+        if (::setsockopt(client.fd(), SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
+            ::setsockopt(client.fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+            !client.send_ready(0, max_slots, ctx, caps)) return false;
+        reader = std::thread([this, add, cancel, quit]() {
+            read_requests(add, cancel);
+            stop();
+            quit();
+        });
+        return true;
+    }
+
+    void token(const std::string& id, uint32_t tok, bool thinking) {
+        emit(id, false, [&](auto& c, uint64_t wire) {
+            return c.send_tok(wire, thinking ? FLAG_IN_THINK : 0, &tok, 1);
+        });
+    }
+    void done(const std::string& id, int count, int cached, double pf, double dec, double avg, bool cancelled = false) {
+        ZkipDone stats{uint32_t(count), uint32_t(cached), float(pf), float(dec), float(avg)};
+        emit(id, true, [&](auto& c, uint64_t wire) {
+            return c.send_done(wire, cancelled ? FLAG_CANCELLED : 0, stats);
+        });
+    }
+    void error(const std::string& id, const std::string& message) {
+        emit(id, true, [&](auto& c, uint64_t wire) { return c.send_err(wire, 4, message); });
+    }
+    ~MuxBatchBridge() {
+        stop();
+        if (reader.joinable()) reader.join();
     }
 };
 

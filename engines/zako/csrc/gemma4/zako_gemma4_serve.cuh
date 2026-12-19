@@ -1,6 +1,12 @@
 #pragma once
 
 #include "zako_gemma4_types.cuh"
+#include "../include/zako_ipc_uds.hpp"
+#include <atomic>
+#include <condition_variable>
+#include <csignal>
+#include <mutex>
+#include <thread>
 
 namespace gemma4 {
 
@@ -85,7 +91,7 @@ inline bool Gemma4Engine::parse_i32_csv_local(const std::string& csv, std::vecto
     return !out.empty();
 }
 
-inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
+inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_ipc::ZkipUdsClient* uds_client) {
     std::vector<int32_t> eos_ids = {cfg.eos_token_id, cfg.eot_token_id};
     const int slot_seq_cap = use_paged_global_kv
         ? max_seq
@@ -119,6 +125,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
     bool slot_grammars_inited = vocab_loaded;
 
     struct SlotRuntime {
+        uint64_t uds_req_id = 0;
         SamplingParams sp{};
         uint64_t rng = 42ULL;
         std::unordered_map<int32_t, int> token_counts;
@@ -188,6 +195,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
     batch_sampled_toks.reserve(static_cast<size_t>(total_kv_slots));
 
     struct PendingReq {
+        uint64_t uds_req_id = 0;
         std::string rid;
         int max_new = 64;
         std::vector<int32_t> prompt;
@@ -200,6 +208,30 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
         AudioShmPacket aud_pkt{};
     };
     std::deque<PendingReq> pending;
+    std::mutex uds_write_mu;
+    auto emit_err = [&](const std::string& rid, uint64_t req_id, uint16_t code, const char* msg) {
+        if (uds_client) {
+            std::lock_guard<std::mutex> lk(uds_write_mu);
+            uds_client->send_err(req_id, code, msg);
+        } else {
+            std::printf("ERR %s %s\n", rid.c_str(), msg);
+            std::fflush(stdout);
+        }
+    };
+    auto emit_tok = [&](int sid, int32_t tok) {
+        auto& s = slots[static_cast<size_t>(sid)];
+        auto& r = rt[static_cast<size_t>(sid)];
+        if (uds_client) {
+            const uint32_t tok_flags =
+                (r.in_think || tok == kGemma4StartChannelTok) ? zako_ipc::FLAG_IN_THINK : 0u;
+            const uint32_t tok_u32 = static_cast<uint32_t>(tok);
+            std::lock_guard<std::mutex> lk(uds_write_mu);
+            uds_client->send_tok(r.uds_req_id, tok_flags, &tok_u32, 1u);
+        } else {
+            std::printf("TOK %s %d\n", s.request_id.c_str(), tok);
+            std::fflush(stdout);
+        }
+    };
 
     struct VisCleanupGuard {
         std::vector<SlotRuntime>* rt_vec;
@@ -390,8 +422,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             const PendingReq& front = pending.front();
             const int prompt_len = static_cast<int>(front.prompt.size());
             if (prompt_len <= 0 || prompt_len >= slot_seq_cap) {
-                std::printf("ERR %s prompt_too_long\n", front.rid.c_str());
-                std::fflush(stdout);
+                emit_err(front.rid, front.uds_req_id, 3u, "prompt_too_long");
                 pending.pop_front();
                 continue;
             }
@@ -450,8 +481,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                         inc_needed = needed_pages;
                     }
                     if (avail_pages() < inc_needed) {
-                        std::printf("ERR %s kv_oom\n", front.rid.c_str());
-                        std::fflush(stdout);
+                        emit_err(front.rid, front.uds_req_id, 8u, "kv_oom");
                         pending.pop_front();
                         continue;
                     }
@@ -497,6 +527,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             }
 
             auto& r = rt[static_cast<size_t>(sid)];
+            r.uds_req_id = req.uds_req_id;
             r.sp = req.sp;
             r.sp.grammar_mode = gm;
             r.rng = req.sp.has_seed
@@ -547,28 +578,224 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
         double acc = (r.spec_rounds > 0)
             ? (static_cast<double>(r.spec_rounds + r.spec_accepted) / static_cast<double>(r.spec_rounds))
             : 1.0;
-        if (cancelled) {
-            std::printf("DONE %s %d %.2f %.2f %.3f cached_tokens=%d prefix_hit_ns=%lld cancelled=1\n",
-                        s.request_id.c_str(), s.generated_tokens, r.pf_tps, dec_tps, acc,
-                        s.cached_prefix_len, static_cast<long long>(r.prefix_hit_ns));
-        } else {
+        if (!cancelled) {
             std::fprintf(stderr,
                 "[zako-gemma4-batch] DONE rid=%s slot=%d n=%d cached=%d prefix_hit_ns=%lld pf=%.2f dec=%.2f acc=%.3f reason=%s\n",
                 s.request_id.c_str(), sid, s.generated_tokens, s.cached_prefix_len,
                 static_cast<long long>(r.prefix_hit_ns), r.pf_tps, dec_tps, acc, s.finish_reason.c_str());
-            std::printf("DONE %s %d %.2f %.2f %.3f cached_tokens=%d prefix_hit_ns=%lld\n",
-                        s.request_id.c_str(), s.generated_tokens, r.pf_tps, dec_tps, acc,
-                        s.cached_prefix_len, static_cast<long long>(r.prefix_hit_ns));
         }
-        std::fflush(stdout);
+        if (uds_client) {
+            zako_ipc::ZkipDone d{};
+            d.completion_tokens = static_cast<uint32_t>(std::max(0, s.generated_tokens));
+            d.cached_tokens     = static_cast<uint32_t>(std::max(0, s.cached_prefix_len));
+            d.prefill_tps       = static_cast<float>(r.pf_tps);
+            d.decode_tps        = static_cast<float>(dec_tps);
+            d.avg_accept        = static_cast<float>(acc);
+            d.prefix_hit_ns     = static_cast<uint64_t>(std::max<int64_t>(0, r.prefix_hit_ns));
+            d.vram_mib          = 0.0f;
+            std::lock_guard<std::mutex> lk(uds_write_mu);
+            uds_client->send_done(r.uds_req_id, cancelled ? zako_ipc::FLAG_CANCELLED : 0u, d);
+        } else {
+            if (cancelled) {
+                std::printf("DONE %s %d %.2f %.2f %.3f cached_tokens=%d prefix_hit_ns=%lld cancelled=1\n",
+                            s.request_id.c_str(), s.generated_tokens, r.pf_tps, dec_tps, acc,
+                            s.cached_prefix_len, static_cast<long long>(r.prefix_hit_ns));
+            } else {
+                std::printf("DONE %s %d %.2f %.2f %.3f cached_tokens=%d prefix_hit_ns=%lld\n",
+                            s.request_id.c_str(), s.generated_tokens, r.pf_tps, dec_tps, acc,
+                            s.cached_prefix_len, static_cast<long long>(r.prefix_hit_ns));
+            }
+            std::fflush(stdout);
+        }
     };
 
-    std::printf("READY\n");
-    std::fflush(stdout);
+    if (!uds_client) {
+        std::printf("READY\n");
+        std::fflush(stdout);
+    }
 
     std::string stdin_buf;
     bool stdin_eof = false;
     bool quit_requested = false;
+
+    std::mutex uds_q_mu;
+    std::condition_variable uds_q_cv;
+    std::deque<PendingReq> uds_incoming;
+    std::vector<uint64_t> uds_cancels;
+    std::atomic<bool> uds_quit{false};
+    std::thread uds_reader;
+    struct UdsReaderJoinGuard {
+        std::thread* t = nullptr;
+        zako_ipc::ZkipUdsClient* c = nullptr;
+        std::atomic<bool>* q = nullptr;
+        ~UdsReaderJoinGuard() {
+            if (q) q->store(true);
+            if (c && c->is_open()) ::shutdown(c->fd(), SHUT_RDWR);
+            if (t && t->joinable()) t->join();
+        }
+    } uds_join_guard;
+
+    if (uds_client) {
+        std::signal(SIGPIPE, SIG_IGN);
+        uds_join_guard.t = &uds_reader;
+        uds_join_guard.c = uds_client;
+        uds_join_guard.q = &uds_quit;
+        uds_reader = std::thread([&]() {
+            auto unlink_shm_list = [&](const std::string& raw_list) {
+                size_t start = 0;
+                while (start <= raw_list.size()) {
+                    size_t bar = raw_list.find('|', start);
+                    std::string tok = (bar == std::string::npos)
+                        ? raw_list.substr(start)
+                        : raw_list.substr(start, bar - start);
+                    if (!tok.empty()) unlink_vis_shm_safe(tok);
+                    if (bar == std::string::npos) break;
+                    start = bar + 1;
+                }
+            };
+            zako_ipc::ZkipHeader hdr{};
+            std::vector<uint8_t> payload;
+            while (!uds_quit.load() && zako_ipc::poll_readable(uds_client->fd(), -1) &&
+                   uds_client->recv_frame(hdr, payload)) {
+                const auto op = static_cast<zako_ipc::Opcode>(hdr.msg_type);
+                if (op == zako_ipc::Opcode::QUIT) break;
+                if (op == zako_ipc::Opcode::PING) {
+                    std::lock_guard<std::mutex> lk(uds_write_mu);
+                    if (!uds_client->send_pong(hdr.req_id, payload.data(), static_cast<uint32_t>(payload.size()))) break;
+                    continue;
+                }
+                if (op == zako_ipc::Opcode::CANCEL) {
+                    {
+                        std::lock_guard<std::mutex> lk(uds_q_mu);
+                        uds_cancels.push_back(hdr.req_id);
+                    }
+                    uds_q_cv.notify_one();
+                    continue;
+                }
+                if (op != zako_ipc::Opcode::ADD) {
+                    std::lock_guard<std::mutex> lk(uds_write_mu);
+                    if (!uds_client->send_err(hdr.req_id, 1u, "unsupported_opcode")) break;
+                    continue;
+                }
+                zako_ipc::ZkipAddReq areq;
+                if (!zako_ipc::decode_add_payload(payload.data(), payload.size(), areq)) {
+                    std::lock_guard<std::mutex> lk(uds_write_mu);
+                    if (!uds_client->send_err(hdr.req_id, 2u, "bad_add_payload")) break;
+                    continue;
+                }
+                if (areq.prompt_ids.empty() || static_cast<int>(areq.prompt_ids.size()) >= slot_seq_cap) {
+                    if (!areq.vis_shm.empty()) unlink_shm_list(areq.vis_shm);
+                    std::lock_guard<std::mutex> lk(uds_write_mu);
+                    if (!uds_client->send_err(hdr.req_id, 3u, "invalid_prompt_length")) break;
+                    continue;
+                }
+                if (std::any_of(areq.prompt_ids.begin(), areq.prompt_ids.end(),
+                                [&](uint32_t id) { return id >= static_cast<uint32_t>(cfg.vocab_size); })) {
+                    if (!areq.vis_shm.empty()) unlink_shm_list(areq.vis_shm);
+                    std::lock_guard<std::mutex> lk(uds_write_mu);
+                    if (!uds_client->send_err(hdr.req_id, 3u, "invalid_prompt_token")) break;
+                    continue;
+                }
+                PendingReq req;
+                req.uds_req_id = hdr.req_id;
+                req.rid = std::to_string(hdr.req_id);
+                req.max_new = std::max(1, static_cast<int>(areq.hdr.max_new));
+                req.prompt.reserve(areq.prompt_ids.size());
+                for (uint32_t id : areq.prompt_ids) req.prompt.push_back(static_cast<int32_t>(id));
+                if (areq.stop_ids.empty()) {
+                    req.stops = {cfg.eos_token_id, cfg.eot_token_id};
+                } else {
+                    req.stops.reserve(areq.stop_ids.size());
+                    for (uint32_t id : areq.stop_ids) req.stops.push_back(static_cast<int32_t>(id));
+                }
+                req.sp = default_sp;
+                req.sp.temp  = areq.hdr.temperature;
+                req.sp.top_p = areq.hdr.top_p;
+                req.sp.top_k = static_cast<int>(areq.hdr.top_k);
+                req.sp.min_p = areq.hdr.min_p;
+                req.sp.pres  = areq.hdr.presence_penalty;
+                req.sp.freq  = areq.hdr.frequency_penalty;
+                req.sp.rep   = areq.hdr.repetition_penalty;
+                req.sp.seed            = areq.hdr.seed;
+                req.sp.has_seed        = (areq.hdr.seed != 0ULL);
+                req.sp.think_budget    = static_cast<int>(areq.hdr.think_budget);
+                req.sp.starts_in_think = (hdr.flags & zako_ipc::FLAG_IN_THINK) != 0u;
+                if (areq.hdr.grammar_mode == 1)      req.sp.grammar_mode = zako_grammar::GrammarMode::JSON_OBJECT;
+                else if (areq.hdr.grammar_mode == 2) req.sp.grammar_mode = zako_grammar::GrammarMode::JSON_VALUE;
+                if (!areq.schema_keys.empty()) {
+                    parse_csv_strings(areq.schema_keys, req.sp.schema_keys);
+                }
+
+                std::string ipc_vis_shm;
+                std::string ipc_aud_shm;
+                if (!areq.vis_shm.empty()) {
+                    size_t start = 0;
+                    while (start <= areq.vis_shm.size()) {
+                        size_t bar = areq.vis_shm.find('|', start);
+                        std::string tok = (bar == std::string::npos)
+                            ? areq.vis_shm.substr(start)
+                            : areq.vis_shm.substr(start, bar - start);
+                        if (!tok.empty()) {
+                            std::string clean = vis_detail::sanitize_shm_name(tok);
+                            if (clean.rfind("zako_aud_", 0) == 0) ipc_aud_shm = tok;
+                            else ipc_vis_shm = tok;
+                        }
+                        if (bar == std::string::npos) break;
+                        start = bar + 1;
+                    }
+                }
+                if (!ipc_vis_shm.empty()) {
+                    if (!vision || !vision->is_loaded()) {
+                        unlink_vis_shm_safe(ipc_vis_shm);
+                        if (!ipc_aud_shm.empty()) unlink_vis_shm_safe(ipc_aud_shm);
+                        std::lock_guard<std::mutex> lk(uds_write_mu);
+                        if (!uds_client->send_err(hdr.req_id, 4u, "vision_not_loaded")) break;
+                        continue;
+                    }
+                    std::string vis_err;
+                    if (!vision->read_vis_shm(ipc_vis_shm, req.vis_pkt, &vis_err)) {
+                        if (!ipc_aud_shm.empty()) unlink_vis_shm_safe(ipc_aud_shm);
+                        std::fprintf(stderr, "[zako-gemma4-batch] read_vis_shm failed rid=%s: %s\n",
+                                     req.rid.c_str(), vis_err.c_str());
+                        std::lock_guard<std::mutex> lk(uds_write_mu);
+                        if (!uds_client->send_err(hdr.req_id, 5u, "vision_shm_error")) break;
+                        continue;
+                    }
+                    if (!req.plan.prepare(req.prompt, req.vis_pkt, vision->config(), slot_seq_cap, chunk_cap)) {
+                        if (!ipc_aud_shm.empty()) unlink_vis_shm_safe(ipc_aud_shm);
+                        std::lock_guard<std::mutex> lk(uds_write_mu);
+                        if (!uds_client->send_err(hdr.req_id, 5u, "invalid_vision_span")) break;
+                        continue;
+                    }
+                    req.has_vision = true;
+                }
+                if (!ipc_aud_shm.empty()) {
+                    if (!vision || !vision->supports_audio()) {
+                        unlink_vis_shm_safe(ipc_aud_shm);
+                        std::lock_guard<std::mutex> lk(uds_write_mu);
+                        if (!uds_client->send_err(hdr.req_id, 9u, "audio_not_loaded")) break;
+                        continue;
+                    }
+                    std::string aud_err;
+                    if (!vision->read_aud_shm(ipc_aud_shm, req.aud_pkt, &aud_err)) {
+                        std::fprintf(stderr, "[zako-gemma4-batch] read_aud_shm failed rid=%s: %s\n",
+                                     req.rid.c_str(), aud_err.c_str());
+                        std::lock_guard<std::mutex> lk(uds_write_mu);
+                        if (!uds_client->send_err(hdr.req_id, 10u, "audio_shm_error")) break;
+                        continue;
+                    }
+                    req.has_audio = true;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(uds_q_mu);
+                    uds_incoming.push_back(std::move(req));
+                }
+                uds_q_cv.notify_one();
+            }
+            uds_quit.store(true);
+            uds_q_cv.notify_all();
+        });
+    }
 
     auto process_line = [&](std::string line) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
@@ -762,7 +989,51 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
 
     while (!quit_requested) {
         bool has_work = (slot_retention.active_count() > 0) || !pending.empty();
-        if (!stdin_eof) {
+        if (uds_client) {
+            std::vector<uint64_t> cancels_now;
+            {
+                std::unique_lock<std::mutex> lk(uds_q_mu);
+                if (!has_work && uds_incoming.empty() && uds_cancels.empty() && !uds_quit.load()) {
+                    uds_q_cv.wait_for(lk, std::chrono::milliseconds(20));
+                }
+                while (!uds_incoming.empty()) {
+                    pending.push_back(std::move(uds_incoming.front()));
+                    uds_incoming.pop_front();
+                }
+                cancels_now.swap(uds_cancels);
+            }
+            for (uint64_t cid : cancels_now) {
+                for (auto it = pending.begin(); it != pending.end();) {
+                    if (cid == 0 || it->uds_req_id == cid) {
+                        zako_ipc::ZkipDone d{};
+                        d.avg_accept = 1.0f;
+                        {
+                            std::lock_guard<std::mutex> lk(uds_write_mu);
+                            uds_client->send_done(it->uds_req_id, zako_ipc::FLAG_CANCELLED, d);
+                        }
+                        it = pending.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                for (int sid = 0; sid < total_kv_slots; ++sid) {
+                    auto& s = slots[static_cast<size_t>(sid)];
+                    auto& r = rt[static_cast<size_t>(sid)];
+                    if (s.is_active() && (cid == 0 || r.uds_req_id == cid)) {
+                        emit_done(sid, true);
+                        const bool kv_consistent =
+                            (s.status == zako_grammar::SlotStatus::DECODE) &&
+                            (r.pos > 0) &&
+                            (slot_prefix_caches[static_cast<size_t>(sid)].valid_len == r.pos);
+                        release_batch_slot(sid, kv_consistent);
+                    }
+                }
+            }
+            if (uds_quit.load()) {
+                quit_requested = true;
+                break;
+            }
+        } else if (!stdin_eof) {
             struct pollfd pfd{};
             pfd.fd = STDIN_FILENO;
             pfd.events = POLLIN;
@@ -825,8 +1096,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
 
             const int prompt_len = static_cast<int>(s.prompt_tokens.size());
             if (prompt_len <= 0 || prompt_len >= slot_seq_cap) {
-                std::printf("ERR %s prompt_too_long\n", s.request_id.c_str());
-                std::fflush(stdout);
+                emit_err(s.request_id, r.uds_req_id, 3u, "prompt_too_long");
                 release_batch_slot(sid, false);
                 continue;
             }
@@ -857,8 +1127,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                         if (alloc_err != cudaSuccess) {
                             std::fprintf(stderr, "[zako-gemma4-batch] vision alloc failed rid=%s: %s\n",
                                          s.request_id.c_str(), cudaGetErrorString(alloc_err));
-                            std::printf("ERR %s vision_oom\n", s.request_id.c_str());
-                            std::fflush(stdout);
+                            emit_err(s.request_id, r.uds_req_id, 6u, "vision_oom");
                             release_batch_slot(sid, false);
                             continue;
                         }
@@ -866,8 +1135,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                         if (!vision->encode(r.vis_pkt, r.d_vis_emb, r.n_vis, stream, &vis_err)) {
                             std::fprintf(stderr, "[zako-gemma4-batch] vision encode failed rid=%s: %s\n",
                                          s.request_id.c_str(), vis_err.c_str());
-                            std::printf("ERR %s vision_encode_failed\n", s.request_id.c_str());
-                            std::fflush(stdout);
+                            emit_err(s.request_id, r.uds_req_id, 7u, "vision_encode_failed");
                             release_batch_slot(sid, false);
                             continue;
                         }
@@ -882,8 +1150,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                         if (alloc_err != cudaSuccess) {
                             std::fprintf(stderr, "[zako-gemma4-batch] audio alloc failed rid=%s: %s\n",
                                          s.request_id.c_str(), cudaGetErrorString(alloc_err));
-                            std::printf("ERR %s audio_oom\n", s.request_id.c_str());
-                            std::fflush(stdout);
+                            emit_err(s.request_id, r.uds_req_id, 10u, "audio_oom");
                             release_batch_slot(sid, false);
                             continue;
                         }
@@ -891,8 +1158,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                         if (!vision->encode_audio(r.aud_pkt, r.d_aud_emb, r.n_aud, stream, &aud_err)) {
                             std::fprintf(stderr, "[zako-gemma4-batch] audio encode failed rid=%s: %s\n",
                                          s.request_id.c_str(), aud_err.c_str());
-                            std::printf("ERR %s audio_encode_failed\n", s.request_id.c_str());
-                            std::fflush(stdout);
+                            emit_err(s.request_id, r.uds_req_id, 11u, "audio_encode_failed");
                             release_batch_slot(sid, false);
                             continue;
                         }
@@ -911,8 +1177,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                     std::fprintf(stderr,
                         "[zako-gemma4-batch] KV OOM during prefill rid=%s slot=%d pos=%d c=%d\n",
                         s.request_id.c_str(), sid, r.prefill_pos, c);
-                    std::printf("ERR %s kv_oom\n", s.request_id.c_str());
-                    std::fflush(stdout);
+                    emit_err(s.request_id, r.uds_req_id, 8u, "kv_oom");
                     release_batch_slot(sid, false);
                     prefill_oom = true;
                     break;
@@ -1014,8 +1279,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             auto& r = rt[static_cast<size_t>(sid)];
             const int32_t tok = r.next_tok;
 
-            std::printf("TOK %s %d\n", s.request_id.c_str(), tok);
-            std::fflush(stdout);
+            emit_tok(sid, tok);
             r.token_counts[tok]++;
 
             bool finished = step_slot_token(sid, tok);
@@ -1078,8 +1342,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                         const int32_t d_tok = drafted[static_cast<size_t>(k)];
                         if (d_tok == spec_target_preds[static_cast<size_t>(k)]) {
                             n_acc++;
-                            std::printf("TOK %s %d\n", s.request_id.c_str(), d_tok);
-                            std::fflush(stdout);
+                            emit_tok(sid, d_tok);
                             r.token_counts[d_tok]++;
                             if (step_slot_token(sid, d_tok)) {
                                 hit_stop = true;
@@ -1136,8 +1399,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                         }
                         if (p_d > 0.0 && next_rand01(r.rng) < p_d) {
                             n_acc++;
-                            std::printf("TOK %s %d\n", s.request_id.c_str(), d_tok);
-                            std::fflush(stdout);
+                            emit_tok(sid, d_tok);
                             r.token_counts[d_tok]++;
                             if (step_slot_token(sid, d_tok)) {
                                 hit_stop = true;
@@ -1220,8 +1482,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                 auto& r = rt[static_cast<size_t>(sid)];
                 const int32_t tok = r.next_tok;
 
-                std::printf("TOK %s %d\n", s.request_id.c_str(), tok);
-                std::fflush(stdout);
+                emit_tok(sid, tok);
                 r.token_counts[tok]++;
 
                 bool finished = step_slot_token(sid, tok);

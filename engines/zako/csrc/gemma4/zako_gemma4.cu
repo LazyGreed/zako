@@ -217,6 +217,13 @@ int main(int argc, char** argv) {
         uint32_t caps = 0u;
         if (engine.has_assistant) caps |= 1u;
         if (engine.vision && engine.vision->is_loaded()) caps |= 2u;
+        if (engine.max_batch_slots > 1) {
+            if (!client.send_ready(0, static_cast<uint32_t>(engine.max_batch_slots),
+                                   static_cast<uint32_t>(engine.max_seq), caps)) {
+                return 1;
+            }
+            return engine.run_serve_batch(default_sp, &client);
+        }
         if (!client.send_ready(0, 1u, static_cast<uint32_t>(engine.max_seq), caps)) {
             return 1;
         }

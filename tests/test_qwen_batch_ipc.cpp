@@ -91,4 +91,69 @@ int main() {
         assert(!b.recv_frame(h, payload));
         while (!quits.load()) usleep(1000);
     }
+
+    // Single-socket MuxBatchBridge test (max_slots=4, no CAP_NATIVE_BATCH, interleaved req_ids)
+    {
+        const std::string mpath = "/tmp/qwen_mux_" + std::to_string(getpid()) + ".sock";
+        std::promise<std::string> added[3], cancelled;
+        std::atomic<int> quits{0};
+        MuxBatchBridge mux;
+        auto start = std::async(std::launch::async, [&] {
+            return mux.start(mpath, 4, 131072, 1,
+                [&](std::string id, uint32_t flags, const ZkipAddReq& req) {
+                    assert(flags == FLAG_IN_THINK);
+                    added[req.prompt_ids.at(0)].set_value(id);
+                },
+                [&](std::string id) { cancelled.set_value(id); },
+                [&] { ++quits; });
+        });
+        ZkipUdsClient c;
+        while (!c.connect_path(mpath)) usleep(1000);
+        auto rpay = receive(c, Opcode::READY, 0);
+        ZkipReady ready{};
+        assert(decode_ready_payload(rpay.data(), rpay.size(), ready));
+        assert(ready.max_slots == 4 && ready.max_ctx == 131072 && ready.caps_flags == 1);
+        assert(start.get());
+
+        // PING/PONG
+        const uint8_t ping_body[4] = {1, 2, 3, 4};
+        assert(c.send_ping(99, ping_body, 4));
+        auto pong = receive(c, Opcode::PONG, 99);
+        assert(pong.size() == 4 && pong[0] == 1 && pong[3] == 4);
+
+        // Interleave 2 concurrent ADDs on one socket + duplicate req_id rejection
+        ZkipAddReq req;
+        req.prompt_ids = {0};
+        assert(c.send_add(10, FLAG_IN_THINK, req));
+        assert(c.send_add(10, FLAG_IN_THINK, req));
+        receive(c, Opcode::ERR, 10);
+        req.prompt_ids = {1};
+        assert(c.send_add(20, FLAG_IN_THINK, req));
+        auto id10 = added[0].get_future().get();
+        auto id20 = added[1].get_future().get();
+        assert(id10 != id20);
+
+        // Interleaved tokens + cancel req 10 + done req 20
+        mux.token(id20, 200, true);
+        mux.token(id10, 100, false);
+        auto t20 = receive(c, Opcode::TOK, 20, FLAG_IN_THINK);
+        auto t10 = receive(c, Opcode::TOK, 10, 0);
+        std::vector<uint32_t> ids;
+        assert(decode_tok_payload(t20.data(), t20.size(), ids) && ids == std::vector<uint32_t>{200});
+        assert(decode_tok_payload(t10.data(), t10.size(), ids) && ids == std::vector<uint32_t>{100});
+
+        assert(c.send_cancel(10));
+        assert(cancelled.get_future().get() == id10);
+        mux.done(id10, 1, 0, 10.0, 20.0, 1.0, true);
+        receive(c, Opcode::DONE, 10, FLAG_CANCELLED);
+
+        mux.done(id20, 1, 64, 500.0, 80.0, 3.0, false);
+        auto d20 = receive(c, Opcode::DONE, 20, 0);
+        ZkipDone done{};
+        assert(decode_done_payload(d20.data(), d20.size(), done));
+        assert(done.completion_tokens == 1 && done.cached_tokens == 64 && done.avg_accept == 3.0f);
+
+        assert(c.send_quit(0));
+        while (!quits.load()) usleep(1000);
+    }
 }

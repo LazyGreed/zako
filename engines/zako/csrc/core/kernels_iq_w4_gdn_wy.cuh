@@ -1075,11 +1075,14 @@ __global__ void __launch_bounds__(256, 1) k_pf_gdn_wy_fused_iq(
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     int idx = tid + k * 256;
-                    a10_reg[k] = sm.B.s_A[32 + (idx >> 5)][idx & 31];
+                    int r_a = 32 + (idx >> 5);
+                    a10_reg[k] = (r_a < nb) ? sm.B.s_A[r_a][idx & 31] : 0.0f;
                 }
             }
-            float a10_s = sm.B.s_A[16 + (tid >> 4)][tid & 15];
-            float a32_s = (nb > 48) ? sm.B.s_A[48 + (tid >> 4)][32 + (tid & 15)] : 0.0f;
+            int r_10 = 16 + (tid >> 4);
+            float a10_s = (r_10 < nb) ? sm.B.s_A[r_10][tid & 15] : 0.0f;
+            int r_32 = 48 + (tid >> 4);
+            float a32_s = (r_32 < nb) ? sm.B.s_A[r_32][32 + (tid & 15)] : 0.0f;
             __syncthreads();
 
             // Level-1 Schur: stage 16x16 blocks.
