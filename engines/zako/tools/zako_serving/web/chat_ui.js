@@ -1111,9 +1111,11 @@ document.addEventListener("DOMContentLoaded", () => {
     article.append(label);
     let reasoning = null, reasoningBody = null, reasoningText = null;
     if (message.role === "assistant") {
-      reasoning = create("details", "reasoning");
+      reasoning = create("details", "reasoning" + (message.status === "streaming" && message.reasoning && !message.content ? " is-thinking" : ""));
       reasoning.hidden = !message.reasoning;
-      reasoning.append(create("summary", "", message.status === "streaming" && !message.content ? "Thinking…" : "Reasoning"));
+      const sum = create("summary", "");
+      sum.append(create("span", "reasoning-label", message.status === "streaming" && !message.content ? "Thinking" : "Thought process"));
+      reasoning.append(sum);
       reasoningBody = create("pre"); reasoningText = document.createTextNode(message.reasoning || "");
       reasoningBody.append(reasoningText); reasoning.append(reasoningBody); article.append(reasoning);
     }
@@ -1131,7 +1133,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       article.append(attWrap);
     }
-    const body = create("div", "body" + (message.status === "streaming" ? " streaming" : ""));
+    const body = create("div", "body" + (message.status === "streaming" ? (" streaming" + (message.content ? " has-content" : "")) : ""));
     let textNode;
     if (message.role === "user" || message.status === "streaming") {
       textNode = document.createTextNode(message.content || ""); body.append(textNode);
@@ -1139,7 +1141,14 @@ document.addEventListener("DOMContentLoaded", () => {
     article.append(body);
     if (message.role === "assistant") {
       const actions = create("div", "response-actions");
-      if (message.status === "streaming") actions.append(create("span", "message-state", "Waiting for response…"));
+      if (message.status === "streaming") {
+        const stateEl = create("span", "message-state is-waiting");
+        stateEl.setAttribute("role", "status");
+        stateEl.setAttribute("aria-label", "Responding");
+        stateEl.append(create("span", "stream-orb"));
+        stateEl.hidden = Boolean(message.content || message.reasoning);
+        actions.append(stateEl);
+      }
       else {
         if (message.content) {
           const copy = create("button", "quiet", "Copy response"); copy.type = "button";
@@ -1178,16 +1187,43 @@ document.addEventListener("DOMContentLoaded", () => {
     elements.messages.append(article);
     return {article, body, textNode, reasoning, reasoningText};
   }
-  function nearBottom() {
-    return elements.thread.scrollHeight - elements.thread.scrollTop - elements.thread.clientHeight < 100;
+  let autoFollow = true;
+  let lastScrollTop = 0;
+  function nearBottom(threshold = 24) {
+    return elements.thread.scrollHeight - elements.thread.scrollTop - elements.thread.clientHeight <= threshold;
   }
-  function bottom() { elements.thread.scrollTop = elements.thread.scrollHeight; }
+  function bottom() {
+    elements.thread.scrollTop = elements.thread.scrollHeight;
+    lastScrollTop = elements.thread.scrollTop;
+  }
+  elements.thread.addEventListener("wheel", e => {
+    if (e.deltaY < 0) autoFollow = false;
+  }, {passive: true});
+  elements.thread.addEventListener("touchmove", () => {
+    if (!nearBottom(32)) autoFollow = false;
+  }, {passive: true});
+  elements.thread.addEventListener("scroll", () => {
+    const top = elements.thread.scrollTop;
+    if (top < lastScrollTop - 2) {
+      autoFollow = false;
+    } else if (nearBottom(24)) {
+      autoFollow = true;
+    }
+    lastScrollTop = top;
+  }, {passive: true});
   function renderThread(scroll = true) {
+    const prevTop = elements.thread.scrollTop;
     elements.messages.replaceChildren();
     const chat = current();
     if (!chat?.messages.length) elements.messages.append(elements.welcome);
     else chat.messages.forEach(addMessage);
-    if (scroll) bottom();
+    if (scroll) {
+      autoFollow = true;
+      bottom();
+    } else {
+      elements.thread.scrollTop = prevTop;
+      lastScrollTop = elements.thread.scrollTop;
+    }
   }
   function render() { chooseModel(); renderHistory(); renderThread(); updateContext(); updateControls(); }
   elements.newChat.addEventListener("click", () => {
@@ -1681,6 +1717,7 @@ document.addEventListener("DOMContentLoaded", () => {
       return last && last._msgRef === reply ? last : null;
     };
     elements.prompt.value = "";
+    autoFollow = true;
     save(); renderHistory(); renderThread(); updateControls(); setStreamActivity("Preparing response…");
     let frame = 0;
     const started = performance.now();
@@ -1689,17 +1726,19 @@ document.addEventListener("DOMContentLoaded", () => {
       frame = 0;
       const article = findLiveArticle();
       if (!article) return;
-      const follow = nearBottom();
+      const follow = autoFollow;
       const body = article.querySelector(".body");
       const reasoning = article.querySelector(".reasoning");
-      const reasoningSummary = reasoning?.querySelector("summary");
+      const reasoningLabel = reasoning?.querySelector(".reasoning-label");
       const reasonBody = reasoning?.querySelector("pre");
+      const stateEl = article.querySelector(".message-state");
       const rLen = article._renderedReasonLen || 0;
       if (reply.reasoning.length > rLen && reasoning && reasonBody) {
         const deltaR = reply.reasoning.slice(rLen);
         reasoning.hidden = false;
         reasoning.classList.add("is-thinking");
-        if (reasoningSummary) reasoningSummary.textContent = "Thinking…";
+        if (reasoningLabel) reasoningLabel.textContent = "Thinking";
+        if (stateEl) stateEl.hidden = true;
         reasonBody.append(document.createTextNode(deltaR));
         article._renderedReasonLen = reply.reasoning.length;
       }
@@ -1708,8 +1747,10 @@ document.addEventListener("DOMContentLoaded", () => {
         const deltaT = reply.content.slice(tLen);
         if (reasoning && reasoning.classList.contains("is-thinking")) {
           reasoning.classList.remove("is-thinking");
-          if (reasoningSummary) reasoningSummary.textContent = "Reasoning";
+          if (reasoningLabel) reasoningLabel.textContent = "Thought process";
         }
+        if (stateEl) stateEl.hidden = true;
+        body.classList.add("has-content");
         body.append(document.createTextNode(deltaT));
         article._renderedTextLen = reply.content.length;
       }
@@ -1738,8 +1779,6 @@ document.addEventListener("DOMContentLoaded", () => {
           if (chunk.zako_metrics.phase === "generating") {
             const count = fmt(reply.metrics.output_tokens);
             setStreamActivity("Generating · " + count + " tokens · " + seconds(reply.metrics.ttft_ms) + " to first token");
-            const ms = findLiveArticle()?.querySelector(".message-state");
-            if (ms) ms.textContent = "Generating…";
           }
         }
         if (chunk.usage) {
@@ -1760,7 +1799,7 @@ document.addEventListener("DOMContentLoaded", () => {
           clientFirst = performance.now() - started;
           if (!finite(reply.metrics?.ttft_ms)) setStreamActivity("Generating · first streamed text in " + seconds(clientFirst));
           const ms = findLiveArticle()?.querySelector(".message-state");
-          if (ms) ms.textContent = thought && !content ? "Thinking…" : "Generating…";
+          if (ms) ms.hidden = true;
         }
         if (content) reply.content += content;
         if (thought) reply.reasoning += thought;
@@ -1776,7 +1815,7 @@ document.addEventListener("DOMContentLoaded", () => {
     } finally {
       if (frame) cancelAnimationFrame(frame);
       const onThisChat = isSelected();
-      const follow = onThisChat && nearBottom();
+      const follow = onThisChat && autoFollow;
       if (onThisChat) flush();
       activeStreams.delete(chatId);
       // Partial stream data must not be presented as a completed engine receipt.
