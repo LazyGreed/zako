@@ -56,8 +56,14 @@ async fn main() {
         cfg.prefill_workers,
         cfg.pd_threshold_tokens
     );
+    zako_fe::systemd::notify_ready();
+    let watchdog_handle = zako_fe::systemd::spawn_watchdog();
 
     shutdown_signal().await;
+    zako_fe::systemd::notify_stopping();
+    if let Some(h) = watchdog_handle {
+        h.abort();
+    }
     eprintln!("[zako-fe] shutdown signal received, draining (timeout={}s)", cfg.drain_timeout_secs);
     state.draining.store(true, Ordering::SeqCst);
     let _ = shutdown_tx.send(true);

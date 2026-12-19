@@ -8,3 +8,4 @@ pub mod router;
 pub mod server;
 pub mod sse;
 pub mod storage;
+pub mod systemd;

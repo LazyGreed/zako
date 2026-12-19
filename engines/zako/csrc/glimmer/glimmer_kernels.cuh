@@ -308,10 +308,10 @@ __global__ void glimmer_attention_gated_kernel(
         const __nv_bfloat16* k_ptr = K_cache + (static_cast<int64_t>(slot) * n_kv_heads + hkv) * head_dim + d0;
         const __nv_bfloat16* v_ptr = V_cache + (static_cast<int64_t>(slot) * n_kv_heads + hkv) * head_dim + d0;
 
-        float dot = q0 * __bfloat162float(k_ptr[0]) +
-                    q1 * __bfloat162float(k_ptr[1]) +
-                    q2 * __bfloat162float(k_ptr[2]) +
-                    q3 * __bfloat162float(k_ptr[3]);
+        const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(k_ptr);
+        __nv_bfloat162 ka = k2[0], kb = k2[1];
+        float2 fa = __bfloat1622float2(ka), fb = __bfloat1622float2(kb);
+        float dot = q0 * fa.x + q1 * fa.y + q2 * fb.x + q3 * fb.y;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             dot += __shfl_xor_sync(0xffffffffu, dot, off);
@@ -841,10 +841,10 @@ __global__ void glimmer_batched_attention_gated_kernel(
         const __nv_bfloat16* k_ptr = K_cache + (static_cast<int64_t>(slot) * n_kv_heads + hkv) * head_dim + d0;
         const __nv_bfloat16* v_ptr = V_cache + (static_cast<int64_t>(slot) * n_kv_heads + hkv) * head_dim + d0;
 
-        float dot = q0 * __bfloat162float(k_ptr[0]) +
-                    q1 * __bfloat162float(k_ptr[1]) +
-                    q2 * __bfloat162float(k_ptr[2]) +
-                    q3 * __bfloat162float(k_ptr[3]);
+        const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(k_ptr);
+        __nv_bfloat162 ka = k2[0], kb = k2[1];
+        float2 fa = __bfloat1622float2(ka), fb = __bfloat1622float2(kb);
+        float dot = q0 * fa.x + q1 * fa.y + q2 * fb.x + q3 * fb.y;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             dot += __shfl_xor_sync(0xffffffffu, dot, off);

@@ -1,52 +1,44 @@
-# Zako Rust HTTP/SSE Frontend Proxy — systemd user service template
+# Zako Rust HTTP/SSE Frontend Gateway — systemd user service template
 #
 # Quick setup:
 #   cargo build --manifest-path services/Cargo.toml --release -p zako-fe
 #   mkdir -p ~/.config/systemd/user ~/.config/zako
 #   cp deploy/zako-fe.service ~/.config/systemd/user/zako-fe.service
-#   # Optional: create ~/.config/zako/fe.env for host/routing overrides:
-#   #   cat <<'EOF' > ~/.config/zako/fe.env
-#   #   ZAKO_FE_LISTEN=0.0.0.0:8990
-#   #   ZAKO_FE_WORKERS=http://127.0.0.1:18990
-#   #   ZAKO_FE_PD_THRESHOLD=16384
-#   #   # ZAKO_FE_PREFILL_WORKERS=http://192.0.2.11:8989
-#   #   # ZAKO_FE_API_KEY=change-me-optional-edge-key
-#   #   ZAKO_FE_EXTRA_ARGS=
-#   #   EOF
-#   # Note: adjust WorkingDirectory if your repo is not at ~/zako (e.g., %h/src/zako).
+#   deploy/deploy-fe.sh --revision <rev> --binary services/target/release/zako-fe \
+#       --sha256 "$(sha256sum services/target/release/zako-fe | cut -d' ' -f1)"
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now zako-fe.service
-#   journalctl --user -u zako-fe.service -f
 
 [Unit]
 StartLimitIntervalSec=120
 StartLimitBurst=5
-Description=Zako Rust HTTP/SSE Frontend Proxy (Zero-GIL Fan-Out & PD Router)
+Description=Zako Rust Gateway & HTTP/SSE Frontend (Zero-GIL Auth, RBAC, Admin & Router)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 UMask=0077
-Type=simple
-WorkingDirectory=%h/zako
+Type=notify
+WatchdogSec=30
+WorkingDirectory=%h/gemini-workspace/zako
 
-# Default frontend proxy parameters (override in ~/.config/zako/fe.env)
+# Default gateway & frontend parameters (override in ~/.config/zako/fe.env)
+Environment=ZAKO_FE_DEPLOY_ROOT=%h/.local/share/zako-fe
 Environment=ZAKO_NO_NVME_WRITES=1
 Environment=TMPDIR=/dev/shm
-Environment=ZAKO_FE_LISTEN=127.0.0.1:8990
-Environment=ZAKO_FE_WORKERS=http://127.0.0.1:18990
-Environment=ZAKO_FE_PD_THRESHOLD=16384
+Environment=ZAKO_FE_LISTEN=0.0.0.0:8990
+Environment=ZAKO_FE_WORKERS=http://127.0.0.1:8989
+Environment=ZAKO_ACCESS_DB=%h/.config/zako/access.db
+Environment=ZAKO_WEB_DIR=%h/gemini-workspace/zako/engines/zako/tools/zako_serving/web
+Environment=ZAKO_PROBE_INTERVAL_SECS=10
 Environment=ZAKO_FE_EXTRA_ARGS=
 EnvironmentFile=-%h/.config/zako/fe.env
 
-ExecStart=/bin/sh -c 'exec "$PWD/services/target/release/zako-fe" --listen "${ZAKO_FE_LISTEN}" --workers "${ZAKO_FE_WORKERS}" --pd-threshold-tokens "${ZAKO_FE_PD_THRESHOLD_TOKENS:-${ZAKO_FE_PD_THRESHOLD}}" ${ZAKO_FE_EXTRA_ARGS}'
+ExecStart=/bin/sh -c 'bin="${ZAKO_FE_DEPLOY_ROOT}/current/zako-fe"; [ -x "$bin" ] || bin="$PWD/services/target/release/zako-fe"; pd_args=""; if [ -n "${ZAKO_FE_PREFILL_WORKERS:-}" ]; then pd_args="--prefill-workers ${ZAKO_FE_PREFILL_WORKERS} --pd-threshold-tokens ${ZAKO_FE_PD_THRESHOLD_TOKENS:-16384}"; fi; exec "$bin" --listen "${ZAKO_FE_LISTEN}" --workers "${ZAKO_FE_WORKERS}" ${pd_args} ${ZAKO_FE_EXTRA_ARGS}'
 
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-PrivateDevices=no
+RestrictSUIDSGID=yes
+LockPersonality=yes
 Restart=on-failure
 LimitNOFILE=65536
 MemoryMax=4G

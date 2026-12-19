@@ -1,7 +1,7 @@
 {
   "name": "zako",
-  "version": "0.1.6",
-  "commit": "9df1466",
+  "version": "0.2.0",
+  "commit": "611b8e6",
   "description": "Native C++/CUDA inference engine and distributed Rust serving stack for Qwen 4 and Gemma 4.",
   "tagline": "Native CUDA kernels. Independent GPU workers. One OpenAI-compatible gateway.",
   "port": 8990,
@@ -21,7 +21,8 @@
     "**Rust serving plane (`zako-fe` + `zako-worker`)** \u2014 OpenAI-compatible `/v1/chat/completions`, SSE streaming, tool calls, `response_format` grammar constraints, warm-prefix KV routing, RBAC, and built-in `/chat`, `/accounts`, `/admin`, `/docs` web apps."
   ],
   "benchmark_config": {
-    "release": "v0.1.6 (9df1466)",
+    "release": "v0.2.0",
+    "benchmark_commit": "9df1466",
     "methodology": "Standardized live HTTP /v1/chat/completions sweep across all 4 deployed models: T=0.0, max_tokens=128, reasoning off vs xhigh/high, plus ~4,050-token cold prefill.",
     "context": "128K\u2013256K supported",
     "max_tokens": "128 (fair sweep) \u00b7 32K (128K stress)"

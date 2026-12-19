@@ -240,11 +240,32 @@ impl ClusterNode {
         max_slots.saturating_sub(in_flight)
     }
 
+    /// Estimate normalized VRAM / KV-cache pressure in `[0.0, 1.0]` from telemetry.
+    pub fn kv_pressure(&self) -> f64 {
+        let Some(sr) = self.system_resources.as_ref() else {
+            return 0.0;
+        };
+        if let Some(gpus) = sr.get("gpus").and_then(Value::as_array) {
+            let max_pct = gpus
+                .iter()
+                .filter_map(|g| g.get("memory_pct").and_then(Value::as_f64))
+                .fold(0.0_f64, f64::max);
+            if max_pct > 0.0 {
+                return (max_pct / 100.0).clamp(0.0, 1.0);
+            }
+        }
+        0.0
+    }
+
     fn model_load_score(&self, model: &str, gw_model_in_flight: usize, total_leases: usize) -> f64 {
         let max_slots = self.model_max_slots(model).max(1) as f64;
         let in_flight = self.model_in_flight(model, gw_model_in_flight, total_leases) as f64;
         let w = self.weight.max(0.01);
-        in_flight / (max_slots * w)
+        let slot_util = in_flight / (max_slots * w);
+        let kv = self.kv_pressure();
+        // Shed traffic gently as KV/VRAM climbs; add steeper penalty above 85% pressure.
+        let kv_penalty = 0.25 * kv + if kv >= 0.85 { 0.50 } else { 0.0 };
+        slot_util + kv_penalty
     }
 
     pub fn status_str(&self) -> &'static str {

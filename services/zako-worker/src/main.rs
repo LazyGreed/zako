@@ -293,10 +293,18 @@ async fn main() {
         }
     };
     eprintln!("[zako-worker] listening on {}", cli.listen);
+    zako_worker::systemd::notify_ready();
+    let watchdog_handle = zako_worker::systemd::spawn_watchdog();
 
     let _ = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async {
+            shutdown_signal().await;
+            zako_worker::systemd::notify_stopping();
+        })
         .await;
+    if let Some(h) = watchdog_handle {
+        h.abort();
+    }
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(5), cluster.drain_and_deregister()).await;

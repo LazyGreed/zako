@@ -224,8 +224,16 @@ async fn control_model(
 }
 
 
-const TTFT_BUCKETS_SECS: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
-const TPOT_BUCKETS_SECS: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0];
+// Official OTel semantic-conventions-genai v0.1.0 explicit bucket boundaries.
+const TTFT_BUCKETS_SECS: &[f64] = &[
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+const TPOT_BUCKETS_SECS: &[f64] = &[
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
+];
+const REQ_DURATION_BUCKETS_SECS: &[f64] = &[
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+];
 
 struct AtomicHistogram<const N: usize> {
     buckets: [AtomicU64; N],
@@ -272,8 +280,9 @@ impl<const N: usize> AtomicHistogram<N> {
     }
 }
 
-static WORKER_TTFT_HIST: AtomicHistogram<9> = AtomicHistogram::new();
-static WORKER_TPOT_HIST: AtomicHistogram<8> = AtomicHistogram::new();
+static WORKER_TTFT_HIST: AtomicHistogram<13> = AtomicHistogram::new();
+static WORKER_TPOT_HIST: AtomicHistogram<10> = AtomicHistogram::new();
+static WORKER_REQ_DURATION_HIST: AtomicHistogram<12> = AtomicHistogram::new();
 static WORKER_CACHED_TOKENS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static WORKER_THINK_LOOP_CUTS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
@@ -410,14 +419,32 @@ async fn metrics(State(state): State<AppState>) -> Response {
          zako_worker_think_loop_cuts_total {loop_cuts}\n"
     ));
     WORKER_TTFT_HIST.render(
+        "gen_ai_server_time_to_first_token_seconds",
+        "Time to generate first token for successful responses (OTel GenAI v0.1.0).",
+        TTFT_BUCKETS_SECS,
+        &mut body,
+    );
+    WORKER_TPOT_HIST.render(
+        "gen_ai_server_time_per_output_token_seconds",
+        "Time per output token generated after the first token (OTel GenAI v0.1.0).",
+        TPOT_BUCKETS_SECS,
+        &mut body,
+    );
+    WORKER_REQ_DURATION_HIST.render(
+        "gen_ai_server_request_duration_seconds",
+        "End-to-end generative AI server request duration (OTel GenAI v0.1.0).",
+        REQ_DURATION_BUCKETS_SECS,
+        &mut body,
+    );
+    WORKER_TTFT_HIST.render(
         "zako_worker_ttft_seconds",
-        "Time to first token in seconds (OTel GenAI buckets).",
+        "Time to first token in seconds (legacy alias).",
         TTFT_BUCKETS_SECS,
         &mut body,
     );
     WORKER_TPOT_HIST.render(
         "zako_worker_tpot_seconds",
-        "Time per output token in seconds (OTel GenAI buckets).",
+        "Time per output token in seconds (legacy alias).",
         TPOT_BUCKETS_SECS,
         &mut body,
     );
@@ -1000,6 +1027,7 @@ fn log_request_completion(
     );
     if let Some(t_ms) = latency.ttft_ms {
         WORKER_TTFT_HIST.observe(TTFT_BUCKETS_SECS, t_ms / 1000.0);
+        WORKER_REQ_DURATION_HIST.observe(REQ_DURATION_BUCKETS_SECS, total_ms / 1000.0);
     }
     if let Some(tps) = latency.decode_tok_s {
         if tps > 0.0 {

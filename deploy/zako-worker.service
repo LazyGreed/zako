@@ -4,24 +4,10 @@
 #   cargo build --manifest-path services/Cargo.toml --release -p zako-worker
 #   mkdir -p ~/.config/systemd/user ~/.config/zako
 #   cp deploy/zako-worker.service ~/.config/systemd/user/zako-worker.service
-#   # Stage the binary (revision-bound, digest-checked) instead of copying it:
-#   #   deploy/deploy-worker.sh --revision <rev> --binary services/target/release/zako-worker \
-#   #       --sha256 "$(sha256sum services/target/release/zako-worker | cut -d' ' -f1)"
-#   # Roll back with deploy/rollback-worker.sh if the candidate is unhealthy.
-#   # Create ~/.config/zako/worker.env with cluster & node overrides
-#   # (systemd EnvironmentFile does not expand %h; use unquoted EOF so the shell expands $HOME):
-#   #   cat <<EOF > ~/.config/zako/worker.env
-#   #   ZAKO_POOL_CONFIG=$HOME/.config/zako/worker-pool.json
-#   #   ZAKO_GATEWAY_URL=http://127.0.0.1:8990
-#   #   ZAKO_NODE_NAME=gpu-node-01
-#   #   ZAKO_NODE_TIER=capacity
-#   #   ZAKO_ADVERTISE_URL=http://100.x.x.x:8989
-#   #   ZAKO_WORKER_SECRET=change-me-worker-secret
-#   #   ZAKO_WORKER_EXTRA_ARGS=
-#   #   EOF
+#   deploy/deploy-worker.sh --revision <rev> --binary services/target/release/zako-worker \
+#       --sha256 "$(sha256sum services/target/release/zako-worker | cut -d' ' -f1)"
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now zako-worker.service
-#   journalctl --user -u zako-worker.service -f
 
 [Unit]
 StartLimitIntervalSec=120
@@ -32,8 +18,9 @@ Wants=network-online.target
 
 [Service]
 UMask=0077
-Type=simple
-WorkingDirectory=%h/zako
+Type=notify
+WatchdogSec=30
+WorkingDirectory=%h/gemini-workspace/zako
 
 # Default worker & durability parameters (override in ~/.config/zako/worker.env)
 Environment=ZAKO_DEPLOY_ROOT=%h/.local/share/zako-worker
@@ -48,17 +35,13 @@ Environment=ZAKO_NO_NVME_WRITES=1
 Environment=TMPDIR=/dev/shm
 Environment=ZAKO_WORKER_EXTRA_ARGS=
 EnvironmentFile=-%h/.config/zako/worker.env
+EnvironmentFile=-%h/.local/share/zako-cluster-release/worker.env
 
-# Prefer the staged release, but keep existing installs running from the
-# legacy build path until the first deploy-worker.sh run creates `current`.
 ExecStart=/bin/sh -c 'bin="${ZAKO_DEPLOY_ROOT}/current/zako-worker"; [ -x "$bin" ] || bin="$PWD/services/target/release/zako-worker"; exec "$bin" --host "${ZAKO_HOST}" --port "${ZAKO_PORT}" --gateway-url "${ZAKO_GATEWAY_URL}" --node-tier "${ZAKO_NODE_TIER}" --heartbeat-interval "${ZAKO_HEARTBEAT_INTERVAL}" ${ZAKO_WORKER_EXTRA_ARGS}'
 
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-PrivateDevices=no
+RestrictSUIDSGID=yes
+LockPersonality=yes
 Restart=on-failure
 LimitNOFILE=65536
 RestartSec=5

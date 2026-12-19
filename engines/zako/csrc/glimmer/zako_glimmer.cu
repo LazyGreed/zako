@@ -124,7 +124,7 @@ public:
     GlimmerConfig cfg;
     int max_seq   = 32768;
     int max_slots = 1;
-    int chunk_cap = 256;
+    int chunk_cap = 512;
 
     cudaStream_t   stream = nullptr;
     cublasHandle_t cublas = nullptr;
@@ -370,7 +370,7 @@ public:
             return;
         }
         int m_pad = (M + 15) & ~15;
-        if (M >= 8 && m_pad <= chunk_cap && fp4_lt.ready) {
+        if (M >= 2 && m_pad <= chunk_cap && fp4_lt.ready) {
             if (fp4_lt.gemm(X, W.w_packed, W.w_scale, W.swizzled, Y, M, m_pad, W.N, W.K, W.scale2, stream)) {
                 return;
             }
@@ -1159,7 +1159,7 @@ public:
                     }
                 }
 
-                bool single_dflash = active.empty() && !more_pending && assistant.loaded && (req_vis_tokens == 0);
+                bool single_dflash = active.empty() && !more_pending && assistant.loaded;
                 auto t_pf0 = std::chrono::steady_clock::now();
                 int cached = prefill_slot_with_prefix(sid, prompt, as.prefix_hit_ns, single_dflash, req_vis_ptr, req_vis_tokens);
                 GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));

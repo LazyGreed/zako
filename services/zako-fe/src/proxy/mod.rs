@@ -666,7 +666,28 @@ pub async fn handle_inference(
             }
         };
 
-        match state.client.request(upstream_req).await {
+        let upstream_header_timeout = std::env::var("ZAKO_FE_UPSTREAM_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(120);
+        let upstream_res = match tokio::time::timeout(
+            std::time::Duration::from_secs(upstream_header_timeout),
+            state.client.request(upstream_req),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                // Pre-first-byte timeout: safe to fail fast and retry next eligible peer.
+                last_err = format!(
+                    "upstream {} timed out waiting for response headers after {}s",
+                    node.name, upstream_header_timeout
+                );
+                continue;
+            }
+        };
+        match upstream_res {
             Ok(upstream_resp) => {
                 let status = upstream_resp.status();
                 let resp_headers = upstream_resp.headers().clone();

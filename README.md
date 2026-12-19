@@ -16,7 +16,7 @@
 - **DFlash2 + adaptive speculative decoding** with sync-free pinned host staging and CUDA Graph batch decode caches (`B <= 16`–`32`).
 - **Rust serving plane (`zako-fe` + `zako-worker`)** — OpenAI-compatible `/v1/chat/completions`, SSE streaming, tool calls, `response_format` grammar constraints, warm-prefix KV routing, RBAC, and built-in `/chat`, `/accounts`, `/admin`, `/docs` web apps.
 
-## Fair Live Benchmarks (`9df1466` baseline · `v0.2.0` release)
+## Fair Live Benchmarks (`v0.2.0`)
 
 All 4 live cluster rows measured on commit 9df1466 via standardized /v1/chat/completions requests (T=0.0, max_tokens=128). Decode reports peak aggregate tok/s across effort=off / high / xhigh; see Benchmarks for full per-effort matrices and 128K B=32 stress results.
 
@@ -47,8 +47,8 @@ cargo build --release -p zako-fe -p zako-worker
 ```
 
 ```bash
-services/target/release/zako-worker --pool-config pool.json --bind 0.0.0.0:8989
-services/target/release/zako-fe --bind 0.0.0.0:8990 --workers http://127.0.0.1:8989
+./target/release/zako-worker --pool-config pool.json --bind 0.0.0.0:8989
+./target/release/zako-fe --bind 0.0.0.0:8990 --workers http://127.0.0.1:8989
 ```
 
 ```bash

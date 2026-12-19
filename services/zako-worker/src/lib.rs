@@ -25,3 +25,4 @@ pub use tokenizer::{
     apply_chat_template, apply_chat_template_with_options, normalize_reasoning_effort,
     TokenizerWrapper,
 };
+pub mod systemd;
