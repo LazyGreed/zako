@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include <poll.h>
 #include "../include/zako_ipc_uds.hpp"
+#include "../include/zako_think_guard.hpp"
 
 #include "safetensors_mmap.hpp"
 #include "json_lite.hpp"

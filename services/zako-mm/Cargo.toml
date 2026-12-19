@@ -1,6 +1,6 @@
 [package]
 name = "zako-mm"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 description = "Pure-Rust multimodal preprocessor (Gemma 4 vision patchify, ZKVI SHM, token expansion, WAV/STT) for Zako"
 license = "GPL-3.0-or-later"

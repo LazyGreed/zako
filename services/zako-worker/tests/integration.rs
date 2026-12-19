@@ -2506,18 +2506,19 @@ fn gemma4_sampling_defaults_and_five_tier_think_budget_headroom() {
     assert_eq!(zako_worker::resolve_think_budget(true, true, Some("high"), Some(1000), 4096), 1000);
     assert_eq!(zako_worker::resolve_think_budget(true, true, Some("high"), Some(10000), 4096), 3277);
 
-    // Qwen 4 tiered defaults under large max_tokens (32768 -> headroom cap 26215)
+    // Qwen 4 tiered defaults under large max_tokens (32768 -> headroom cap 26215; 65536 -> 52429)
     assert_eq!(zako_worker::resolve_think_budget(false, false, Some("off"), None, 32768), 0);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("low"), None, 32768), 1024);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("medium"), None, 32768), 2048);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("high"), None, 32768), 4096);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, None, None, 32768), 4096);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("xhigh"), None, 32768), 8192);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("low"), None, 32768), 2048);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("medium"), None, 32768), 8192);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("high"), None, 32768), 16384);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, None, None, 32768), 16384);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("xhigh"), None, 32768), 26215);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("xhigh"), None, 65536), 32768);
     assert_eq!(zako_worker::resolve_think_budget(false, true, Some("high"), Some(1500), 32768), 1500);
 
     // Qwen 4 headroom clamp under max_tokens=4096 (4096 - max(256, 819) = 3277)
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("low"), None, 4096), 1024);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("medium"), None, 4096), 2048);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("low"), None, 4096), 2048);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("medium"), None, 4096), 3277);
     assert_eq!(zako_worker::resolve_think_budget(false, true, Some("high"), None, 4096), 3277);
     assert_eq!(zako_worker::resolve_think_budget(false, true, Some("xhigh"), None, 4096), 3277);
     assert_eq!(zako_worker::resolve_think_budget(false, true, Some("high"), Some(10000), 4096), 3277);
@@ -2858,4 +2859,36 @@ fn wave2_xml_schema_indentation_gemma4_and_think_budget_regressions() {
         true,
     );
     assert!(trunc.tool_calls.is_empty());
+}
+
+
+#[test]
+fn prune_historical_reasoning_default_and_opt_in() {
+    use zako_worker::domain::ChatMessage;
+    use zako_worker::http::prune_historical_reasoning;
+
+    let msgs = vec![
+        ChatMessage {
+            role: "user".into(),
+            content: serde_json::json!("hi"),
+            name: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            tool_calls: None,
+        },
+        ChatMessage {
+            role: "assistant".into(),
+            content: serde_json::json!("calling tool"),
+            name: None,
+            tool_call_id: None,
+            reasoning_content: Some("long stale thinking".into()),
+            tool_calls: None,
+        },
+    ];
+    let pruned_default = prune_historical_reasoning(&msgs, None);
+    assert_eq!(pruned_default[1].reasoning_content, None);
+    let pruned_false = prune_historical_reasoning(&msgs, Some(false));
+    assert_eq!(pruned_false[1].reasoning_content, None);
+    let kept = prune_historical_reasoning(&msgs, Some(true));
+    assert_eq!(kept[1].reasoning_content.as_deref(), Some("long stale thinking"));
 }

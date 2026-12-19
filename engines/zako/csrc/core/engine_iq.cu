@@ -25,6 +25,7 @@
 #include <poll.h>
 #include <cstdlib>
 #include "../include/zako_ipc_uds.hpp"
+#include "../include/zako_think_guard.hpp"
 #include "qwen_batch_ipc.hpp"
 #include <cstring>
 #include <cstdint>
@@ -1608,14 +1609,13 @@ int main(int argc, char** argv) {
                             eng.adaptive_spec_ctrl.observe(1, used_vt_sb - 1, n_acc, df_ms);
                         }
                         bool hit_stop = false;
-                        Qwen4IQEngine::SamplingParams sp_tb;
-                        sp_tb.thinking_token_budget = r0.think_budget;
+                        r0.sp.thinking_token_budget = r0.think_budget;
                         const bool df_state_updated = run_df_tree || df_use_sample;
                         for (int k = 0; k < n_acc; ++k) {
                             r0.pos++;
                             r0.cur_tok = df_toks[k];
                             if (!df_state_updated) {
-                                sp_tb.apply_think_budget(r0.in_think, r0.think_tokens_generated, r0.cur_tok);
+                                r0.sp.apply_think_budget(r0.in_think, r0.think_tokens_generated, r0.cur_tok);
                                 r0.gen_counts[r0.cur_tok]++;
                                 r0.recent_set.insert(r0.cur_tok);
                             }

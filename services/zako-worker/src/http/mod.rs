@@ -609,8 +609,32 @@ pub fn resolve_sampling_for_mode(
     }
 }
 
+/// Strip historical assistant `reasoning_content` unless `preserve_thinking`
+/// is explicitly `Some(true)`. Keeping prior turns free of `<think>` traces
+/// keeps the prompt strictly append-only (preserving 99% Radix KV prefix cache
+/// hits), prevents +5K/turn context bloat in long agentic tool loops, and
+/// breaks Qwen4 in-context self-copying of long/aborted thinking turns.
+pub fn prune_historical_reasoning(
+    messages: &[ChatMessage],
+    preserve_thinking: Option<bool>,
+) -> Vec<ChatMessage> {
+    if preserve_thinking == Some(true) {
+        return messages.to_vec();
+    }
+    messages
+        .iter()
+        .map(|m| {
+            let mut mc = m.clone();
+            if mc.role == "assistant" {
+                mc.reasoning_content = None;
+            }
+            mc
+        })
+        .collect()
+}
+
 /// Resolve effective `think_budget` token cap for Gemma 4 (512/1024/2048/unlimited)
-/// and Qwen 4 (1024/2048/4096/8192) reasoning-effort tiers, then clamp to leave
+/// and Qwen 4 (2048/8192/16384/32768) reasoning-effort tiers, then clamp to leave
 /// at least 20% (min 256) answer headroom when thinking is enabled and `max_tokens > 256`.
 pub fn resolve_think_budget(
     is_gemma4: bool,
@@ -637,11 +661,11 @@ pub fn resolve_think_budget(
         },
         None => match normalize_reasoning_effort(effort) {
             Some("off") => 0,
-            Some("low") => 1024,
-            Some("medium") => 2048,
-            Some("high") | None => 4096,
-            Some("xhigh") => 8192,
-            Some(_) => 4096,
+            Some("low") => 2048,
+            Some("medium") => 8192,
+            Some("high") | None => 16384,
+            Some("xhigh") => 32768,
+            Some(_) => 16384,
         },
     };
     if max_tokens > 256 {
@@ -1144,10 +1168,11 @@ async fn handle_chat_completions(
         }
     }
 
+    let prompt_messages = prune_historical_reasoning(&mm.messages, req.preserve_thinking);
     let (mut prompt_ids, starts_in_think) = match crate::tokenizer::encode_chat_prompt_safe(
         &tok,
         &canonical,
-        &mm.messages,
+        &prompt_messages,
         req.tools.as_deref(),
         eff_reasoning_effort,
         eff_enable_thinking,
