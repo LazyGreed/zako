@@ -790,6 +790,10 @@ private:
             }
         }
 
+        return finalize_unique_misses();
+    }
+
+    int finalize_unique_misses() {
         int n_miss = (int)scratch_misses.size();
         if (n_miss == 0) return 0;
         if (n_miss == 1) {
@@ -827,6 +831,44 @@ private:
         return (int)scratch_unique_jobs.size();
     }
 
+    int prepare_unique_misses_batch_independent(
+        const int64_t* token_ids,
+        int B,
+        int64_t* p0_arr,
+        int64_t* p1_arr,
+        uint16_t* out_bf16
+    ) {
+        scratch_misses.clear();
+        scratch_unique_jobs.clear();
+        scratch_dup_copies.clear();
+
+        for (int b = 0; b < B; ++b) {
+            const int64_t p0 = p0_arr[b];
+            const int64_t p1 = p1_arr[b];
+            const int64_t s0 = token_ids[b];
+            const int64_t s1 = (p1 == eos_id) ? eos_id : p1;
+            const int64_t s2 = (p1 == eos_id || p0 == eos_id) ? eos_id : p0;
+            p0_arr[b] = p1;
+            p1_arr[b] = s0;
+
+            const int64_t m2 = (s0 * mult[0]) ^ (s1 * mult[1]);
+            const int64_t m3 = m2 ^ (s2 * mult[2]);
+
+            for (int h = 0; h < 16; ++h) {
+                const int64_t mixed = (h < 8) ? m2 : m3;
+                const int64_t r_id = py_mod(mixed, vsizes[h]) + offsets[h];
+                uint16_t* dst = out_bf16 + ((size_t)b * 16 + h) * dim;
+                const size_t cslot = (size_t)((uint64_t)r_id * 11400714819323198485ULL) & (PLE_CACHE_SZ - 1);
+                if (ple_cache_keys[cslot] == r_id) {
+                    std::memcpy(dst, ple_cache_vals.data() + cslot * dim, dim * 2);
+                } else {
+                    scratch_misses.push_back({r_id, cslot, dst, -1, 0});
+                }
+            }
+        }
+        return finalize_unique_misses();
+    }
+
     void finish_unique_misses(int n_uniq) {
         for (const auto& cp : scratch_dup_copies) {
             std::memcpy(cp.dst, cp.src, (size_t)dim * 2);
@@ -839,9 +881,9 @@ private:
     }
 
 public:
+private:
     template <typename OverlapFn>
-    void lookup_bf16_overlapped(const int64_t* token_ids, int T, uint16_t* out_bf16, OverlapFn&& overlap_fn) {
-        int n_uniq = prepare_unique_misses(token_ids, T, out_bf16);
+    void run_unique_misses_overlapped(int n_uniq, OverlapFn&& overlap_fn) {
         if (n_uniq >= 4) {
             pool.start(this, scratch_unique_jobs.data(), n_uniq);
             try {
@@ -859,6 +901,26 @@ public:
             }
         }
         if (n_uniq > 0) finish_unique_misses(n_uniq);
+    }
+
+public:
+    template <typename OverlapFn>
+    void lookup_bf16_overlapped(const int64_t* token_ids, int T, uint16_t* out_bf16, OverlapFn&& overlap_fn) {
+        int n_uniq = prepare_unique_misses(token_ids, T, out_bf16);
+        run_unique_misses_overlapped(n_uniq, std::forward<OverlapFn>(overlap_fn));
+    }
+
+    template <typename OverlapFn>
+    void lookup_bf16_batch_independent_overlapped(
+        const int64_t* token_ids,
+        int B,
+        int64_t* p0_arr,
+        int64_t* p1_arr,
+        uint16_t* out_bf16,
+        OverlapFn&& overlap_fn
+    ) {
+        int n_uniq = prepare_unique_misses_batch_independent(token_ids, B, p0_arr, p1_arr, out_bf16);
+        run_unique_misses_overlapped(n_uniq, std::forward<OverlapFn>(overlap_fn));
     }
 
     // Exact Python/PyTorch modulo for signed int64 with positive divisor d: returns [0, d-1]

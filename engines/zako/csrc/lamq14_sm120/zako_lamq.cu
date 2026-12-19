@@ -105,14 +105,19 @@ public:
         if (s < 0 || s >= (int)slot_caches.size()) return;
         if (bound_slot >= 0 && bound_slot < (int)slot_caches.size()) {
             slot_caches[bound_slot].seen_tokens = cache.seen_tokens;
+            ple_cpu.get_ctx(slot_caches[bound_slot].ple_p0, slot_caches[bound_slot].ple_p1);
         }
         cache = slot_caches[s];
+        ple_cpu.set_ctx(cache.ple_p0, cache.ple_p1);
         bound_slot = s;
     }
 
     void sync_bound_slot() {
         if (bound_slot >= 0 && bound_slot < (int)slot_caches.size()) {
             slot_caches[bound_slot].seen_tokens = cache.seen_tokens;
+            ple_cpu.get_ctx(slot_caches[bound_slot].ple_p0, slot_caches[bound_slot].ple_p1);
+            cache.ple_p0 = slot_caches[bound_slot].ple_p0;
+            cache.ple_p1 = slot_caches[bound_slot].ple_p1;
         }
     }
 

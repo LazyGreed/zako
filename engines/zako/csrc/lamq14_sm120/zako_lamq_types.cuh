@@ -396,6 +396,8 @@ struct EngineCache {
 
     // PLE conv state (layer 1: st_len = 3 * 3 = 9)
     __nv_bfloat16* ple_conv = nullptr; // [9, 8192]
+    int64_t ple_p0 = 248044;
+    int64_t ple_p1 = 248044;
 
     // FullAttn KV (10 layers, Two-Tier: Tier 0 GDDR7 VRAM [0..kv_vram_cap) + Tier 1 Pinned Host UVA [kv_vram_cap..max_seq))
     std::vector<int8_t*> k_q8;      // [2, kv_vram_cap, 256] (VRAM)
@@ -418,6 +420,8 @@ struct EngineCache {
     void init(int cap, int req_kv_mode = 1, int kv_vram_cap_override = -1, int kv_uva_cap_override = -1) {
         max_seq = cap;
         seen_tokens = 0;
+        ple_p0 = 248044;
+        ple_p1 = 248044;
         kv_mode = req_kv_mode;
         gdn_conv.resize(40, nullptr);
         gdn_rec.resize(40, nullptr);
@@ -483,6 +487,8 @@ struct EngineCache {
 
     void reset() {
         seen_tokens = 0;
+        ple_p0 = 248044;
+        ple_p1 = 248044;
         for (int i = 0; i < 40; ++i) {
             if (gdn_conv[i]) CUDA_CHECK(cudaMemset(gdn_conv[i], 0, 3 * 8192 * 2));
             if (gdn_rec[i]) CUDA_CHECK(cudaMemset(gdn_rec[i], 0, 32 * 128 * 128 * 4));

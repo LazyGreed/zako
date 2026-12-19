@@ -1130,13 +1130,24 @@
             sync_bound_slot();
             return out;
         }
-        ple_cpu.lookup_bf16_overlapped(tok_ids.data(), B, h_ple_emb_pin, [&]() {
-            embed_cpu.lookup_bf16(tok_ids.data(), B, h_x_emb_pin);
-        });
         std::vector<int> batch_pos(B);
         for (int b = 0; b < B; ++b) {
             batch_pos[b] = slot_caches[slots[b]].seen_tokens;
             if (batch_pos[b] >= slot_caches[slots[b]].max_seq) return out;
+        }
+        std::vector<int64_t> batch_ple_p0(B);
+        std::vector<int64_t> batch_ple_p1(B);
+        for (int b = 0; b < B; ++b) {
+            batch_ple_p0[b] = slot_caches[slots[b]].ple_p0;
+            batch_ple_p1[b] = slot_caches[slots[b]].ple_p1;
+        }
+        ple_cpu.lookup_bf16_batch_independent_overlapped(
+            tok_ids.data(), B, batch_ple_p0.data(), batch_ple_p1.data(), h_ple_emb_pin, [&]() {
+                embed_cpu.lookup_bf16(tok_ids.data(), B, h_x_emb_pin);
+            });
+        for (int b = 0; b < B; ++b) {
+            slot_caches[slots[b]].ple_p0 = batch_ple_p0[b];
+            slot_caches[slots[b]].ple_p1 = batch_ple_p1[b];
         }
         CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)B * H * 2, cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)B * H * 2, cudaMemcpyHostToDevice, stream));
@@ -1148,6 +1159,9 @@
             slot_caches[slots[b]].seen_tokens += 1;
         }
         cache.seen_tokens = slot_caches[bound_slot].seen_tokens;
+        cache.ple_p0 = slot_caches[bound_slot].ple_p0;
+        cache.ple_p1 = slot_caches[bound_slot].ple_p1;
+        ple_cpu.set_ctx(cache.ple_p0, cache.ple_p1);
         acc_steps += B;
         return out;
     }
