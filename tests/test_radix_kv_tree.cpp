@@ -166,6 +166,56 @@ int main() {
     uint64_t p0_hash = RadixKvTree::hash_single_page(parity_toks.data(), 256);
     uint64_t p1_hash = RadixKvTree::hash_page_chain(p0_hash, parity_toks.data() + 256, 256);
     printf("PARITY_256_P0=%016" PRIx64 " PARITY_256_P1=%016" PRIx64 "\n", p0_hash, p1_hash);
+    // 8. GreedyDual-Size: hot small leaf survives over newer cold larger leaf.
+    {
+        PagedKvPool p2;
+        p2.init(4, 4, 8, 8, 16, 1024, nullptr);
+        RadixKvTree t2(4);
+        p2.set_evict_callback([&](int32_t min_pages) {
+            return t2.evict_lru_leaves(p2, min_pages);
+        });
+        auto hot_small = make_pages({10});           // 1 page
+        auto cold_big  = make_pages({20, 21, 22});   // 3 pages
+        assert(p2.ensure_slot_pages(0, 4));
+        assert(t2.insert_prefix(p2, hot_small, p2.slot_pages(0)) == 1);
+        p2.release_slot(0);
+        // Hit hot_small twice so its GD-Size priority >> cold_big
+        assert(t2.match_prefix(hot_small).matched_pages == 1);
+        assert(t2.match_prefix(hot_small).matched_pages == 1);
+
+        assert(p2.ensure_slot_pages(1, 12));
+        assert(t2.insert_prefix(p2, cold_big, p2.slot_pages(1)) == 3);
+        p2.release_slot(1);
+
+        // Allocate 6 pages -> must evict cold_big (newer, larger, cold) and preserve hot_small!
+        assert(p2.ensure_slot_pages(2, 24));
+        assert(t2.match_prefix(hot_small).matched_pages == 1);
+        assert(t2.match_prefix(cold_big).matched_pages == 0);
+        p2.release_slot(2);
+    }
+
+    // 9. Fork/end-only GDN checkpoint pruning: linear interior checkpoint pruned before fork/leaf.
+    {
+        PagedKvPool p3;
+        p3.init(4, 4, 8, 8, 16, 1024, nullptr);
+        RadixKvTree t3(4);
+        auto seq = make_pages({30, 31, 32});
+        assert(p3.ensure_slot_pages(0, 12));
+        auto pages = p3.slot_pages(0);
+        auto ck_lin  = std::make_shared<RadixGdnCheckpoint>(); ck_lin->pos = 4;  ck_lin->bytes = 1000;
+        auto ck_leaf = std::make_shared<RadixGdnCheckpoint>(); ck_leaf->pos = 12; ck_leaf->bytes = 1000;
+        assert(t3.insert_prefix(p3, std::vector<int64_t>(seq.begin(), seq.begin() + 4),
+                                std::vector<int32_t>(pages.begin(), pages.begin() + 1), ck_lin) == 1);
+        assert(t3.insert_prefix(p3, seq, pages, ck_leaf) == 2);
+        // Touch linear interior node so it has newer last_used than leaf; trim must STILL prune linear first!
+        assert(t3.match_prefix(std::vector<int64_t>(seq.begin(), seq.begin() + 4)).ckpt_pages == 1);
+        t3.trim_gdn_checkpoints(1000);
+        assert(t3.gdn_ckpt_count() == 1);
+        assert(t3.match_prefix(seq).ckpt_pages == 3); // leaf checkpoint survived!
+        assert(t3.match_prefix(std::vector<int64_t>(seq.begin(), seq.begin() + 4)).ckpt_pages == 0);
+        p3.release_slot(0);
+    }
+
     printf("ALL_RADIX_KV_TREE_TESTS_PASSED!\n");
     return 0;
 }

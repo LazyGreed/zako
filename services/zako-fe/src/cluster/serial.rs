@@ -391,9 +391,6 @@ impl ClusterInner {
         let actual = if group.is_some_and(|g| g.strategy == "priority") {
             nodes[0].clone()
         } else {
-            if nodes.iter().any(|n| n.active_requests == 0) {
-                nodes.retain(|n| n.active_requests == 0);
-            }
             let cursor = cluster.rr_cursor.fetch_add(1, Ordering::Relaxed);
             let hinted = if group.is_some_and(|g| g.strategy == "round_robin") {
                 None
@@ -408,9 +405,15 @@ impl ClusterInner {
                         .copied()
                 })
             };
-            hinted
-                .cloned()
-                .unwrap_or_else(|| nodes[cursor % nodes.len()].clone())
+            if let Some(warm) = hinted {
+                warm.clone()
+            } else {
+                let mut pool_nodes = nodes.clone();
+                if pool_nodes.iter().any(|n| n.active_requests == 0) {
+                    pool_nodes.retain(|n| n.active_requests == 0);
+                }
+                pool_nodes[cursor % pool_nodes.len()].clone()
+            }
         };
         self.record_shadow(w, hint, &nodes, &actual);
         actual
@@ -1465,5 +1468,35 @@ mod tests {
         assert!(shadow_scores(&c).is_none());
         assert!(shadow_trace(&c).is_empty());
         drop(lease);
+    }
+
+    #[tokio::test]
+    async fn warm_prefix_hint_beats_cold_idle_peer_when_slots_free() {
+        let c = ClusterState::with_serial_models(QWEN4);
+        c.apply_heartbeat(
+            "a",
+            &json!({"url":"http://a", "models":[{"id":QWEN4,"dispatch_concurrency":2}]}),
+            1.0,
+        );
+        c.apply_heartbeat(
+            "b",
+            &json!({"url":"http://b", "models":[{"id":QWEN4,"dispatch_concurrency":2}]}),
+            1.0,
+        );
+        // Seed warm prefix hint on node "a" and hold 1 active lease on "a" (still has 1 free slot).
+        let key = prefix("u1", QWEN4, PROMPT).unwrap();
+        c.inner
+            .write()
+            .unwrap()
+            .serial
+            .hints
+            .push_back((key, "http://a".into(), Instant::now()));
+        let (first, l1) = c.reserve(QWEN4, None, &[], Some(("u1", 0)), PROMPT).await.unwrap();
+        assert_eq!(first.name, "a");
+        // Node "a" has active_requests=1 (free_slots=1), node "b" is idle (active_requests=0).
+        // Second request with same warm prefix must still route to KV-holding peer "a".
+        let (second, l2) = c.reserve(QWEN4, None, &[], Some(("u1", 0)), PROMPT).await.unwrap();
+        assert_eq!(second.name, "a");
+        drop((l1, l2));
     }
 }

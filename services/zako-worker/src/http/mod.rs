@@ -119,6 +119,34 @@ impl AppState {
     }
 }
 
+fn parse_response_format(rf: Option<&serde_json::Value>) -> (u8, String) {
+    let Some(obj) = rf.and_then(|v| v.as_object()) else {
+        return (0, String::new());
+    };
+    let kind = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match kind.as_str() {
+        "json_object" => (1, String::new()),
+        "json_value" => (2, String::new()),
+        "json_schema" => {
+            let mut keys: Vec<String> = obj
+                .get("json_schema")
+                .and_then(|js| js.get("schema"))
+                .and_then(|sc| sc.get("properties"))
+                .and_then(|p| p.as_object())
+                .map(|map| map.keys().cloned().collect())
+                .unwrap_or_default();
+            keys.sort();
+            (1, keys.join(","))
+        }
+        _ => (0, String::new()),
+    }
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1104,6 +1132,8 @@ async fn handle_chat_completions(
         sampling.max_new,
     );
 
+    let (grammar_mode, schema_keys) = parse_response_format(req.response_format.as_ref());
+
     let add_req = AddRequest {
         max_new: sampling.max_new,
         temperature: sampling.temperature,
@@ -1116,12 +1146,12 @@ async fn handle_chat_completions(
         repetition_penalty: sampling.repetition_penalty,
         seed: req.seed,
         think_budget,
-        grammar_mode: 0,
+        grammar_mode,
         mode_id: 0,
         stop_ids,
         prompt_ids,
         vis_shm: vis_shm_name,
-        schema_keys: String::new(),
+        schema_keys,
     };
 
     let extra_flags = if starts_in_think {
@@ -1850,6 +1880,7 @@ async fn handle_completions(
         .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
 
     let stop_ids = resolve_stop_ids(&tok, req.stop.as_ref());
+    let (grammar_mode, schema_keys) = parse_response_format(req.response_format.as_ref());
     let add_req = AddRequest {
         max_new: req.max_tokens,
         temperature: req.temperature,
@@ -1862,12 +1893,12 @@ async fn handle_completions(
         repetition_penalty: req.repetition_penalty,
         seed: req.seed,
         think_budget: 0,
-        grammar_mode: 0,
+        grammar_mode,
         mode_id: 0,
         stop_ids,
         prompt_ids,
         vis_shm: String::new(),
-        schema_keys: String::new(),
+        schema_keys,
     };
 
     let (_, mut rx) = match handle.generate_stream(add_req).await {
@@ -2341,6 +2372,39 @@ mod tests {
         assert_eq!(
             err_line,
             "[zako-worker] req endpoint=/v1/chat/completions model=qwen4-35b-a3b stream=false status=500 prompt=0 cached=0 comp=0 ttft_ms=- total_ms=12.3 prefill_tok_s=- decode_tok_s=- spec_accept=- finish=error"
+        );
+    }
+
+    #[test]
+    fn parse_response_format_maps_json_modes_and_schema_keys() {
+        assert_eq!(parse_response_format(None), (0, String::new()));
+        assert_eq!(
+            parse_response_format(Some(&serde_json::json!({"type": "text"}))),
+            (0, String::new())
+        );
+        assert_eq!(
+            parse_response_format(Some(&serde_json::json!({"type": "json_object"}))),
+            (1, String::new())
+        );
+        assert_eq!(
+            parse_response_format(Some(&serde_json::json!({"type": "json_value"}))),
+            (2, String::new())
+        );
+        assert_eq!(
+            parse_response_format(Some(&serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "score": {"type": "number"},
+                            "answer": {"type": "string"}
+                        }
+                    }
+                }
+            }))),
+            (1, "answer,score".to_string())
         );
     }
 }

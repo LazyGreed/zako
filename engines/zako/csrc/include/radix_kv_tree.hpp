@@ -43,6 +43,8 @@ public:
         std::vector<uint64_t> page_hashes;
         std::unordered_map<uint64_t, std::unique_ptr<Node>> children;
         uint64_t last_used = 0ULL;
+        uint32_t hit_count = 1U;
+        double gd_priority = 0.0;
         std::shared_ptr<RadixGdnCheckpoint> gdn_ckpt;
     };
 
@@ -144,6 +146,7 @@ public:
         gdn_ckpt_bytes_ = 0;
         gdn_ckpt_count_ = 0;
         clock_ = 0;
+        gd_L_ = 0.0;
         hits_ = 0;
         misses_ = 0;
         evictions_ = 0;
@@ -190,7 +193,7 @@ public:
             );
             if (common == 0) break;
 
-            child->last_used = now;
+            touch_node(child, now, true);
             for (int i = 0; i < common; ++i) {
                 res.phys_pages.push_back(child->phys_pages[static_cast<size_t>(i)]);
             }
@@ -238,7 +241,6 @@ public:
                 auto leaf = std::make_unique<Node>();
                 leaf->parent = cur;
                 leaf->edge_key = key;
-                leaf->last_used = now;
                 const int rem = total_pages - pg_off;
                 leaf->tokens.assign(
                     prompt_ids.begin() + static_cast<ptrdiff_t>(pg_off) * page_tokens_,
@@ -270,6 +272,7 @@ public:
                 }
                 newly_pinned += rem;
                 cached_pages_ += rem;
+                touch_node(leaf.get(), now, false);
                 Node* leaf_ptr = leaf.get();
                 cur->children.emplace(key, std::move(leaf));
                 cur = leaf_ptr;
@@ -289,7 +292,7 @@ public:
                 auto split_parent = std::make_unique<Node>();
                 split_parent->parent = cur;
                 split_parent->edge_key = child->edge_key;
-                split_parent->last_used = now;
+                split_parent->hit_count = child->hit_count;
                 split_parent->tokens.assign(
                     child->tokens.begin(),
                     child->tokens.begin() + static_cast<ptrdiff_t>(common) * page_tokens_
@@ -320,6 +323,8 @@ public:
                 );
                 moved_child->parent = split_parent.get();
                 moved_child->edge_key = hash_single_page(moved_child->tokens.data(), page_tokens_);
+                recompute_gd_priority(moved_child.get());
+                touch_node(split_parent.get(), now, false);
                 const uint64_t tail_key = moved_child->edge_key;
                 split_parent->children.emplace(tail_key, std::move(moved_child));
 
@@ -331,7 +336,7 @@ public:
                 continue;
             }
 
-            child->last_used = now;
+            touch_node(child, now, true);
             cur = child;
             if (!cur->page_hashes.empty()) cur_hash = cur->page_hashes.back();
             pg_off += edge_pages;
@@ -348,6 +353,7 @@ public:
         while (freed < min_pages) {
             Node* victim = find_oldest_evictable_leaf(root_.get(), pool);
             if (!victim) break;
+            if (victim->gd_priority > gd_L_) gd_L_ = victim->gd_priority;
             for (uint64_t h : victim->page_hashes) {
                 record_delta(false, h);
             }
@@ -430,6 +436,25 @@ private:
         return true;
     }
 
+    void recompute_gd_priority(Node* node) const noexcept {
+        if (!node) return;
+        const double sz = static_cast<double>(std::max<size_t>(1, node->phys_pages.size()));
+        node->gd_priority = gd_L_ + static_cast<double>(std::max<uint32_t>(1U, node->hit_count)) / sz;
+    }
+
+    void touch_node(Node* node, uint64_t now, bool count_hit) const noexcept {
+        if (!node) return;
+        node->last_used = now;
+        if (count_hit && node->hit_count < UINT32_MAX) ++node->hit_count;
+        recompute_gd_priority(node);
+    }
+
+    static bool is_better_leaf_victim(const Node* cand, const Node* best) noexcept {
+        if (!best) return true;
+        if (cand->gd_priority != best->gd_priority) return cand->gd_priority < best->gd_priority;
+        return cand->last_used < best->last_used;
+    }
+
     Node* find_oldest_evictable_leaf(Node* cur, const PagedKvPool& pool) const noexcept {
         if (!cur) return nullptr;
         if (cur->children.empty()) {
@@ -438,11 +463,25 @@ private:
         Node* best = nullptr;
         for (const auto& kv : cur->children) {
             Node* cand = find_oldest_evictable_leaf(kv.second.get(), pool);
-            if (cand && (!best || cand->last_used < best->last_used)) {
+            if (cand && is_better_leaf_victim(cand, best)) {
                 best = cand;
             }
         }
         return best;
+    }
+
+    // Prefer pruning linear-chain interior checkpoints (1 child) before fork (>=2) or leaf/end (0).
+    static bool is_better_gdn_victim(const Node* cand, const Node* best) noexcept {
+        if (!best) return true;
+        const bool cand_linear = (cand->children.size() == 1);
+        const bool best_linear = (best->children.size() == 1);
+        if (cand_linear != best_linear) return cand_linear;
+        const double c_score = static_cast<double>(std::max<uint32_t>(1U, cand->hit_count)) /
+                               static_cast<double>(std::max<size_t>(1, cand->gdn_ckpt->bytes));
+        const double b_score = static_cast<double>(std::max<uint32_t>(1U, best->hit_count)) /
+                               static_cast<double>(std::max<size_t>(1, best->gdn_ckpt->bytes));
+        if (c_score != b_score) return c_score < b_score;
+        return cand->last_used < best->last_used;
     }
 
     Node* find_oldest_gdn_node(Node* cur) const noexcept {
@@ -450,7 +489,7 @@ private:
         Node* best = (cur->gdn_ckpt != nullptr) ? cur : nullptr;
         for (const auto& kv : cur->children) {
             Node* cand = find_oldest_gdn_node(kv.second.get());
-            if (cand && (!best || cand->last_used < best->last_used)) {
+            if (cand && is_better_gdn_victim(cand, best)) {
                 best = cand;
             }
         }
@@ -492,6 +531,7 @@ private:
     size_t gdn_ckpt_bytes_ = 0;
     size_t gdn_ckpt_count_ = 0;
     uint64_t clock_ = 0;
+    double gd_L_ = 0.0;
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
     uint64_t evictions_ = 0;
