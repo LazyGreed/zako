@@ -300,8 +300,27 @@
                             qwen4_qsa_score_groups_sm120_kernel<<<sg, 128, 0, stream>>>(
                                 d_bf16_c, sc.qsa_k_cmp[fi], nullptr, sp_b, d_qsa_scores, 1, sc.max_groups);
                         }
-                        qwen4_qsa_topk512_sm120_kernel<<<1, 256, 0, stream>>>(
-                            d_qsa_scores, nullptr, sp_b, d_qsa_top_g, d_qsa_top_c, 1, sc.max_groups);
+                        {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+                            if (active_groups > 512) {
+                                cudaLaunchConfig_t lcfg{};
+                                lcfg.gridDim = dim3(1);
+                                lcfg.blockDim = dim3(256);
+                                lcfg.stream = stream;
+                                cudaLaunchAttribute lattr{};
+                                lattr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                                lattr.val.programmaticStreamSerializationAllowed = 1;
+                                lcfg.attrs = &lattr;
+                                lcfg.numAttrs = 1;
+                                cudaLaunchKernelEx(&lcfg, qwen4_qsa_topk512_sm120_kernel,
+                                    d_qsa_scores, (const int*)nullptr, sp_b, d_qsa_top_g, d_qsa_top_c, 1, sc.max_groups);
+                            } else
+#endif
+                            {
+                                qwen4_qsa_topk512_sm120_kernel<<<1, 256, 0, stream>>>(
+                                    d_qsa_scores, nullptr, sp_b, d_qsa_top_g, d_qsa_top_c, 1, sc.max_groups);
+                            }
+                        }
                         const int n_sp = qsa_choose_splits(sp_b, 1);
                         if (sc.kv_mode == 3) {
                             qwen4_qsa_attend_gqa8_splitk_kernel<true><<<dim3(2, n_sp, 1), 128, 0, stream>>>(
@@ -422,7 +441,8 @@
                     const int* p_tile = pos_dev ? (pos_dev + qt0) : nullptr;
                     int sp_tile = start_pos + qt0;
                     int active_groups = (p_tile != nullptr) ? cache.max_groups : std::min(cache.max_groups, (sp_tile + nt + 3) / 4);
-                    if (active_groups > 512 || p_tile != nullptr) {
+                    const bool ran_qsa_score = (active_groups > 512 || p_tile != nullptr);
+                    if (ran_qsa_score) {
                         if (nt >= 4 && !is_verify) {
                             int gx = std::min((active_groups + 31) / 32, 256);
                             dim3 sg(std::max(1, gx), (nt + 15) / 16);
@@ -435,8 +455,27 @@
                                 d_bf16_c + (size_t)qt0 * 512, cache.qsa_k_cmp[fi], p_tile, sp_tile, d_qsa_scores, nt, cache.max_groups);
                         }
                     }
-                    qwen4_qsa_topk512_sm120_kernel<<<nt, 256, 0, stream>>>(
-                        d_qsa_scores, p_tile, sp_tile, d_qsa_top_g, d_qsa_top_c, nt, cache.max_groups);
+                    {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+                        if (ran_qsa_score) {
+                            cudaLaunchConfig_t lcfg{};
+                            lcfg.gridDim = dim3(nt);
+                            lcfg.blockDim = dim3(256);
+                            lcfg.stream = stream;
+                            cudaLaunchAttribute lattr{};
+                            lattr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                            lattr.val.programmaticStreamSerializationAllowed = 1;
+                            lcfg.attrs = &lattr;
+                            lcfg.numAttrs = 1;
+                            cudaLaunchKernelEx(&lcfg, qwen4_qsa_topk512_sm120_kernel,
+                                d_qsa_scores, p_tile, sp_tile, d_qsa_top_g, d_qsa_top_c, nt, cache.max_groups);
+                        } else
+#endif
+                        {
+                            qwen4_qsa_topk512_sm120_kernel<<<nt, 256, 0, stream>>>(
+                                d_qsa_scores, p_tile, sp_tile, d_qsa_top_g, d_qsa_top_c, nt, cache.max_groups);
+                        }
+                    }
 
                     // QSA Attention: 1-pass direct kernel for nt >= 32 (zero split-K scratch/reduce!), split-K for small T
                     if (nt >= 32) {

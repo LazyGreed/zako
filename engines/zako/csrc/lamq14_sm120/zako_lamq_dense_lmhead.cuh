@@ -8,7 +8,7 @@
     void dispatch_dense_batched(const DenseLinearGPU& lin, const __nv_bfloat16* x, Tout* y, int T, cudaStream_t st, float* f32_rot, bool x_already_rot = false) {
         if (lin.fmt == FMT_NVFP4R) {
             int total_blks = T * (lin.N >> 4);
-            block16_rht_in_sm120_kernel<__nv_bfloat16><<<(total_blks * 16 + 255) / 256, 256, 0, st>>>(x, lin.d_s_in, f32_rot, T, lin.N);
+            block16_rht_in_sm120_kernel<__nv_bfloat16><<<(total_blks + 255) / 256, 256, 0, st>>>(x, lin.d_s_in, f32_rot, T, lin.N);
             lamq_nvfp4r_gemm_t_sm120_kernel<Tout, MAX_T><<<(lin.M + 3) / 4, 128, 0, st>>>(
                 f32_rot, (const uint8_t*)lin.d_codes, lin.d_bscales, lin.d_outer, y, lin.M, lin.N, T);
             return;
@@ -40,7 +40,7 @@
         if (T == 1) {
             if (lin.fmt == FMT_NVFP4R) {
                 int blks = (lin.N >> 4);
-                block16_rht_in_sm120_kernel<__nv_bfloat16><<<(blks * 16 + 255) / 256, 256, 0, stream>>>(x, lin.d_s_in, d_f32_a, 1, lin.N);
+                block16_rht_in_sm120_kernel<__nv_bfloat16><<<(blks + 255) / 256, 256, 0, stream>>>(x, lin.d_s_in, d_f32_a, 1, lin.N);
                 if (lin.N == 256) {
                     lamq_nvfp4r_gemv_n256_32r_kernel<float><<<(lin.M + 31) / 32, 128, 0, stream>>>(
                         d_f32_a, (const uint8_t*)lin.d_codes, lin.d_bscales, lin.d_outer, y_f32, lin.M);
@@ -80,7 +80,7 @@
             if (lin.fmt == FMT_NVFP4R) {
                 int blks = (lin.N >> 4);
                 int threads = 256;
-                int grid = (blks * 16 + threads - 1) / threads;
+                int grid = (blks + threads - 1) / threads;
                 block16_rht_in_sm120_kernel<__nv_bfloat16><<<grid, threads, 0, stream>>>(x, lin.d_s_in, d_f32_a, 1, lin.N);
                 lamq_nvfp4r_gemv_sm120_kernel<<<(lin.M + 3) / 4, 128, 0, stream>>>(
                     d_f32_a, (const uint8_t*)lin.d_codes, lin.d_bscales, lin.d_outer, y_f32, lin.M, lin.N);
@@ -163,7 +163,7 @@
         if (!x_already_rot) {
             if (lin.fmt == FMT_NVFP4R) {
                 int total_blks = T * (lin.N >> 4);
-                block16_rht_in_sm120_kernel<__nv_bfloat16, __nv_bfloat16><<<(total_blks * 16 + 255) / 256, 256, 0, stream>>>(x, lin.d_s_in, d_bf16_a, T, lin.N);
+                block16_rht_in_sm120_kernel<__nv_bfloat16, __nv_bfloat16><<<(total_blks + 255) / 256, 256, 0, stream>>>(x, lin.d_s_in, d_bf16_a, T, lin.N);
             } else {
                 launch_fwht_rht_bf16_in_bf16(x, lin.d_s_in, d_bf16_a, T, lin.N, stream);
             }

@@ -1751,6 +1751,9 @@ __global__ void qwen4_qsa_score_groups_sm120_kernel(
             scores[(int64_t)t * max_groups + g] = sc;
         }
     }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.launch_dependents;");
+#endif
 }
 
 // Tiled BF16 Tensor-Core QSA group scorer for T >= 4 (16x less cmp bandwidth, 128x fewer blocks at 131K!)
@@ -1868,6 +1871,9 @@ __global__ void qwen4_qsa_score_groups_tc_sm120_kernel(
         }
         __syncthreads();
     }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.launch_dependents;");
+#endif
 }
 
 // Fast GPU top-512 selection from scores[t, 0..completed-1] (4-pass 8-bit SMEM Radix Select + warp-ballot tie-break!)
@@ -1902,6 +1908,9 @@ __global__ void qwen4_qsa_topk512_sm120_kernel(
     int tid = threadIdx.x;
     if (tid == 0) { s_prefix = 0u; s_rem = 512u; }
     __syncthreads();
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.wait;");
+#endif
 
     // Wave 11: 3-pass (11+10+10-bit) float4 vectorized radix select (16x less pass-0 atomic contention, 25% less DRAM traffic)
     // QSA scores are non-negative ReLU sums (bit 31 == 0).

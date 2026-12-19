@@ -631,6 +631,8 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
         }
     };
 
+    warmup_batch_decode_graphs(*this, total_kv_slots);
+
     if (!uds_client) {
         std::printf("READY\n");
         std::fflush(stdout);

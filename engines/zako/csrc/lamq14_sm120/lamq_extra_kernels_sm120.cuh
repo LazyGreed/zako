@@ -56,31 +56,89 @@ __global__ void block16_rht_in_sm120_kernel(
     Tout* __restrict__ y,
     int B, int N
 ) {
-    // Each warp handles 2 blocks of 16 elements (lane 0..15 and lane 16..31)
-    int blk_idx = (blockIdx.x * blockDim.x + threadIdx.x) >> 4;
-    int lane16 = threadIdx.x & 15;
+    // Wave 2B: 1 thread per block-16 (128-bit vectorized loads/stores + in-register butterfly, zero shuffles)
+    __shared__ float s_sign[16];
+    if (threadIdx.x < 16) {
+        s_sign[threadIdx.x] = static_cast<float>(s_blk[threadIdx.x]);
+    }
+    __syncthreads();
+
+    int blk_idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total_blks = B * (N >> 4);
     if (blk_idx >= total_blks) return;
 
-    int idx = (blk_idx << 4) + lane16;
-    float v;
+    int64_t base = static_cast<int64_t>(blk_idx) << 4;
+    float v[16];
     if constexpr (sizeof(Tin) == 2) {
-        v = __bfloat162float(x[idx]);
+        const uint4* x4 = reinterpret_cast<const uint4*>(x + base);
+        uint4 lo = x4[0];
+        uint4 hi = x4[1];
+        const __nv_bfloat162* b_lo = reinterpret_cast<const __nv_bfloat162*>(&lo);
+        const __nv_bfloat162* b_hi = reinterpret_cast<const __nv_bfloat162*>(&hi);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 f0 = __bfloat1622float2(b_lo[i]);
+            float2 f1 = __bfloat1622float2(b_hi[i]);
+            v[2 * i]         = f0.x * s_sign[2 * i];
+            v[2 * i + 1]     = f0.y * s_sign[2 * i + 1];
+            v[8 + 2 * i]     = f1.x * s_sign[8 + 2 * i];
+            v[8 + 2 * i + 1] = f1.y * s_sign[8 + 2 * i + 1];
+        }
     } else {
-        v = (float)x[idx];
+        const float4* x4 = reinterpret_cast<const float4*>(x + base);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float4 f = x4[i];
+            v[4 * i + 0] = f.x * s_sign[4 * i + 0];
+            v[4 * i + 1] = f.y * s_sign[4 * i + 1];
+            v[4 * i + 2] = f.z * s_sign[4 * i + 2];
+            v[4 * i + 3] = f.w * s_sign[4 * i + 3];
+        }
     }
-    v *= (float)s_blk[lane16];
 
-    // 4-stage butterfly within 16-lane half-warp!
     #pragma unroll
-    for (int stride = 1; stride < 16; stride <<= 1) {
-        float peer = __shfl_xor_sync(0xffffffffu, v, stride);
-        v = (lane16 & stride) ? (peer - v) : (v + peer);
+    for (int i = 0; i < 16; i += 2) {
+        float a = v[i], b = v[i + 1];
+        v[i] = a + b; v[i + 1] = a - b;
     }
+    #pragma unroll
+    for (int i = 0; i < 16; i += 4) {
+        float a0 = v[i],     b0 = v[i + 2]; v[i]     = a0 + b0; v[i + 2] = a0 - b0;
+        float a1 = v[i + 1], b1 = v[i + 3]; v[i + 1] = a1 + b1; v[i + 3] = a1 - b1;
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; i += 8) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float a = v[i + j], b = v[i + j + 4];
+            v[i + j] = a + b; v[i + j + 4] = a - b;
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float a = v[j], b = v[j + 8];
+        v[j]     = (a + b) * 0.25f;
+        v[j + 8] = (a - b) * 0.25f;
+    }
+
     if constexpr (sizeof(Tout) == 2) {
-        y[idx] = __float2bfloat16(v * 0.25f);
+        uint4 lo, hi;
+        __nv_bfloat162* b_lo = reinterpret_cast<__nv_bfloat162*>(&lo);
+        __nv_bfloat162* b_hi = reinterpret_cast<__nv_bfloat162*>(&hi);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            b_lo[i] = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
+            b_hi[i] = __floats2bfloat162_rn(v[8 + 2 * i], v[8 + 2 * i + 1]);
+        }
+        uint4* y4 = reinterpret_cast<uint4*>(y + base);
+        y4[0] = lo;
+        y4[1] = hi;
     } else {
-        y[idx] = v * 0.25f;
+        float4* y4 = reinterpret_cast<float4*>(y + base);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            y4[i] = make_float4(v[4 * i + 0], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
+        }
     }
 }
 

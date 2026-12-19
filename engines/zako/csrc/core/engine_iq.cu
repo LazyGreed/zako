@@ -1557,8 +1557,19 @@ int main(int argc, char** argv) {
                 }
             } else if (allow_batch_dflash && active.size() >= 2 && active.size() <= (size_t)eng.max_slots) {
                 const int B_df = (int)active.size();
+                bool hs_allow_df = true;
+                if (eng.use_hybridspec_adaptive) {
+                    int ak = eng.adaptive_spec_ctrl.recommended_draft_k(B_df);
+                    const auto verify_T_override =
+                        zako::explicit_verify_T(eng.df_verify_T_explicit, eng.df_verify_T);
+                    if (zako::adaptive_zero_draft(verify_T_override, ak)) {
+                        hs_allow_df = false;
+                    } else if (ak > 0) {
+                        eng.df_verify_T = zako::adaptive_verify_T(verify_T_override, ak + 1, eng.max_verify_T);
+                    }
+                }
                 const int vt = eng.df_verify_T;
-                bool all_df_ready = (B_df * vt <= eng.max_verify_T) && (B_df * vt <= 256);
+                bool all_df_ready = hs_allow_df && (B_df * vt <= eng.max_verify_T) && (B_df * vt <= 256);
                 for (int b = 0; b < B_df && all_df_ready; ++b) {
                     const auto& rb = active[b];
                     if (rb.slot < 0 || rb.slot >= Qwen4IQEngine::MAX_BATCH_SLOTS || !eng.slot_df_valid[rb.slot] ||
@@ -1592,6 +1603,7 @@ int main(int argc, char** argv) {
                         b_th_gen[b]    = &rb.think_tokens_generated;
                         b_tree_rngs[b] = &rb.tree_rng_state;
                     }
+                    auto t_df0 = std::chrono::high_resolution_clock::now();
                     if (eng.forward_batch_dflash_step(
                             B_df, b_slots, b_pos, b_anchors, b_max_acc,
                             b_stops, b_sps, b_rngs, b_gc, b_rs, b_in_th, b_th_gen,
@@ -1600,6 +1612,13 @@ int main(int argc, char** argv) {
                         std::vector<Req> still_active;
                         still_active.reserve(B_df);
                         auto t_now = std::chrono::high_resolution_clock::now();
+                        if (eng.use_hybridspec_adaptive) {
+                            int sum_acc = 0;
+                            for (int b = 0; b < B_df; ++b) sum_acc += b_n_acc[b];
+                            int avg_acc_int = std::max(1, (sum_acc + B_df / 2) / B_df);
+                            double df_ms = std::chrono::duration<double, std::milli>(t_now - t_df0).count();
+                            eng.adaptive_spec_ctrl.observe(B_df, vt - 1, avg_acc_int, df_ms);
+                        }
                         for (int b = 0; b < B_df; ++b) {
                             auto& rb = active[b];
                             if (cancelled(rb)) {

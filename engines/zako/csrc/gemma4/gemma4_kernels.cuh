@@ -2807,24 +2807,25 @@ __global__ void moe_nvfp4_grouped_gate_up_geglu_kernel(
 
     int n   = blockIdx.x * warps_per_block + wid;
     int eid = blockIdx.y;
-    if (n >= exp_inter) return;
 
+    // Uniform CTA-wide early exit for empty experts
     int cnt = exp_counts[eid];
     if (cnt <= 0) return;
     int start = exp_offsets[eid];
 
+    const bool valid_n = (n < exp_inter);
     int n_blocks16 = K >> 4;
-    const uint8_t* grow  = exp_gate_p[eid] + static_cast<int64_t>(n) * (K >> 1);
-    const uint8_t* gsrow = exp_gate_s[eid] + static_cast<int64_t>(n) * n_blocks16;
-    const uint8_t* urow  = exp_up_p[eid] + static_cast<int64_t>(n) * (K >> 1);
-    const uint8_t* usrow = exp_up_s[eid] + static_cast<int64_t>(n) * n_blocks16;
+    const uint2* grow8 = valid_n ? reinterpret_cast<const uint2*>(exp_gate_p[eid] + static_cast<int64_t>(n) * (K >> 1)) : nullptr;
+    const uint8_t* gsrow = valid_n ? (exp_gate_s[eid] + static_cast<int64_t>(n) * n_blocks16) : nullptr;
+    const uint2* urow8 = valid_n ? reinterpret_cast<const uint2*>(exp_up_p[eid] + static_cast<int64_t>(n) * (K >> 1)) : nullptr;
+    const uint8_t* usrow = valid_n ? (exp_up_s[eid] + static_cast<int64_t>(n) * n_blocks16) : nullptr;
     float g_igs = exp_gate_igs[eid];
     float u_igs = exp_up_igs[eid];
 
-    const uint2* grow8 = reinterpret_cast<const uint2*>(grow);
-    const uint2* urow8 = reinterpret_cast<const uint2*>(urow);
+    // Wave 2B: CTA-shared SMEM staging of X tiles (8x less global X bandwidth, cp.async on SM80+, TILE_T=8 zero-spill)
+    constexpr int TILE_T = 8;
+    __shared__ __align__(16) float s_x[TILE_T][512];
 
-    constexpr int TILE_T = 16;
     for (int t0 = 0; t0 < cnt; t0 += TILE_T) {
         int t_len = min(TILE_T, cnt - t0);
         int b_rows[TILE_T];
@@ -2840,45 +2841,77 @@ __global__ void moe_nvfp4_grouped_gate_up_geglu_kernel(
             acc_u[t] = 0.0f;
         }
 
-        for (int blk = lane; blk < n_blocks16; blk += 32) {
-            uint2 gp = grow8[blk];
-            uint2 up = urow8[blk];
-            float gbs = fp8_e4m3_to_f32(gsrow[blk]);
-            float ubs = fp8_e4m3_to_f32(usrow[blk]);
-
-            float gw[16], uw[16];
-            uint32_t glo = gp.x, ghi = gp.y;
-            uint32_t ulo = up.x, uhi = up.y;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                gw[j]     = e2m1_nibble_to_f32((glo >> (j * 4)) & 0xfu) * gbs;
-                gw[j + 8] = e2m1_nibble_to_f32((ghi >> (j * 4)) & 0xfu) * gbs;
-                uw[j]     = e2m1_nibble_to_f32((ulo >> (j * 4)) & 0xfu) * ubs;
-                uw[j + 8] = e2m1_nibble_to_f32((uhi >> (j * 4)) & 0xfu) * ubs;
+        for (int blk_base = 0; blk_base < n_blocks16; blk_base += 32) {
+            int valid_blks = min(32, n_blocks16 - blk_base);
+            int valid_f4 = valid_blks * 4;
+            int total_f4 = t_len * valid_f4;
+            for (int idx = threadIdx.x; idx < total_f4; idx += blockDim.x) {
+                int t = idx / valid_f4;
+                int f4 = idx - t * valid_f4;
+                const void* src = X + static_cast<int64_t>(b_rows[t]) * K + (blk_base * 16 + f4 * 4);
+                void* dst = &s_x[t][f4 * 4];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(src));
+#else
+                *reinterpret_cast<float4*>(dst) = *reinterpret_cast<const float4*>(src);
+#endif
             }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n");
+#endif
+            __syncthreads();
 
-            for (int t = 0; t < t_len; ++t) {
-                const float4* xp = reinterpret_cast<const float4*>(
-                    X + static_cast<int64_t>(b_rows[t]) * K) + blk * 4;
-                float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
-                acc_g[t] += x0.x*gw[0]  + x0.y*gw[1]  + x0.z*gw[2]  + x0.w*gw[3]
-                          + x1.x*gw[4]  + x1.y*gw[5]  + x1.z*gw[6]  + x1.w*gw[7]
-                          + x2.x*gw[8]  + x2.y*gw[9]  + x2.z*gw[10] + x2.w*gw[11]
-                          + x3.x*gw[12] + x3.y*gw[13] + x3.z*gw[14] + x3.w*gw[15];
-                acc_u[t] += x0.x*uw[0]  + x0.y*uw[1]  + x0.z*uw[2]  + x0.w*uw[3]
-                          + x1.x*uw[4]  + x1.y*uw[5]  + x1.z*uw[6]  + x1.w*uw[7]
-                          + x2.x*uw[8]  + x2.y*uw[9]  + x2.z*uw[10] + x2.w*uw[11]
-                          + x3.x*uw[12] + x3.y*uw[13] + x3.z*uw[14] + x3.w*uw[15];
+            int blk = blk_base + lane;
+            if (valid_n && blk < n_blocks16) {
+                uint2 gp = grow8[blk];
+                uint2 up = urow8[blk];
+                float gbs = fp8_e4m3_to_f32(gsrow[blk]);
+                float ubs = fp8_e4m3_to_f32(usrow[blk]);
+
+                float gw0[8], uw0[8];
+                uint32_t glo = gp.x, ulo = up.x;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    gw0[j] = e2m1_nibble_to_f32((glo >> (j * 4)) & 0xfu) * gbs;
+                    uw0[j] = e2m1_nibble_to_f32((ulo >> (j * 4)) & 0xfu) * ubs;
+                }
+                for (int t = 0; t < t_len; ++t) {
+                    const float4* xp = reinterpret_cast<const float4*>(&s_x[t][lane * 16]);
+                    float4 x0 = xp[0], x1 = xp[1];
+                    acc_g[t] += x0.x*gw0[0] + x0.y*gw0[1] + x0.z*gw0[2] + x0.w*gw0[3]
+                              + x1.x*gw0[4] + x1.y*gw0[5] + x1.z*gw0[6] + x1.w*gw0[7];
+                    acc_u[t] += x0.x*uw0[0] + x0.y*uw0[1] + x0.z*uw0[2] + x0.w*uw0[3]
+                              + x1.x*uw0[4] + x1.y*uw0[5] + x1.z*uw0[6] + x1.w*uw0[7];
+                }
+
+                uint32_t ghi = gp.y, uhi = up.y;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    gw0[j] = e2m1_nibble_to_f32((ghi >> (j * 4)) & 0xfu) * gbs;
+                    uw0[j] = e2m1_nibble_to_f32((uhi >> (j * 4)) & 0xfu) * ubs;
+                }
+                for (int t = 0; t < t_len; ++t) {
+                    const float4* xp = reinterpret_cast<const float4*>(&s_x[t][lane * 16]);
+                    float4 x2 = xp[2], x3 = xp[3];
+                    acc_g[t] += x2.x*gw0[0] + x2.y*gw0[1] + x2.z*gw0[2] + x2.w*gw0[3]
+                              + x3.x*gw0[4] + x3.y*gw0[5] + x3.z*gw0[6] + x3.w*gw0[7];
+                    acc_u[t] += x2.x*uw0[0] + x2.y*uw0[1] + x2.z*uw0[2] + x2.w*uw0[3]
+                              + x3.x*uw0[4] + x3.y*uw0[5] + x3.z*uw0[6] + x3.w*uw0[7];
+                }
             }
+            __syncthreads();
         }
 
-        for (int t = 0; t < t_len; ++t) {
-            float ag = warp_reduce_sum(acc_g[t]);
-            float au = warp_reduce_sum(acc_u[t]);
-            if (lane == 0) {
-                int sl = exp_slots[start + t0 + t];
-                act_out[static_cast<int64_t>(sl) * exp_inter + n] =
-                    gelu_pytorch_tanh(ag * g_igs) * (au * u_igs);
+        if (valid_n) {
+            for (int t = 0; t < t_len; ++t) {
+                float ag = warp_reduce_sum(acc_g[t]);
+                float au = warp_reduce_sum(acc_u[t]);
+                if (lane == 0) {
+                    int sl = exp_slots[start + t0 + t];
+                    act_out[static_cast<int64_t>(sl) * exp_inter + n] =
+                        gelu_pytorch_tanh(ag * g_igs) * (au * u_igs);
+                }
             }
         }
     }
@@ -2902,19 +2935,20 @@ __global__ void moe_nvfp4_grouped_down_kernel(
 
     int d   = blockIdx.x * warps_per_block + wid;
     int eid = blockIdx.y;
-    if (d >= D) return;
 
     int cnt = exp_counts[eid];
     if (cnt <= 0) return;
     int start = exp_offsets[eid];
 
+    const bool valid_d = (d < D);
     int n_blocks16 = exp_inter >> 4;
-    const uint8_t* drow  = exp_down_p[eid] + static_cast<int64_t>(d) * (exp_inter >> 1);
-    const uint8_t* dsrow = exp_down_s[eid] + static_cast<int64_t>(d) * n_blocks16;
+    const uint2* drow8 = valid_d ? reinterpret_cast<const uint2*>(exp_down_p[eid] + static_cast<int64_t>(d) * (exp_inter >> 1)) : nullptr;
+    const uint8_t* dsrow = valid_d ? (exp_down_s[eid] + static_cast<int64_t>(d) * n_blocks16) : nullptr;
     float d_igs = exp_down_igs[eid];
-    const uint2* drow8 = reinterpret_cast<const uint2*>(drow);
 
-    constexpr int TILE_T = 16;
+    constexpr int TILE_T = 8;
+    __shared__ __align__(16) float s_a[TILE_T][512];
+
     for (int t0 = 0; t0 < cnt; t0 += TILE_T) {
         int t_len = min(TILE_T, cnt - t0);
         int slots[TILE_T];
@@ -2926,32 +2960,65 @@ __global__ void moe_nvfp4_grouped_down_kernel(
         #pragma unroll
         for (int t = 0; t < TILE_T; ++t) acc[t] = 0.0f;
 
-        for (int blk = lane; blk < n_blocks16; blk += 32) {
-            uint2 dp = drow8[blk];
-            float bs = fp8_e4m3_to_f32(dsrow[blk]);
-            float dw[16];
-            uint32_t lo = dp.x, hi = dp.y;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                dw[j]     = e2m1_nibble_to_f32((lo >> (j * 4)) & 0xfu) * bs;
-                dw[j + 8] = e2m1_nibble_to_f32((hi >> (j * 4)) & 0xfu) * bs;
+        for (int blk_base = 0; blk_base < n_blocks16; blk_base += 32) {
+            int valid_blks = min(32, n_blocks16 - blk_base);
+            int valid_f4 = valid_blks * 4;
+            int total_f4 = t_len * valid_f4;
+            for (int idx = threadIdx.x; idx < total_f4; idx += blockDim.x) {
+                int t = idx / valid_f4;
+                int f4 = idx - t * valid_f4;
+                const void* src = act_in + static_cast<int64_t>(slots[t]) * exp_inter + (blk_base * 16 + f4 * 4);
+                void* dst = &s_a[t][f4 * 4];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(src));
+#else
+                *reinterpret_cast<float4*>(dst) = *reinterpret_cast<const float4*>(src);
+#endif
             }
-            for (int t = 0; t < t_len; ++t) {
-                const float4* ap = reinterpret_cast<const float4*>(
-                    act_in + static_cast<int64_t>(slots[t]) * exp_inter) + blk * 4;
-                float4 a0 = ap[0], a1 = ap[1], a2 = ap[2], a3 = ap[3];
-                acc[t] += a0.x*dw[0]  + a0.y*dw[1]  + a0.z*dw[2]  + a0.w*dw[3]
-                        + a1.x*dw[4]  + a1.y*dw[5]  + a1.z*dw[6]  + a1.w*dw[7]
-                        + a2.x*dw[8]  + a2.y*dw[9]  + a2.z*dw[10] + a2.w*dw[11]
-                        + a3.x*dw[12] + a3.y*dw[13] + a3.z*dw[14] + a3.w*dw[15];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n");
+#endif
+            __syncthreads();
+
+            int blk = blk_base + lane;
+            if (valid_d && blk < n_blocks16) {
+                uint2 dp = drow8[blk];
+                float bs = fp8_e4m3_to_f32(dsrow[blk]);
+                float dw0[8];
+                uint32_t lo = dp.x;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    dw0[j] = e2m1_nibble_to_f32((lo >> (j * 4)) & 0xfu) * bs;
+                }
+                for (int t = 0; t < t_len; ++t) {
+                    const float4* ap = reinterpret_cast<const float4*>(&s_a[t][lane * 16]);
+                    float4 a0 = ap[0], a1 = ap[1];
+                    acc[t] += a0.x*dw0[0] + a0.y*dw0[1] + a0.z*dw0[2] + a0.w*dw0[3]
+                            + a1.x*dw0[4] + a1.y*dw0[5] + a1.z*dw0[6] + a1.w*dw0[7];
+                }
+                uint32_t hi = dp.y;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    dw0[j] = e2m1_nibble_to_f32((hi >> (j * 4)) & 0xfu) * bs;
+                }
+                for (int t = 0; t < t_len; ++t) {
+                    const float4* ap = reinterpret_cast<const float4*>(&s_a[t][lane * 16]);
+                    float4 a2 = ap[2], a3 = ap[3];
+                    acc[t] += a2.x*dw0[0] + a2.y*dw0[1] + a2.z*dw0[2] + a2.w*dw0[3]
+                            + a3.x*dw0[4] + a3.y*dw0[5] + a3.z*dw0[6] + a3.w*dw0[7];
+                }
             }
+            __syncthreads();
         }
 
-        for (int t = 0; t < t_len; ++t) {
-            float a = warp_reduce_sum(acc[t]);
-            if (lane == 0) {
-                int sl = slots[t];
-                down_out[static_cast<int64_t>(sl) * D + d] = a * d_igs * topk_weights[sl];
+        if (valid_d) {
+            for (int t = 0; t < t_len; ++t) {
+                float a = warp_reduce_sum(acc[t]);
+                if (lane == 0) {
+                    int sl = slots[t];
+                    down_out[static_cast<int64_t>(sl) * D + d] = a * d_igs * topk_weights[sl];
+                }
             }
         }
     }

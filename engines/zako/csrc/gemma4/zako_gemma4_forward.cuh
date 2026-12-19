@@ -1684,6 +1684,86 @@ inline void forward_verify_batch_slot(Gemma4Engine& eng, int slot_id, const int3
     }
 }
 
+inline void warmup_batch_decode_graphs(Gemma4Engine& eng, int max_batch_slots) {
+    if (!detail::batch_cudagraph_enabled()) return;
+    const int cap_b = std::min(detail::BatchDecodeGraphCache::kMaxB, max_batch_slots);
+    if (cap_b < detail::BatchDecodeGraphCache::kMinB) return;
+
+    std::vector<int> targets;
+    const char* env = std::getenv("ZAKO_GEMMA4_WARMUP_BATCHES");
+    if (env != nullptr) {
+        std::string s(env);
+        if (s == "0" || s == "off" || s == "false") return;
+        size_t pos = 0;
+        while (pos < s.size()) {
+            size_t comma = s.find(',', pos);
+            std::string tok = (comma == std::string::npos) ? s.substr(pos) : s.substr(pos, comma - pos);
+            int b = std::atoi(tok.c_str());
+            if (b >= detail::BatchDecodeGraphCache::kMinB && b <= cap_b) {
+                if (std::find(targets.begin(), targets.end(), b) == targets.end()) {
+                    targets.push_back(b);
+                }
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    } else {
+        for (int b : {2, 4, 8, 16}) {
+            if (b <= cap_b) targets.push_back(b);
+        }
+        if (cap_b >= detail::BatchDecodeGraphCache::kMinB &&
+            std::find(targets.begin(), targets.end(), cap_b) == targets.end()) {
+            targets.push_back(cap_b);
+        }
+    }
+    if (targets.empty()) return;
+    std::sort(targets.begin(), targets.end());
+    const int max_b = targets.back();
+
+    auto t0 = std::chrono::steady_clock::now();
+    auto& ind = detail::batch_indirection(&eng);
+    // Pre-allocate indirection & logits buffers at max_b so smaller captures are never invalidated.
+    ind.ensure_capacity(eng, max_b);
+    (void)ind.logits_ptr(eng, max_b);
+
+    const int L = eng.cfg.num_hidden_layers;
+    int captured = 0;
+    for (int B : targets) {
+        float* graph_logits = ind.logits_ptr(eng, B);
+        detail::BatchDecodeGraphKey key{};
+        key.B             = B;
+        key.kv_mode       = (static_cast<int>(eng.kv_format) << 1) | (eng.use_fp8_kv ? 1 : 0);
+        key.use_q4_lmhead = eng.use_q4_lmhead ? 1 : 0;
+        key.num_layers    = L;
+        key.num_experts   = eng.cfg.num_experts;
+        key.hidden_size   = eng.cfg.hidden_size;
+        key.d_token_ids   = reinterpret_cast<uintptr_t>(eng.d_token_ids);
+        key.d_h           = reinterpret_cast<uintptr_t>(eng.d_h);
+        key.d_batch_pos   = reinterpret_cast<uintptr_t>(ind.d_batch_pos);
+        key.d_batch_k     = reinterpret_cast<uintptr_t>(ind.d_batch_k_sliding);
+        key.d_batch_v     = reinterpret_cast<uintptr_t>(ind.d_batch_v_sliding);
+        key.d_batch_pt    = reinterpret_cast<uintptr_t>(ind.d_batch_page_tables);
+        key.d_out_logits  = reinterpret_cast<uintptr_t>(graph_logits);
+        key.d_split_m     = reinterpret_cast<uintptr_t>(ind.split_m_ptr(eng, B));
+
+        if (ind.batch_decode_graphs.find(key) != nullptr) continue;
+        CUDA_CHECK(cudaStreamSynchronize(eng.stream));
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t gexec = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(eng.stream, cudaStreamCaptureModeThreadLocal));
+        detail::launch_decode_batch_slots_kernels(eng, ind, B, graph_logits);
+        CUDA_CHECK(cudaStreamEndCapture(eng.stream, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        ind.batch_decode_graphs.insert(key, gexec);
+        ++captured;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[zako-gemma4] pre-captured %d batch decode CUDA graphs (max_B=%d) in %.1f ms\n",
+                 captured, max_b, ms);
+}
+
 inline void forward_decode_batch_slots(
     Gemma4Engine& eng,
     int B,
