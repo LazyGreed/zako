@@ -486,6 +486,12 @@ public:
     std::vector<void**>                    h_v_page_ptrs;
     std::vector<void* const*>              d_k_page_ptrs;
     std::vector<void* const*>              d_v_page_ptrs;
+    struct DynamicKvSlab {
+        std::vector<void*> ptrs;
+        bool is_async_vram = false;
+    };
+    std::unordered_map<int32_t, DynamicKvSlab> dynamic_kv_slabs;
+    bool                                       dynamic_kv_uses_async_pool = false;
 
     __nv_bfloat16* d_embed_tokens = nullptr;
     __nv_bfloat16* d_final_norm   = nullptr;

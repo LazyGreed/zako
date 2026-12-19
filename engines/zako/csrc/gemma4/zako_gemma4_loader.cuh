@@ -112,6 +112,18 @@ inline Gemma4Engine::~Gemma4Engine() {
     if (lt_nvfp4_op_desc) cublasLtMatmulDescDestroy(lt_nvfp4_op_desc);
     if (lt_fp8_op_desc) cublasLtMatmulDescDestroy(lt_fp8_op_desc);
     if (cublas_lt) cublasLtDestroy(cublas_lt);
+    if (stream) cudaStreamSynchronize(stream);
+    for (auto& kv : dynamic_kv_slabs) {
+        for (void* p : kv.second.ptrs) {
+            if (!p) continue;
+            if (kv.second.is_async_vram) {
+                cudaFreeAsync(p, stream);
+            } else {
+                cudaFreeHost(p);
+            }
+        }
+    }
+    dynamic_kv_slabs.clear();
     if (stream) cudaStreamDestroy(stream);
     for (void* p : gpu_allocs) {
         if (p) cudaFree(p);
@@ -543,8 +555,14 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
     d_k_page_ptrs.clear();
     d_v_page_ptrs.clear();
     if (use_paged_global_kv) {
-        global_vram_pages = (max_seq + kGemma4KvPageTokens - 1) / kGemma4KvPageTokens;
-        global_max_logical_pages = global_vram_pages;
+        global_max_logical_pages = (max_seq + kGemma4KvPageTokens - 1) / kGemma4KvPageTokens;
+        if (zako_kv::is_dynamic_kv_enabled()) {
+            const int32_t warm_pages =
+                std::max<int32_t>(16, zako_kv::dynamic_kv_min_warm_slabs() * 16);
+            global_vram_pages = std::min(global_max_logical_pages, warm_pages);
+        } else {
+            global_vram_pages = global_max_logical_pages;
+        }
         const size_t pt_elems = static_cast<size_t>(total_kv_slots) * static_cast<size_t>(global_max_logical_pages);
         CUDA_CHECK(cudaHostAlloc(&h_global_page_table, pt_elems * sizeof(int32_t), cudaHostAllocMapped));
         CUDA_CHECK(cudaHostGetDevicePointer(&d_global_page_table, h_global_page_table, 0));
@@ -877,6 +895,20 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
         for (size_t pb : global_layer_page_bytes) {
             bytes_per_page_all_layers += 2ULL * pb;
         }
+        const bool dyn_kv = zako_kv::is_dynamic_kv_enabled();
+        dynamic_kv_uses_async_pool = false;
+        if (dyn_kv) {
+            int mem_pool_supported = 0;
+            if (cudaDeviceGetAttribute(&mem_pool_supported, cudaDevAttrMemoryPoolsSupported, 0) == cudaSuccess &&
+                mem_pool_supported) {
+                cudaMemPool_t pool = nullptr;
+                if (cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess && pool != nullptr) {
+                    uint64_t zero_thresh = 0;
+                    cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &zero_thresh);
+                    dynamic_kv_uses_async_pool = true;
+                }
+            }
+        }
         global_kv_pool.init(
             kGemma4KvPageTokens,
             total_kv_slots,
@@ -884,12 +916,51 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
             global_vram_pages,
             /*slab_pages=*/16,
             bytes_per_page_all_layers,
-            [this](int32_t first_phys_page, int32_t num_pages) -> bool {
+            [this, dyn_kv](int32_t first_phys_page, int32_t num_pages) -> bool {
                 if (first_phys_page < 0 || num_pages <= 0 ||
                     first_phys_page + num_pages > kMaxGlobalPhysPages) {
                     return false;
                 }
                 const size_t n_gl = global_layer_indices.size();
+                if (dyn_kv && dynamic_kv_uses_async_pool) {
+                    DynamicKvSlab slab;
+                    slab.is_async_vram = true;
+                    slab.ptrs.reserve(n_gl * 2);
+                    bool vram_ok = true;
+                    for (size_t g = 0; g < n_gl; ++g) {
+                        const size_t pb = global_layer_page_bytes[g];
+                        const size_t slab_bytes = static_cast<size_t>(num_pages) * pb;
+                        void* dk = nullptr;
+                        void* dv = nullptr;
+                        if (cudaMallocAsync(&dk, slab_bytes, stream) != cudaSuccess) {
+                            vram_ok = false;
+                            break;
+                        }
+                        slab.ptrs.push_back(dk);
+                        if (cudaMallocAsync(&dv, slab_bytes, stream) != cudaSuccess) {
+                            vram_ok = false;
+                            break;
+                        }
+                        slab.ptrs.push_back(dv);
+                    }
+                    if (vram_ok) {
+                        for (size_t g = 0; g < n_gl; ++g) {
+                            const size_t pb = global_layer_page_bytes[g];
+                            uint8_t* dk = static_cast<uint8_t*>(slab.ptrs[2 * g]);
+                            uint8_t* dv = static_cast<uint8_t*>(slab.ptrs[2 * g + 1]);
+                            for (int i = 0; i < num_pages; ++i) {
+                                h_k_page_ptrs[g][first_phys_page + i] = dk + static_cast<size_t>(i) * pb;
+                                h_v_page_ptrs[g][first_phys_page + i] = dv + static_cast<size_t>(i) * pb;
+                            }
+                        }
+                        dynamic_kv_slabs[first_phys_page] = std::move(slab);
+                        return true;
+                    }
+                    for (void* p : slab.ptrs) {
+                        cudaFreeAsync(p, stream);
+                    }
+                    cudaGetLastError(); // clear async VRAM OOM before host pinned fallback
+                }
                 std::vector<void*> newly_alloced;
                 newly_alloced.reserve(n_gl * 2);
                 for (size_t g = 0; g < n_gl; ++g) {
@@ -919,11 +990,56 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
                         h_v_page_ptrs[g][first_phys_page + i] = static_cast<uint8_t*>(dv) + static_cast<size_t>(i) * pb;
                     }
                 }
-                for (void* p : newly_alloced) {
-                    host_pinned_allocs.push_back(p);
+                if (dyn_kv) {
+                    DynamicKvSlab slab;
+                    slab.is_async_vram = false;
+                    slab.ptrs = std::move(newly_alloced);
+                    dynamic_kv_slabs[first_phys_page] = std::move(slab);
+                } else {
+                    for (void* p : newly_alloced) {
+                        host_pinned_allocs.push_back(p);
+                    }
                 }
                 return true;
             });
+        if (dyn_kv) {
+            global_kv_pool.set_free_host_slab_callback(
+                [this](int32_t first_phys_page, int32_t num_pages) {
+                    auto it = dynamic_kv_slabs.find(first_phys_page);
+                    if (it == dynamic_kv_slabs.end()) return;
+                    if (stream) {
+                        cudaStreamSynchronize(stream);
+                    } else {
+                        cudaDeviceSynchronize();
+                    }
+                    const size_t n_gl = global_layer_indices.size();
+                    for (size_t g = 0; g < n_gl; ++g) {
+                        for (int i = 0; i < num_pages; ++i) {
+                            if (first_phys_page + i < kMaxGlobalPhysPages) {
+                                h_k_page_ptrs[g][first_phys_page + i] = nullptr;
+                                h_v_page_ptrs[g][first_phys_page + i] = nullptr;
+                            }
+                        }
+                    }
+                    const bool was_async = it->second.is_async_vram;
+                    for (void* p : it->second.ptrs) {
+                        if (!p) continue;
+                        if (was_async) {
+                            cudaFreeAsync(p, stream);
+                        } else {
+                            cudaFreeHost(p);
+                        }
+                    }
+                    dynamic_kv_slabs.erase(it);
+                    if (was_async) {
+                        if (stream) cudaStreamSynchronize(stream);
+                        cudaMemPool_t pool = nullptr;
+                        if (cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess && pool != nullptr) {
+                            cudaMemPoolTrimTo(pool, 0);
+                        }
+                    }
+                });
+        }
     }
 
     // Configure in-place prefix KV cache (tracks sliding ring-buffer capacity)

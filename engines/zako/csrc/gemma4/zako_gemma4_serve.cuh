@@ -294,6 +294,12 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
         slot_prefix_caches[static_cast<size_t>(victim)].reset();
         release_global_kv_pages(victim);
         slot_retention.mark_idle_cold(victim);
+        if (use_paged_global_kv && zako_kv::is_dynamic_kv_enabled()) {
+            global_kv_pool.shrink_idle_slabs(
+                zako_kv::PagedKvPool::steady_now_ns(),
+                zako_kv::dynamic_kv_shrink_idle_sec() * 1000000000LL,
+                zako_kv::dynamic_kv_min_warm_slabs());
+        }
         return pages_before;
     };
 
@@ -374,6 +380,12 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
             pcache.reset();
             release_global_kv_pages(sid);
             slot_retention.mark_idle_cold(sid);
+            if (use_paged_global_kv && zako_kv::is_dynamic_kv_enabled()) {
+                global_kv_pool.shrink_idle_slabs(
+                    zako_kv::PagedKvPool::steady_now_ns(),
+                    zako_kv::dynamic_kv_shrink_idle_sec() * 1000000000LL,
+                    zako_kv::dynamic_kv_min_warm_slabs());
+            }
         }
     };
 

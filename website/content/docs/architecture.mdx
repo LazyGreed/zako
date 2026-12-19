@@ -28,12 +28,12 @@ Zako separates inference into two layers: **native C++/CUDA engine binaries** (z
 
 ## Memory & KV Cache Architecture
 
-- **Tier-0 VRAM / UMA Paged KV**: Pre-allocated at engine load (`engine_iq_init.cuh` / `zako_gemma4_loader.cuh`) up to `max_seq`, indexed through `d_page_table` + `d_k_page_ptrs` / `d_v_page_ptrs`.
-- **Tier-1 Host Spill Slabs (`PagedKvPool`, `kv_page_pool.hpp`)**: Dynamically allocated on demand in `slab_pages_` chunks guarded by `MemAvailableGuard` (`ZAKO_KV_HOST_CAP_MB`, `ZAKO_KV_HOST_HEADROOM_MB`).
+- **Tier-0 VRAM / UMA Paged KV**: Eagerly allocated by default (`ZAKO_DYNAMIC_KV=0`) at engine load (`engine_iq_init.cuh` / `zako_gemma4_loader.cuh`) up to `max_seq`, indexed through `d_page_table` + `d_k_page_ptrs` / `d_v_page_ptrs`.
+- **Opt-In Dynamic KV Slab Grow & Idle Shrink (`ZAKO_DYNAMIC_KV=1`)**: Caps initial Tier-0 VRAM to `ZAKO_KV_MIN_WARM_SLABS * 16` pages (`default 2` slabs = `32` pages) and grows on demand via `cudaMallocAsync` (`cudaMemPoolAttrReleaseThreshold = 0`) with zero-copy `cudaHostAllocMapped` fallback. Idle slabs with `refcount == 0` past `ZAKO_KV_SHRINK_IDLE_SEC` (`default 60s`) are reclaimed via `cudaFreeAsync` + `cudaMemPoolTrimTo`, updating pre-allocated `d_k_page_ptrs`/`d_v_page_ptrs` in place with zero CUDA Graph invalidation and bounded physical page ID reuse (`kv_page_pool.hpp`).
+- **Tier-1 Host Spill Slabs (`PagedKvPool`, `kv_page_pool.hpp`)**: Dynamically allocated on demand in `slab_pages_` chunks guarded by `MemAvailableGuard` (`ZAKO_HOST_KV_CAP_MIB`, `ZAKO_HOST_KV_HEADROOM_MIB`).
 - **Prefix Caching (`radix_kv_tree.hpp`, `gemma4_prefix_cache.hpp`)**: Greedy-Dual-Size (GD-Size) leaf eviction weighted by recompute cost / page count + fork/end-only GDN checkpoint pruning.
 
 ## Open Engineering Tracks
 
-1. **Dynamic Tier-0 KV Slab Grow & Idle Shrink**: Replace eager `max_seq` `cudaMalloc` with lazy slab allocation (`cudaMallocAsync` / `cudaMemPool_t` or CUDA VMM `cuMemCreate`) + idle slab deallocation (`active_pages == 0` after hysteresis window). Because kernels already dereference `d_k_page_ptrs[phys_page]`, pre-allocating only the pointer array (`~128 KiB`) preserves captured CUDA Graphs without invalidation.
-2. **Native FP4 Tensor Core MoE (`mma.sync.kind::mxf4nvf4`)**: Blackwell native `K=64` FP4 MMA to cut decode weight bandwidth 4× vs BF16 TC at `B=16`.
-3. **Zero-NVMe Strict Mode**: Keep `ZAKO_NO_NVME_WRITES=1` and `CUDA_CACHE_DISABLE=1` enforced across all production workers.
+1. **Native FP4 Tensor Core MoE (`mma.sync.kind::mxf4nvf4`)**: Blackwell native `K=64` FP4 MMA to cut decode weight bandwidth 4× vs BF16 TC at `B=16`.
+2. **Zero-NVMe Strict Mode**: Keep `ZAKO_NO_NVME_WRITES=1` and `CUDA_CACHE_DISABLE=1` enforced across all production workers.

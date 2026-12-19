@@ -1465,14 +1465,21 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
         fprintf(stderr, "[QSA] indexer slot scratch verification failed\n");
         std::exit(1);
     }
+    kv_vram_pages_allocated = 0;
+    size_t kv_alloc_tokens = (size_t)max_seq;
+    if (total_slots > 1 && use_paged_kv && kv_num_pages > 0 && zako_kv::is_dynamic_kv_enabled()) {
+        const int warm_pages = std::max(16, (int)zako_kv::dynamic_kv_min_warm_slabs() * 16);
+        kv_vram_pages_allocated = std::min(kv_num_pages, warm_pages);
+        kv_alloc_tokens = (size_t)kv_vram_pages_allocated * (size_t)KV_PAGE_TOKENS;
+    }
     for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
         if (kv_mode == 0) {
-            size_t kb = (size_t)max_seq * 2 * 256 * sizeof(__nv_bfloat16);
+            size_t kb = kv_alloc_tokens * 2 * 256 * sizeof(__nv_bfloat16);
             alloc_kv_buf(&d_k_cache[q], kb);
             alloc_kv_buf(&d_v_cache[q], kb);
         } else if (kv_mode == 1) {
-            size_t kb = (size_t)max_seq * 2 * 256 * sizeof(int8_t);
-            size_t sb = (size_t)max_seq * 2 * 8 * sizeof(half);
+            size_t kb = kv_alloc_tokens * 2 * 256 * sizeof(int8_t);
+            size_t sb = kv_alloc_tokens * 2 * 8 * sizeof(half);
             alloc_kv_buf(&d_k_cache[q], kb);
             alloc_kv_buf(&d_v_cache[q], kb);
             void *ks = nullptr, *vs = nullptr;
@@ -1480,8 +1487,8 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
             d_k_scales[q] = reinterpret_cast<half*>(ks);
             d_v_scales[q] = reinterpret_cast<half*>(vs);
         } else {
-            size_t kb = (size_t)max_seq * 2 * 128 * sizeof(uint8_t);
-            size_t sb = (size_t)max_seq * 2 * 8 * sizeof(half);
+            size_t kb = kv_alloc_tokens * 2 * 128 * sizeof(uint8_t);
+            size_t sb = kv_alloc_tokens * 2 * 8 * sizeof(half);
             alloc_kv_buf(&d_k_cache[q], kb);
             alloc_kv_buf(&d_v_cache[q], kb);
             void *ks = nullptr, *vs = nullptr;

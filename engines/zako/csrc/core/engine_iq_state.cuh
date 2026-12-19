@@ -607,6 +607,7 @@ struct Qwen4IQEngine {
     int cur_kv_base = 0;
     bool use_paged_kv = true;
     int kv_num_pages = 0;
+    int kv_vram_pages_allocated = 0;
     int cur_paged_slot = -1;
     int* h_kv_page_table_mapped = nullptr; // [total_slots * kv_num_pages] mapped pinned host ptr
     int* d_kv_page_table = nullptr;        // device alias of h_kv_page_table_mapped
@@ -623,9 +624,26 @@ struct Qwen4IQEngine {
     half**  d_ks_page_ptrs[NUM_QSA_LAYERS]{};
     half**  d_vs_page_ptrs[NUM_QSA_LAYERS]{};
     std::vector<void*> kv_host_slabs_owned;
+    struct DynamicKvSlab {
+        void* data_ptr = nullptr;
+        void* scales_ptr = nullptr;
+        bool is_async_vram = false;
+    };
+    std::unordered_map<int32_t, DynamicKvSlab> kv_dynamic_slabs_owned;
+    bool kv_dynamic_uses_async_pool = false;
     std::vector<int> slot_kv_reserved_pages;
 
     ~Qwen4IQEngine() {
+        for (auto& kv : kv_dynamic_slabs_owned) {
+            if (kv.second.is_async_vram) {
+                if (kv.second.data_ptr) cudaFreeAsync(kv.second.data_ptr, stream);
+                if (kv.second.scales_ptr) cudaFreeAsync(kv.second.scales_ptr, stream);
+            } else {
+                if (kv.second.data_ptr) cudaFreeHost(kv.second.data_ptr);
+                if (kv.second.scales_ptr) cudaFreeHost(kv.second.scales_ptr);
+            }
+        }
+        kv_dynamic_slabs_owned.clear();
         for (void* p : kv_host_slabs_owned) {
             if (p) cudaFreeHost(p);
         }

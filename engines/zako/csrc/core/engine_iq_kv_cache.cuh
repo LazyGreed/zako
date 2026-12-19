@@ -141,7 +141,8 @@ inline void Qwen4IQEngine::init_kv_page_pool() {
     }
     const size_t data_b = kv_data_bytes_per_page();
     const size_t scale_b = kv_scale_bytes_per_page();
-    const int vram_pages = std::min(kv_num_pages, kMaxPhysPages);
+    const int base_vram_pages = (kv_vram_pages_allocated > 0) ? kv_vram_pages_allocated : kv_num_pages;
+    const int vram_pages = std::min(base_vram_pages, kMaxPhysPages);
     for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
         if (!h_k_page_ptrs[q]) {
             CUDA_CHECK(cudaHostAlloc(&h_k_page_ptrs[q], (size_t)kMaxPhysPages * sizeof(void*), cudaHostAllocMapped));
@@ -179,7 +180,22 @@ inline void Qwen4IQEngine::init_kv_page_pool() {
         }
     }
 
-    auto on_alloc_host_slab = [this](int32_t first_phys, int32_t num_pages) -> bool {
+    const bool dyn_kv = zako_kv::is_dynamic_kv_enabled();
+    kv_dynamic_uses_async_pool = false;
+    if (dyn_kv && !kv_in_uva) {
+        int mem_pool_supported = 0;
+        if (cudaDeviceGetAttribute(&mem_pool_supported, cudaDevAttrMemoryPoolsSupported, 0) == cudaSuccess &&
+            mem_pool_supported) {
+            cudaMemPool_t pool = nullptr;
+            if (cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess && pool != nullptr) {
+                uint64_t zero_thresh = 0;
+                cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &zero_thresh);
+                kv_dynamic_uses_async_pool = true;
+            }
+        }
+    }
+
+    auto on_alloc_host_slab = [this, dyn_kv](int32_t first_phys, int32_t num_pages) -> bool {
         if (first_phys < 0 || num_pages <= 0 || first_phys + num_pages > kMaxPhysPages) {
             return false;
         }
@@ -188,32 +204,60 @@ inline void Qwen4IQEngine::init_kv_page_pool() {
         const size_t slab_data_bytes = (size_t)NUM_QSA_LAYERS * 2ULL * (size_t)num_pages * db;
         const size_t slab_scale_bytes = (size_t)NUM_QSA_LAYERS * 2ULL * (size_t)num_pages * sb;
 
-        void* h_data = nullptr;
         void* d_data = nullptr;
-        if (cudaHostAlloc(&h_data, slab_data_bytes, cudaHostAllocMapped) != cudaSuccess) {
-            return false;
-        }
-        if (cudaHostGetDevicePointer(&d_data, h_data, 0) != cudaSuccess) {
-            cudaFreeHost(h_data);
-            return false;
-        }
-
-        void* h_scales = nullptr;
         void* d_scales = nullptr;
-        if (slab_scale_bytes > 0) {
-            if (cudaHostAlloc(&h_scales, slab_scale_bytes, cudaHostAllocMapped) != cudaSuccess) {
-                cudaFreeHost(h_data);
-                return false;
+        bool alloc_async_vram = false;
+
+        if (dyn_kv && kv_dynamic_uses_async_pool) {
+            if (cudaMallocAsync(&d_data, slab_data_bytes, stream) == cudaSuccess) {
+                bool scales_ok = true;
+                if (slab_scale_bytes > 0) {
+                    if (cudaMallocAsync(&d_scales, slab_scale_bytes, stream) != cudaSuccess) {
+                        cudaFreeAsync(d_data, stream);
+                        d_data = nullptr;
+                        scales_ok = false;
+                    }
+                }
+                if (scales_ok) {
+                    alloc_async_vram = true;
+                    kv_dynamic_slabs_owned[first_phys] = DynamicKvSlab{d_data, d_scales, true};
+                }
             }
-            if (cudaHostGetDevicePointer(&d_scales, h_scales, 0) != cudaSuccess) {
-                cudaFreeHost(h_scales);
-                cudaFreeHost(h_data);
-                return false;
+            if (!alloc_async_vram) {
+                cudaGetLastError(); // clear async VRAM OOM before host pinned fallback
             }
         }
 
-        kv_host_slabs_owned.push_back(h_data);
-        if (h_scales) kv_host_slabs_owned.push_back(h_scales);
+        if (!alloc_async_vram) {
+            void* h_data = nullptr;
+            if (cudaHostAlloc(&h_data, slab_data_bytes, cudaHostAllocMapped) != cudaSuccess) {
+                return false;
+            }
+            if (cudaHostGetDevicePointer(&d_data, h_data, 0) != cudaSuccess) {
+                cudaFreeHost(h_data);
+                return false;
+            }
+
+            void* h_scales = nullptr;
+            if (slab_scale_bytes > 0) {
+                if (cudaHostAlloc(&h_scales, slab_scale_bytes, cudaHostAllocMapped) != cudaSuccess) {
+                    cudaFreeHost(h_data);
+                    return false;
+                }
+                if (cudaHostGetDevicePointer(&d_scales, h_scales, 0) != cudaSuccess) {
+                    cudaFreeHost(h_scales);
+                    cudaFreeHost(h_data);
+                    return false;
+                }
+            }
+
+            if (dyn_kv) {
+                kv_dynamic_slabs_owned[first_phys] = DynamicKvSlab{h_data, h_scales, false};
+            } else {
+                kv_host_slabs_owned.push_back(h_data);
+                if (h_scales) kv_host_slabs_owned.push_back(h_scales);
+            }
+        }
 
         uint8_t* d_data_u8 = static_cast<uint8_t*>(d_data);
         uint8_t* d_scales_u8 = static_cast<uint8_t*>(d_scales);
@@ -247,6 +291,47 @@ inline void Qwen4IQEngine::init_kv_page_pool() {
         16,
         kv_bytes_per_page_all_layers(),
         std::move(on_alloc_host_slab));
+    if (dyn_kv) {
+        kv_pool.set_free_host_slab_callback([this](int32_t first_phys, int32_t num_pages) {
+            auto it = kv_dynamic_slabs_owned.find(first_phys);
+            if (it == kv_dynamic_slabs_owned.end()) return;
+            if (stream) {
+                cudaStreamSynchronize(stream);
+            } else {
+                cudaDeviceSynchronize();
+            }
+            const size_t sb = kv_scale_bytes_per_page();
+            for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+                for (int32_t i = 0; i < num_pages; ++i) {
+                    const int32_t p = first_phys + i;
+                    if (p >= 0 && p < kMaxPhysPages) {
+                        h_k_page_ptrs[q][p] = nullptr;
+                        h_v_page_ptrs[q][p] = nullptr;
+                        if (sb > 0) {
+                            h_ks_page_ptrs[q][p] = nullptr;
+                            h_vs_page_ptrs[q][p] = nullptr;
+                        }
+                    }
+                }
+            }
+            const bool was_async = it->second.is_async_vram;
+            if (was_async) {
+                if (it->second.data_ptr) cudaFreeAsync(it->second.data_ptr, stream);
+                if (it->second.scales_ptr) cudaFreeAsync(it->second.scales_ptr, stream);
+            } else {
+                if (it->second.data_ptr) cudaFreeHost(it->second.data_ptr);
+                if (it->second.scales_ptr) cudaFreeHost(it->second.scales_ptr);
+            }
+            kv_dynamic_slabs_owned.erase(it);
+            if (was_async) {
+                if (stream) cudaStreamSynchronize(stream);
+                cudaMemPool_t pool = nullptr;
+                if (cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess && pool != nullptr) {
+                    cudaMemPoolTrimTo(pool, 0);
+                }
+            }
+        });
+    }
     radix_kv.reset(&kv_pool);
     kv_pool.set_evict_callback([this](int32_t min_pages) {
         return radix_kv.evict_lru_leaves(kv_pool, min_pages);
@@ -255,8 +340,8 @@ inline void Qwen4IQEngine::init_kv_page_pool() {
     std::memcpy(h_kv_page_table_mapped, kv_pool.page_table_data(), pt_bytes);
 
     const size_t host_cap_mib = kv_pool.mem_guard().cap_bytes() / zako_kv::MemAvailableGuard::kMiB;
-    printf("[zako-kv] paged_kv=1 slot_max_seq=%d vram_pages=%d host_kv_cap_mib=%zu parked_slots=%d\n",
-           slot_max_seq, kv_pool.vram_pages(), host_cap_mib, max_parked_slots);
+    printf("[zako-kv] paged_kv=1 dynamic_kv=%d slot_max_seq=%d vram_pages=%d host_kv_cap_mib=%zu parked_slots=%d\n",
+           dyn_kv ? 1 : 0, slot_max_seq, kv_pool.vram_pages(), host_cap_mib, max_parked_slots);
 }
 
 inline int Qwen4IQEngine::kv_expandable_pages() const {
@@ -305,6 +390,12 @@ inline void Qwen4IQEngine::release_slot_kv_pages(int slot) {
     if (slot < (int)slot_kv_reserved_pages.size()) slot_kv_reserved_pages[slot] = 0;
     kv_pool.release_slot(slot);
     sync_slot_kv_page_table(slot);
+    if (zako_kv::is_dynamic_kv_enabled()) {
+        kv_pool.shrink_idle_slabs(
+            zako_kv::PagedKvPool::steady_now_ns(),
+            zako_kv::dynamic_kv_shrink_idle_sec() * 1000000000LL,
+            zako_kv::dynamic_kv_min_warm_slabs());
+    }
 }
 
 inline void Qwen4IQEngine::reset_slot(int slot) {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
@@ -119,6 +120,44 @@ inline bool is_no_nvme_writes_enabled() {
         return true;
     }
     return std::string(env) != "0";
+}
+
+// Opt-in dynamic KV slab allocation & idle reclamation (default OFF = 0).
+inline bool is_dynamic_kv_enabled() {
+    const char* env = std::getenv("ZAKO_DYNAMIC_KV");
+    if (env == nullptr) {
+        return false;
+    }
+    const std::string val(env);
+    return val == "1" || val == "true" || val == "TRUE";
+}
+
+// Minimum warm dynamic slabs retained across idle shrink cycles (default 2).
+inline int32_t dynamic_kv_min_warm_slabs() {
+    const char* env = std::getenv("ZAKO_KV_MIN_WARM_SLABS");
+    if (env == nullptr || env[0] == '\0') {
+        return 2;
+    }
+    char* end = nullptr;
+    const long v = std::strtol(env, &end, 10);
+    if (end == env || v < 0) {
+        return 2;
+    }
+    return (v > INT32_MAX) ? INT32_MAX : static_cast<int32_t>(v);
+}
+
+// Idle hysteresis window (seconds) before reclaiming unused dynamic KV slabs (default 60).
+inline int64_t dynamic_kv_shrink_idle_sec() {
+    const char* env = std::getenv("ZAKO_KV_SHRINK_IDLE_SEC");
+    if (env == nullptr || env[0] == '\0') {
+        return 60;
+    }
+    char* end = nullptr;
+    const long long v = std::strtoll(env, &end, 10);
+    if (end == env || v < 0) {
+        return 60;
+    }
+    return static_cast<int64_t>(v);
 }
 
 // Zero-NVMe Pinned Host Overflow Guard.
@@ -304,9 +343,16 @@ private:
 class PagedKvPool {
 public:
     using HostSlabAllocCallback = std::function<bool(int32_t first_phys_page, int32_t num_pages)>;
+    using HostSlabFreeCallback = std::function<void(int32_t first_phys_page, int32_t num_pages)>;
     using PageCopyCallback = std::function<void(int32_t dst_phys, int32_t src_phys)>;
     using EvictCallback = std::function<int32_t(int32_t min_pages)>;
     using MemAvailableReader = std::function<size_t()>;
+
+    static int64_t steady_now_ns() noexcept {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
 
     PagedKvPool() = default;
 
@@ -326,6 +372,8 @@ public:
         on_alloc_host_slab_ = std::move(on_alloc_host_slab);
 
         total_host_pages_ = 0;
+        dynamic_slabs_.clear();
+        total_slabs_reclaimed_ = 0;
         mem_guard_.reset_allocated();
 
         refcount_.assign(static_cast<size_t>(vram_pages_), 0U);
@@ -357,6 +405,11 @@ public:
         mem_available_reader_ = std::move(reader);
     }
 
+    // Optional callback for releasing idle dynamic slabs back to CUDA / OS.
+    void set_free_host_slab_callback(HostSlabFreeCallback cb) {
+        on_free_host_slab_ = std::move(cb);
+    }
+
     int32_t allocate_page() {
         // Tier-0 VRAM first.
         if (vram_free_pages_.empty() && on_evict_pages_ && !vram_evict_exhausted_) {
@@ -382,10 +435,11 @@ public:
             host_free_pages_.pop_back();
             evict_prefix_entry(p);
             refcount_[static_cast<size_t>(p)] = 1U;
+            touch_dynamic_slab_for_page(p, steady_now_ns());
             return p;
         }
 
-        // Lazy Tier-1 pinned host overflow slab expansion.
+        // Lazy Tier-1 / dynamic slab expansion.
         if (slab_pages_ <= 0 || bytes_per_page_all_layers_ == 0) {
             return -1;
         }
@@ -402,16 +456,32 @@ public:
             return -1;
         }
 
-        const int32_t first_phys = static_cast<int32_t>(refcount_.size());
+        // Reuse a previously freed slab's physical page ID range before growing refcount_.
+        DynamicSlab* reuse_slab = nullptr;
+        for (auto& s : dynamic_slabs_) {
+            if (s.freed && s.num_pages == slab_pages_) {
+                reuse_slab = &s;
+                break;
+            }
+        }
+        const int32_t first_phys =
+            reuse_slab ? reuse_slab->first_phys : static_cast<int32_t>(refcount_.size());
         if (on_alloc_host_slab_ && !on_alloc_host_slab_(first_phys, slab_pages_)) {
             return -1;
         }
 
         mem_guard_.record_alloc(slab_bytes);
-        const size_t new_total = refcount_.size() + static_cast<size_t>(slab_pages_);
-        refcount_.resize(new_total, 0U);
-        page_prefix_hash_.resize(new_total, 0ULL);
-        page_has_prefix_hash_.resize(new_total, 0U);
+        const int64_t now_ns = steady_now_ns();
+        if (reuse_slab) {
+            reuse_slab->freed = false;
+            reuse_slab->last_used_ns = now_ns;
+        } else {
+            const size_t new_total = refcount_.size() + static_cast<size_t>(slab_pages_);
+            refcount_.resize(new_total, 0U);
+            page_prefix_hash_.resize(new_total, 0ULL);
+            page_has_prefix_hash_.resize(new_total, 0U);
+            dynamic_slabs_.push_back(DynamicSlab{first_phys, slab_pages_, now_ns, false});
+        }
         total_host_pages_ += slab_pages_;
 
         // Push remaining pages of the new slab in descending order so lowest page pops first.
@@ -635,6 +705,79 @@ public:
         return true;
     }
 
+    // Reclaims completely unused dynamic slabs idle longer than idle_threshold_ns,
+    // retaining at least min_warm_slabs live dynamic slabs. Returns total pages reclaimed.
+    int32_t shrink_idle_slabs(int64_t now_ns, int64_t idle_threshold_ns, int32_t min_warm_slabs) {
+        if (!on_free_host_slab_ || dynamic_slabs_.empty()) {
+            return 0;
+        }
+        const int32_t keep = std::max<int32_t>(0, min_warm_slabs);
+        int32_t live = live_dynamic_slabs();
+        if (live <= keep) {
+            return 0;
+        }
+        int32_t reclaimed_pages = 0;
+        // Reclaim highest-index slabs first to keep active pages packed toward lower IDs.
+        for (size_t idx = dynamic_slabs_.size(); idx > 0 && live > keep; --idx) {
+            auto& s = dynamic_slabs_[idx - 1];
+            if (s.freed || s.num_pages <= 0) {
+                continue;
+            }
+            if ((now_ns - s.last_used_ns) < idle_threshold_ns) {
+                continue;
+            }
+            bool all_unused = true;
+            for (int32_t p = s.first_phys; p < s.first_phys + s.num_pages; ++p) {
+                if (!valid_phys_page(p) || refcount_[static_cast<size_t>(p)] != 0U) {
+                    all_unused = false;
+                    break;
+                }
+            }
+            if (!all_unused) {
+                continue;
+            }
+            const int32_t lo = s.first_phys;
+            const int32_t hi = s.first_phys + s.num_pages;
+            host_free_pages_.erase(
+                std::remove_if(host_free_pages_.begin(), host_free_pages_.end(),
+                               [lo, hi](int32_t p) { return p >= lo && p < hi; }),
+                host_free_pages_.end());
+            for (int32_t p = lo; p < hi; ++p) {
+                evict_prefix_entry(p);
+            }
+            on_free_host_slab_(s.first_phys, s.num_pages);
+            s.freed = true;
+            --live;
+            total_host_pages_ -= s.num_pages;
+            ++total_slabs_reclaimed_;
+            mem_guard_.record_free(static_cast<size_t>(s.num_pages) * bytes_per_page_all_layers_);
+            reclaimed_pages += s.num_pages;
+        }
+        return reclaimed_pages;
+    }
+
+    int32_t live_dynamic_slabs() const noexcept {
+        int32_t count = 0;
+        for (const auto& s : dynamic_slabs_) {
+            if (!s.freed) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    int32_t freed_dynamic_slabs() const noexcept {
+        int32_t count = 0;
+        for (const auto& s : dynamic_slabs_) {
+            if (s.freed) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    size_t total_slabs_reclaimed() const noexcept { return total_slabs_reclaimed_; }
+
     // Stats & inspection getters.
     int32_t page_tokens() const noexcept { return page_tokens_; }
     int32_t max_slots() const noexcept { return max_slots_; }
@@ -746,9 +889,26 @@ private:
                 vram_free_pages_.push_back(phys_page);
             } else {
                 host_free_pages_.push_back(phys_page);
+                touch_dynamic_slab_for_page(phys_page, steady_now_ns());
             }
         }
     }
+
+    void touch_dynamic_slab_for_page(int32_t phys_page, int64_t now_ns) noexcept {
+        for (auto& s : dynamic_slabs_) {
+            if (!s.freed && phys_page >= s.first_phys && phys_page < s.first_phys + s.num_pages) {
+                s.last_used_ns = now_ns;
+                return;
+            }
+        }
+    }
+
+    struct DynamicSlab {
+        int32_t first_phys = 0;
+        int32_t num_pages = 0;
+        int64_t last_used_ns = 0;
+        bool freed = false;
+    };
 
     int32_t page_tokens_ = 256;
     int32_t max_slots_ = 0;
@@ -769,6 +929,9 @@ private:
     std::vector<uint8_t> page_has_prefix_hash_;
 
     HostSlabAllocCallback on_alloc_host_slab_;
+    HostSlabFreeCallback on_free_host_slab_;
+    std::vector<DynamicSlab> dynamic_slabs_;
+    size_t total_slabs_reclaimed_ = 0;
     EvictCallback on_evict_pages_;
     bool vram_evict_exhausted_ = false;
     MemAvailableReader mem_available_reader_;
