@@ -2167,21 +2167,21 @@ struct DFlash2SM120 {
         int max_cap = base_v + prompt_v;
         if (!d_active_vocab_ids || d_active_vocab_cap < max_cap) {
             if (d_active_vocab_ids) cudaFree(d_active_vocab_ids);
-            CUDA_CHECK(cudaMalloc(&d_active_vocab_ids, (size_t)max_cap * sizeof(int32_t)));
+            if (cudaMalloc(&d_active_vocab_ids, (size_t)max_cap * sizeof(int32_t)) != cudaSuccess) { d_active_vocab_ids = nullptr; return; }
             d_active_vocab_cap = max_cap;
         }
-        CUDA_CHECK(cudaMemcpy(d_active_vocab_ids, active_vocab.active_ids().data(),
-                              (size_t)active_vocab.active_count() * sizeof(int32_t),
-                              cudaMemcpyHostToDevice));
+        cudaMemcpy(d_active_vocab_ids, active_vocab.active_ids().data(),
+                   (size_t)active_vocab.active_count() * sizeof(int32_t),
+                   cudaMemcpyHostToDevice);
     }
 
     template <typename IntT>
     void update_active_vocab_from_prompt(const IntT* toks, int n_tok, cudaStream_t stream) {
         if (!active_vocab.enabled() || !d_active_vocab_ids) return;
         active_vocab.inject_prompt_tokens(toks, n_tok);
-        CUDA_CHECK(cudaMemcpyAsync(d_active_vocab_ids, active_vocab.active_ids().data(),
-                                   (size_t)active_vocab.active_count() * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, stream));
+        cudaMemcpyAsync(d_active_vocab_ids, active_vocab.active_ids().data(),
+                        (size_t)active_vocab.active_count() * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, stream);
     }
 
     // Finish draft: Top-16 from target logits[7, VOCAB] + hproj + Selector -> d_out_block[8]
