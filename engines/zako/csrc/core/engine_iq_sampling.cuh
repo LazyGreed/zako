@@ -10,7 +10,7 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
     int N = (int)ids.size();
     int start_p = 0;
     constexpr auto layout = PrefixLayout::SerialContiguous;
-    const bool cacheable = use_prefix_cache && !df_trace_fp && N >= 64 && serial_prefix_ready();
+    const bool cacheable = (d_active_vis_emb == nullptr) && use_prefix_cache && !df_trace_fp && N >= 64 && serial_prefix_ready();
     const int matched_idx = cacheable ? find_best_prefix_cache(ids, layout) : -1;
     if (matched_idx >= 0 && restore_prefix_cache_slot(layout, 0, matched_idx, has_dflash)) {
         const auto& entry = prefix_cache_pool[matched_idx];
@@ -73,6 +73,8 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
     for (int p = start_p; p < N; ++chunk_idx) {
         int B = chunk_len_at(p);
         bool is_last = (p + B == N);
+        cur_vis_map = d_active_vis_map ? (d_active_vis_map + p) : nullptr;
+        cur_mrope_pos = d_active_mrope_pos ? (d_active_mrope_pos + p) : nullptr;
         bool sparse  = (p + B > 2051);
         int cur_slot = chunk_idx & 1;
         if (do_pf_pipe && chunk_idx > 0 && next_pf_fut.valid()) {
@@ -152,6 +154,8 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
         save_prefix_cache_slot(layout, 0, ids, next_tok, true, has_dflash, -1, N);
     }
     populate_stage_decode_cache();
+    cur_vis_map = nullptr;
+    cur_mrope_pos = nullptr;
     return next_tok;
 }
 

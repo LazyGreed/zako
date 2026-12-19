@@ -16,8 +16,10 @@ use tokio::sync::{mpsc, RwLock, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use zako_ipc::{AddRequest, DoneStats};
 use zako_mm::{
-    expand_audio_tokens, expand_image_tokens, extract_multimodal_from_messages_with_native_audio,
-    has_multimodal_blocks, preprocess_gemma4_audio, preprocess_gemma4_image_with,
+    expand_audio_tokens, expand_image_tokens, expand_qwen4_image_tokens,
+    extract_multimodal_from_messages_with_native_audio, has_multimodal_blocks,
+    preprocess_gemma4_audio, preprocess_gemma4_image_with, preprocess_qwen4_image,
+    IMAGE_PLACEHOLDER_STR,
     validate_wav_bytes, write_audio_shm_with, write_vision_shm_with, AudioShmHandle, SttBackend,
     VisionShmHandle, GEMMA4_AUDIO_FRAME_DIM, GEMMA4_PATCH_DIM, GEMMA4_PATCH_SIZE,
     GEMMA4_POOLING_KERNEL, ZKVI_FLAG_BF16,
@@ -358,6 +360,7 @@ fn prepare_multimodal(
     shm_dir: &PathBuf,
     req_id: &str,
     native_audio: bool,
+    is_gemma4: bool,
 ) -> WorkerResult<PreparedMultimodal> {
     if !has_multimodal_blocks(raw_msgs) {
         return Ok(PreparedMultimodal {
@@ -382,10 +385,19 @@ fn prepare_multimodal(
         .into_iter()
         .enumerate()
         .map(|(idx, v)| {
-            let content = v
+            let mut content = v
                 .get("content")
                 .cloned()
                 .unwrap_or(serde_json::Value::String(String::new()));
+            if !is_gemma4 {
+                if let Some(s) = content.as_str() {
+                    if s.contains(IMAGE_PLACEHOLDER_STR) {
+                        content = serde_json::Value::String(
+                            s.replace(IMAGE_PLACEHOLDER_STR, "<|image_pad|>"),
+                        );
+                    }
+                }
+            }
             if let Some(serde_json::Value::Object(mut obj)) = raw_msgs.get(idx).cloned() {
                 obj.insert("content".to_string(), content.clone());
                 if let Ok(msg) =
@@ -413,12 +425,16 @@ fn prepare_multimodal(
         // Use 560 soft tokens (2x pixel area vs 280 default, within Gemma 4's 1120 native cap)
         // for sharper OCR on dense scripts (e.g. Khmer stacked subscripts) while keeping encode <20ms.
         for img in &extracted.images {
-            processed.push(preprocess_gemma4_image_with(
-                &img.data,
-                GEMMA4_PATCH_SIZE,
-                GEMMA4_POOLING_KERNEL,
-                560,
-            )?);
+            if is_gemma4 {
+                processed.push(preprocess_gemma4_image_with(
+                    &img.data,
+                    GEMMA4_PATCH_SIZE,
+                    GEMMA4_POOLING_KERNEL,
+                    560,
+                )?);
+            } else {
+                processed.push(preprocess_qwen4_image(&img.data, 1024)?);
+            }
         }
         let handle = write_vision_shm_with(
             &processed,
@@ -1031,6 +1047,7 @@ async fn handle_chat_completions(
         let shm_dir = state.shm_dir.clone();
         let req_id_owned = req_id_str.clone();
         let native_audio = entry.supports_audio();
+        let is_gemma4 = entry.is_gemma4();
         let res = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             prepare_multimodal(
@@ -1039,6 +1056,7 @@ async fn handle_chat_completions(
                 &shm_dir,
                 &req_id_owned,
                 native_audio,
+                is_gemma4,
             )
         })
         .await;
@@ -1111,7 +1129,12 @@ async fn handle_chat_completions(
         }
     };
     if !mm.vis_soft_counts.is_empty() {
-        prompt_ids = match expand_image_tokens(&prompt_ids, &mm.vis_soft_counts) {
+        let expanded = if entry.is_gemma4() {
+            expand_image_tokens(&prompt_ids, &mm.vis_soft_counts)
+        } else {
+            expand_qwen4_image_tokens(&prompt_ids, &mm.vis_soft_counts)
+        };
+        prompt_ids = match expanded {
             Ok(ids) => ids,
             Err(e) => {
                 lease.release().await;
@@ -2270,7 +2293,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&shm_dir).expect("create temp shm dir");
 
-        let prepared = prepare_multimodal(&messages, &raw_msgs, &shm_dir, "req-mm-1", false)
+        let prepared = prepare_multimodal(&messages, &raw_msgs, &shm_dir, "req-mm-1", false, true)
             .expect("prepare_multimodal should succeed");
         assert_eq!(prepared.messages.len(), 2);
         assert_eq!(

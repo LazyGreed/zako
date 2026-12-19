@@ -41,12 +41,12 @@ pub use stt::{
     WHISPER_TIMEOUT_SECS,
 };
 pub use tokens::{
-    estimate_vision_token_budget, expand_image_tokens, expand_image_tokens_with,
+    estimate_vision_token_budget, expand_image_tokens, expand_qwen4_image_tokens, QWEN4_BOI_TOKEN_ID, QWEN4_EOI_TOKEN_ID, QWEN4_IMAGE_TOKEN_ID, QWEN4_MAX_SUPPORTED_SOFT_TOKENS, expand_image_tokens_with,
     GEMMA4_BOI_TOKEN_ID, GEMMA4_EOI_TOKEN_ID, GEMMA4_IMAGE_SOFT_TOKEN_ID, IMAGE_PLACEHOLDER_STR,
 };
 pub use vision::{
     compute_gemma4_grid, compute_gemma4_grid_with, f32_to_bf16_rne, patchify_rgb8,
-    preprocess_gemma4_image, preprocess_gemma4_image_with, Gemma4Grid, ProcessedImage,
+    preprocess_gemma4_image, preprocess_qwen4_image, compute_qwen4_grid, QWEN4_DEFAULT_MAX_SOFT_TOKENS, QWEN4_MAX_SOFT_TOKENS, preprocess_gemma4_image_with, Gemma4Grid, ProcessedImage,
     VisionProfileNs, GEMMA4_MAX_SOFT_TOKENS, GEMMA4_MAX_SUPPORTED_SOFT_TOKENS, GEMMA4_PATCH_DIM,
     GEMMA4_PATCH_SIZE, GEMMA4_POOLING_KERNEL, U8_TO_F32_LUT,
 };

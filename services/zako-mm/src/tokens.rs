@@ -30,6 +30,34 @@ pub fn expand_image_tokens(token_ids: &[u32], soft_token_counts: &[u32]) -> Resu
     )
 }
 
+
+/// Beginning-of-vision token ID for Qwen4 (`<|vision_start|>`).
+pub const QWEN4_BOI_TOKEN_ID: u32 = 248_053;
+/// Image pad placeholder token ID for Qwen4 (`<|image_pad|>`).
+pub const QWEN4_IMAGE_TOKEN_ID: u32 = 248_056;
+/// End-of-vision token ID for Qwen4 (`<|vision_end|>`).
+pub const QWEN4_EOI_TOKEN_ID: u32 = 248_054;
+/// Maximum supported merged visual tokens per Qwen4 image (e.g., 1280x1280 / 32^2 = 1600).
+pub const QWEN4_MAX_SUPPORTED_SOFT_TOKENS: u32 = 1_600;
+
+/// Expand each placeholder token into `[QWEN4_BOI, QWEN4_IMAGE * N_soft, QWEN4_EOI]`.
+pub fn expand_qwen4_image_tokens(token_ids: &[u32], soft_token_counts: &[u32]) -> Result<Vec<u32>> {
+    let placeholder = if token_ids.contains(&QWEN4_IMAGE_TOKEN_ID) {
+        QWEN4_IMAGE_TOKEN_ID
+    } else {
+        QWEN4_BOI_TOKEN_ID
+    };
+    expand_image_tokens_with(
+        token_ids,
+        soft_token_counts,
+        placeholder,
+        QWEN4_BOI_TOKEN_ID,
+        QWEN4_IMAGE_TOKEN_ID,
+        QWEN4_EOI_TOKEN_ID,
+        QWEN4_MAX_SUPPORTED_SOFT_TOKENS,
+    )
+}
+
 /// Expand each `placeholder_token_id` into `[boi_token_id, soft_token_id * N_soft, eoi_token_id]`.
 ///
 /// Prepend missing placeholders so spans consume counts in embedding payload order.

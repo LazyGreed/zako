@@ -610,17 +610,19 @@ pub async fn handle_inference(
     let max_attempts = state.cluster.list_nodes().len().max(1);
     let mut last_err = String::new();
     let output_reserve = crate::router::estimate_output_reserve_tokens_from_json(&forward_bytes);
+    let require_vision = crate::router::request_has_vision_from_json(&forward_bytes);
     let mut min_ctx_tokens = est_tokens.saturating_add(output_reserve);
     let mut last_ctx_err: Option<(StatusCode, Bytes)> = None;
 
     for attempt in 0..max_attempts {
-        let (node, mut lease) = match state.cluster.reserve_for_context(
+        let (node, mut lease) = match state.cluster.reserve_for_request(
             model_ref,
             group_hint,
             &exclude,
             ctx.as_ref().map(|c| (c.user_id.as_str(), c.eff_max_concurrent)),
             &forward_bytes,
             min_ctx_tokens,
+            require_vision,
         ).await {
             Ok(pair) => pair,
             Err(DispatchError::Unavailable)

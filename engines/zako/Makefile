@@ -118,6 +118,7 @@ test:
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/gemma4 ../../tests/test_gemma4_prefix_cache.cpp -o $(TEST_TMP)/zako_test_gemma4_prefix_cache && $(TEST_TMP)/zako_test_gemma4_prefix_cache
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include ../../tests/test_radix_kv_tree.cpp -o $(TEST_TMP)/zako_test_radix_kv_tree && $(TEST_TMP)/zako_test_radix_kv_tree
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core ../../tests/test_expert_residency.cpp -o $(TEST_TMP)/zako_test_expert_residency && $(TEST_TMP)/zako_test_expert_residency
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/core tests/test_qwen4_vision.cpp -o $(TEST_TMP)/zako_test_qwen4_vision && $(TEST_TMP)/zako_test_qwen4_vision
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -pthread -I csrc/include tests/test_ipc_uds.cpp -o $(TEST_TMP)/zako_test_ipc_uds && $(TEST_TMP)/zako_test_ipc_uds
 	$(CXX) -O2 -std=c++17 -Wall -Wextra tests/test_adaptive_spec.cpp -o $(TEST_TMP)/zako_test_adaptive_spec && $(TEST_TMP)/zako_test_adaptive_spec
 	@if command -v $(NVCC) >/dev/null 2>&1 || [ -x "$(NVCC)" ]; then \

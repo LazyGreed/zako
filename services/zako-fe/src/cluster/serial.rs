@@ -85,6 +85,7 @@ struct Waiter {
     group: Option<String>,
     exclude: Vec<String>,
     arrival: u64,
+    require_vision: bool,
 }
 
 // Locally observed service time per endpoint. No prompt or user data is retained.
@@ -251,6 +252,7 @@ impl ClusterInner {
                 && n.healthy
                 && n.models.contains(&w.model)
                 && n.advertises(&w.model, &w.requested)
+                && (!w.require_vision || n.model_supports_vision(&w.model))
                 && !w.exclude.contains(&n.name)
                 && group.map_or(w.group.is_none(), |g| g.members.contains(&n.name))
         })
@@ -507,11 +509,34 @@ impl ClusterState {
         body: &[u8],
         min_context_tokens: u64,
     ) -> Result<(ClusterNode, NodeLease), DispatchError> {
+        self.reserve_for_request(model, group, exclude, identity, body, min_context_tokens, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn reserve_for_request(
+        &self,
+        model: &str,
+        group: Option<&str>,
+        exclude: &[String],
+        identity: Option<(&str, i64)>,
+        body: &[u8],
+        min_context_tokens: u64,
+        require_vision: bool,
+    ) -> Result<(ClusterNode, NodeLease), DispatchError> {
         let model = model.trim();
         let Some(canonical) = self.serial_model(model) else {
             let mut inner = self.update().map_err(|_| DispatchError::Unavailable)?;
             let node = self
-                .select_snapshot(&inner, Some(model), group, exclude, true, min_context_tokens)
+                .select_snapshot(
+                    &inner,
+                    Some(model),
+                    group,
+                    exclude,
+                    true,
+                    min_context_tokens,
+                    require_vision,
+                )
                 .ok_or(DispatchError::Unavailable)?;
             let model_key = node.normalized_model_key(model);
             *inner
@@ -549,6 +574,7 @@ impl ClusterState {
             group: group.map(str::to_owned),
             exclude: exclude.to_vec(),
             arrival: 0,
+            require_vision,
         };
         self.reserve_serial(waiter, prefix(user, &canonical, body))
             .await

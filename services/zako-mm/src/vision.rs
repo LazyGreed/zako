@@ -604,3 +604,145 @@ mod tests {
         }
     }
 }
+
+/// Qwen4 ViT patch edge size in pixels.
+pub const QWEN4_PATCH_SIZE: u32 = 16;
+/// Qwen4 spatial merge factor (`2x2` patches -> 1 visual token, 32px stride).
+pub const QWEN4_SPATIAL_MERGE: u32 = 2;
+/// Default upper bound on merged visual tokens per Qwen4 image (1280x1280 -> 1600).
+pub const QWEN4_DEFAULT_MAX_SOFT_TOKENS: u32 = 1_024;
+/// Hard ceiling on merged visual tokens per Qwen4 image.
+pub const QWEN4_MAX_SOFT_TOKENS: u32 = 1_600;
+
+/// Compute aspect-preserving `32px`-aligned grid dimensions for Qwen4 ViT (`patch=16, merge=2`).
+pub fn compute_qwen4_grid(orig_h: u32, orig_w: u32, max_soft_tokens: u32) -> Result<Gemma4Grid> {
+    if orig_h == 0 || orig_w == 0 {
+        return Err(MmError::invalid_image_data("Image has zero width or height"));
+    }
+    let stride = QWEN4_PATCH_SIZE * QWEN4_SPATIAL_MERGE; // 32px
+    let cap = max_soft_tokens.clamp(1, QWEN4_MAX_SOFT_TOKENS) as f64;
+    let max_pixels = cap * (stride as f64) * (stride as f64);
+    let orig_pixels = (orig_h as f64) * (orig_w as f64);
+    let scale = if orig_pixels > max_pixels {
+        (max_pixels / orig_pixels).sqrt()
+    } else {
+        1.0
+    };
+    let mut merge_h = ((orig_h as f64 * scale) / (stride as f64)).round().max(1.0) as u32;
+    let mut merge_w = ((orig_w as f64 * scale) / (stride as f64)).round().max(1.0) as u32;
+    while (merge_h as u64) * (merge_w as u64) > (cap as u64) {
+        if merge_h >= merge_w && merge_h > 1 {
+            merge_h -= 1;
+        } else if merge_w > 1 {
+            merge_w -= 1;
+        } else {
+            break;
+        }
+    }
+    let grid_h = merge_h * QWEN4_SPATIAL_MERGE;
+    let grid_w = merge_w * QWEN4_SPATIAL_MERGE;
+    Ok(Gemma4Grid {
+        target_h: grid_h * QWEN4_PATCH_SIZE,
+        target_w: grid_w * QWEN4_PATCH_SIZE,
+        grid_h,
+        grid_w,
+        n_soft_tokens: merge_h * merge_w,
+    })
+}
+
+/// Preprocess an image for Qwen4-35B-A3B ViT into `ZKVI`-compatible `[P, 768]` normalized patches.
+///
+/// Uses `image_mean = [0.5, 0.5, 0.5]`, `image_std = [0.5, 0.5, 0.5]` (`px / 127.5 - 1.0`),
+/// aligned to `32px` spatial-merge blocks (`2x2` patches per visual token).
+pub fn preprocess_qwen4_image(image_bytes: &[u8], max_soft_tokens: u32) -> Result<ProcessedImage> {
+    let t0 = Instant::now();
+    let img = image::load_from_memory(image_bytes)
+        .map_err(|e| MmError::invalid_image_data(format!("Failed to decode image: {e}")))?
+        .to_rgb8();
+    let t_dec = Instant::now();
+
+    let (orig_w, orig_h) = img.dimensions();
+    let grid = compute_qwen4_grid(orig_h, orig_w, max_soft_tokens)?;
+
+    let src = Image::from_vec_u8(orig_w, orig_h, img.into_raw(), PixelType::U8x3)
+        .map_err(|e| MmError::invalid_image_data(format!("Invalid RGB buffer: {e}")))?;
+    let mut dst = Image::new(grid.target_w, grid.target_h, PixelType::U8x3);
+    let mut resizer = Resizer::new();
+    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom));
+    resizer
+        .resize(&src, &mut dst, Some(&opts))
+        .map_err(|e| MmError::invalid_image_data(format!("Resize failed: {e}")))?;
+    let t_res = Instant::now();
+
+    let rgb = dst.buffer();
+    let w = grid.target_w as usize;
+    let gh = grid.grid_h as usize;
+    let gw = grid.grid_w as usize;
+    let ps = QWEN4_PATCH_SIZE as usize;
+    let n_patches = gh * gw;
+    let patch_dim = GEMMA4_PATCH_DIM as usize; // 16*16*3 = 768
+    let mut patches_f32 = vec![0.0f32; n_patches * patch_dim];
+    let mut coords_i32 = vec![[0i32; 2]; n_patches];
+
+    // Qwen3-VL / Qwen4 ViT patch order: grouped by 2x2 spatial-merge blocks so consecutive
+    // 4 patches form one merged token `[4 * 1152 = 4608]` directly.
+    let mh = gh / 2;
+    let mw = gw / 2;
+    let mut p_idx = 0usize;
+    for by in 0..mh {
+        for bx in 0..mw {
+            for sy in 0..2 {
+                for sx in 0..2 {
+                    let py = by * 2 + sy;
+                    let px = bx * 2 + sx;
+                    coords_i32[p_idx] = [py as i32, px as i32];
+                    let dst_off = p_idx * patch_dim;
+                    // Channel-first [C=3, H=16, W=16] matching GGUF conv2d `[16, 16, 3, 1152]`
+                    for y in 0..ps {
+                        let row_off = ((py * ps + y) * w + px * ps) * 3;
+                        for x in 0..ps {
+                            let s = row_off + x * 3;
+                            let pix = y * ps + x;
+                            patches_f32[dst_off + pix] = (rgb[s] as f32) * (1.0 / 127.5) - 1.0;
+                            patches_f32[dst_off + 256 + pix] = (rgb[s + 1] as f32) * (1.0 / 127.5) - 1.0;
+                            patches_f32[dst_off + 512 + pix] = (rgb[s + 2] as f32) * (1.0 / 127.5) - 1.0;
+                        }
+                    }
+                    p_idx += 1;
+                }
+            }
+        }
+    }
+    let t_end = Instant::now();
+    Ok(ProcessedImage {
+        patches_f32,
+        coords_i32,
+        grid_h: grid.grid_h,
+        grid_w: grid.grid_w,
+        n_patches: n_patches as u32,
+        n_soft_tokens: grid.n_soft_tokens,
+        patch_dim: GEMMA4_PATCH_DIM,
+        profile_ns: VisionProfileNs {
+            decode_ns: (t_dec - t0).as_nanos() as u64,
+            resize_ns: (t_res - t_dec).as_nanos() as u64,
+            patchify_ns: (t_end - t_res).as_nanos() as u64,
+            total_ns: (t_end - t0).as_nanos() as u64,
+        },
+    })
+}
+
+#[cfg(test)]
+mod qwen4_vision_tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_grid_aligns_to_32px_and_caps_tokens() {
+        let g = compute_qwen4_grid(1080, 1920, 1024).unwrap();
+        assert_eq!(g.target_h % 32, 0);
+        assert_eq!(g.target_w % 32, 0);
+        assert_eq!(g.grid_h % 2, 0);
+        assert_eq!(g.grid_w % 2, 0);
+        assert_eq!(g.n_soft_tokens, (g.grid_h / 2) * (g.grid_w / 2));
+        assert!(g.n_soft_tokens <= 1024);
+    }
+}

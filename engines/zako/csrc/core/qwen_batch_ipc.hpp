@@ -72,8 +72,8 @@ class BatchBridge {
                     if (!client.send_err(h.req_id, 2, "bad_add_payload")) break;
                     continue;
                 }
-                if (req.hdr.mode_id || req.hdr.grammar_mode || !req.vis_shm.empty() ||
-                    !req.schema_keys.empty() || (h.flags & (FLAG_HAS_GRAMMAR | FLAG_HAS_VIS_SHM))) {
+                if (req.hdr.mode_id || req.hdr.grammar_mode ||
+                    !req.schema_keys.empty() || (h.flags & FLAG_HAS_GRAMMAR)) {
                     if (!client.send_err(h.req_id, 3, "unsupported_batch_options")) break;
                     continue;
                 }
@@ -264,8 +264,8 @@ class MuxBatchBridge {
                     }, &fatal) && fatal) break;
                 continue;
             }
-            if (req.hdr.mode_id || req.hdr.grammar_mode || !req.vis_shm.empty() ||
-                !req.schema_keys.empty() || (h.flags & (FLAG_HAS_GRAMMAR | FLAG_HAS_VIS_SHM))) {
+            if (req.hdr.mode_id || req.hdr.grammar_mode ||
+                !req.schema_keys.empty() || (h.flags & FLAG_HAS_GRAMMAR)) {
                 bool fatal = false;
                 if (!send_locked([&](ZkipUdsClient& c) {
                         return c.send_err(h.req_id, 3, "unsupported_batch_options");

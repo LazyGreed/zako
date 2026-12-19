@@ -656,7 +656,11 @@ inline bool Qwen4IQEngine::prefill_slot_chunk(
         }
         bool sub_last = is_last && (done + sub_B == B);
         CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, prompt_ids.data() + sub_off, (size_t)sub_B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+        cur_vis_map = d_active_vis_map ? (d_active_vis_map + sub_off) : nullptr;
+        cur_mrope_pos = d_active_mrope_pos ? (d_active_mrope_pos + sub_off) : nullptr;
         forward_target_body(sub_B, false, qsa_prefill_sparse(n), nullptr, sub_off, sub_last, false);
+        cur_vis_map = nullptr;
+        cur_mrope_pos = nullptr;
         if (populate_dflash && has_dflash && sub_off + sub_B > df_win_start) {
             int skip = std::max(0, df_win_start - sub_off);
             if (skip == 0) {
@@ -672,7 +676,7 @@ inline bool Qwen4IQEngine::prefill_slot_chunk(
         const int new_pos = off + done;
         const bool hit_iv_ckpt = (ckpt_iv > 0 && (new_pos % ckpt_iv) == 0);
         const bool hit_tail_pg_ckpt = (d_kv_page_table != nullptr && last_pg_pos >= KV_PAGE_TOKENS && new_pos == last_pg_pos);
-        if (use_prefix_cache && !sub_last && new_pos < n && (hit_iv_ckpt || hit_tail_pg_ckpt)) {
+        if (d_active_vis_emb == nullptr && use_prefix_cache && !sub_last && new_pos < n && (hit_iv_ckpt || hit_tail_pg_ckpt)) {
             if (d_kv_page_table != nullptr) {
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 insert_slot_radix_prefix(slot, prompt_ids, new_pos, /*save_gdn_ckpt=*/true);

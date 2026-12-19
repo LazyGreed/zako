@@ -146,6 +146,14 @@ impl ClusterNode {
             .map(str::to_ascii_lowercase)
     }
 
+    pub fn model_supports_vision(&self, model: &str) -> bool {
+        self.canonical_model_id(model)
+            .and_then(|id| self.model_metadata.get(id))
+            .and_then(|meta| meta.get("supports_vision"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     pub fn model_max_seq(&self, model: &str) -> Option<u64> {
         self.canonical_model_id(model)
             .and_then(|id| self.model_metadata.get(id))
@@ -1008,8 +1016,27 @@ impl ClusterState {
         exclude: &[String],
         min_context_tokens: u64,
     ) -> Option<ClusterNode> {
+        self.select_node_for_request(model, group_hint, exclude, min_context_tokens, false)
+    }
+
+    pub fn select_node_for_request(
+        &self,
+        model: Option<&str>,
+        group_hint: Option<&str>,
+        exclude: &[String],
+        min_context_tokens: u64,
+        require_vision: bool,
+    ) -> Option<ClusterNode> {
         let inner = self.inner.read().ok()?;
-        self.select_snapshot(&inner, model, group_hint, exclude, false, min_context_tokens)
+        self.select_snapshot(
+            &inner,
+            model,
+            group_hint,
+            exclude,
+            false,
+            min_context_tokens,
+            require_vision,
+        )
     }
 
     fn select_snapshot(
@@ -1020,6 +1047,7 @@ impl ClusterState {
         exclude: &[String],
         ordinary_only: bool,
         min_context_tokens: u64,
+        require_vision: bool,
     ) -> Option<ClusterNode> {
         let requested = model.unwrap_or("").trim();
         let canonical = self.serial_id(inner, requested);
@@ -1064,6 +1092,7 @@ impl ClusterState {
             .filter(|n| !exclude.iter().any(|e| e == &n.name))
             .filter(|n| n.routable_with_leases(inner.serial.count(&n.base_url)))
             .filter(|n| model_str.is_empty() || n.supports_model(model_str))
+            .filter(|n| !require_vision || model_str.is_empty() || n.model_supports_vision(model_str))
             .filter(|n| if serial {
                 !n.models.is_empty() && inner.serial.available(n, model_str) && n.advertises(model_str, requested)
             } else {
@@ -1108,6 +1137,7 @@ impl ClusterState {
                 .filter(|n| !n.base_url.is_empty() && n.role != "prefill")
                 .filter(|n| n.allows_dispatch(inner.serial.count(&n.base_url)))
                 .filter(|n| !exclude.iter().any(|e| e == &n.name))
+                .filter(|n| !require_vision || model_str.is_empty() || n.model_supports_vision(model_str))
                 .filter(|n| ordinary_target(n))
                 .collect();
             filter_by_context(&mut fallback);
@@ -1858,4 +1888,46 @@ mod tests {
             .unwrap();
         assert_eq!(overflow.name, "node-big");
     }
+
+    #[test]
+    fn select_node_for_request_filters_vision_capable_nodes() {
+        let model = "qwen4-35b-a3b";
+        let cluster = ClusterState::new(&[], &[]);
+        {
+            let mut inner = cluster.inner.write().unwrap();
+            let mut ftc = ClusterNode::from_url("ftc".into(), "http://100.100.27.42:8989".into(), "worker");
+            ftc.ready = true;
+            ftc.healthy = true;
+            ftc.models = vec![model.into()];
+            ftc.model_metadata.insert(
+                model.into(),
+                serde_json::json!({"max_seq": 27376, "supports_vision": false}),
+            );
+            let mut dgx = ClusterNode::from_url("dgx".into(), "http://100.82.161.87:8989".into(), "worker");
+            dgx.ready = true;
+            dgx.healthy = true;
+            dgx.models = vec![model.into()];
+            dgx.model_metadata.insert(
+                model.into(),
+                serde_json::json!({"max_seq": 262144, "supports_vision": true}),
+            );
+            inner.nodes.insert("ftc".into(), ftc);
+            inner.nodes.insert("dgx".into(), dgx);
+        }
+        let chosen = cluster
+            .select_node_for_request(Some(model), None, &[], 0, true)
+            .expect("vision-capable node must be selected");
+        assert_eq!(chosen.name, "dgx");
+
+        // Excluding dgx must return None rather than routing vision to text-only ftc
+        let none = cluster.select_node_for_request(
+            Some(model),
+            None,
+            &["dgx".to_string()],
+            0,
+            true,
+        );
+        assert!(none.is_none());
+    }
+
 }

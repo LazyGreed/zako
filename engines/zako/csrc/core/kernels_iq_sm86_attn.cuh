@@ -442,6 +442,16 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
 
 // Fast sm_120+/sm_121a RoPE cos/sin for ATTN_ROPE_DIM=64, ROPE_THETA=10000000.0
 // Eliminates FP64 pow()/cos()/sin() bottlenecks on GB10 (1:64 FP64 rate) while keeping <1e-7 accuracy up to 256K ctx.
+__device__ __forceinline__ int qwen4_mrope_pos_for_pair(const int3* mrope, int b, int pair, int fallback_pos) {
+    if (!mrope) return fallback_pos;
+    int3 p = mrope[b];
+    // Qwen4 interleaved M-RoPE: mrope_section = [11, 11, 10]
+    int rem = pair % 3;
+    if (rem == 1) return p.y;
+    if (rem == 2 && pair < 30) return p.z;
+    return p.x;
+}
+
 __device__ __forceinline__ void rope_cos_sin_64(int pos, int pair, float& cs, float& sn) {
 #if __CUDA_ARCH__ >= 1200
     static constexpr double INV_FREQ_64[32] = {
@@ -519,14 +529,16 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     void* const* __restrict__ d_v_page_ptrs = nullptr,
     half* const* __restrict__ d_ks_page_ptrs = nullptr,
     half* const* __restrict__ d_vs_page_ptrs = nullptr,
-    const int* __restrict__ d_batch_rope_pos = nullptr
+    const int* __restrict__ d_batch_rope_pos = nullptr,
+    const int3* __restrict__ d_mrope_pos = nullptr,
+    int mrope_delta = 0
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
     int d = threadIdx.x;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
     int pos = (d_batch_pos != nullptr) ? d_batch_pos[b] : (base_pos + b);
-    int rope_pos = (d_batch_rope_pos != nullptr) ? d_batch_rope_pos[b] : pos;
+    int rope_pos = ((d_batch_rope_pos != nullptr) ? d_batch_rope_pos[b] : pos) + mrope_delta;
     int kv_pos;
     int phys_pg = -1;
     const bool use_page_ptrs = (d_kv_page_table != nullptr && d_k_page_ptrs != nullptr);
@@ -564,7 +576,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
             float cs, sn;
-            rope_cos_sin_64(rope_pos, pair, cs, sn);
+            rope_cos_sin_64(qwen4_mrope_pos_for_pair(d_mrope_pos, b, pair, rope_pos), pair, cs, sn);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
         q_out[((size_t)b * 16 + y) * 256 + d] = __float2bfloat16(x);
@@ -588,7 +600,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
             float cs, sn;
-            rope_cos_sin_64(rope_pos, pair, cs, sn);
+            rope_cos_sin_64(qwen4_mrope_pos_for_pair(d_mrope_pos, b, pair, rope_pos), pair, cs, sn);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
         void* k_dst = use_page_ptrs ? d_k_page_ptrs[phys_pg] : k_cache;

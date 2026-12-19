@@ -63,3 +63,12 @@ print(resp.choices[0].message.content)
 ### Routing & Prefix Affinity
 
 `zako-fe` routes requests across healthy workers using warm-prefix KV-holding tie-breaks (`cluster/serial.rs`), keeping multi-turn conversations and shared system prompts pinned to the worker whose radix/prefix cache already holds the KV pages.
+
+### Multimodal & Vision Contract
+
+Frontend and SDK clients should discover multimodal support dynamically from `GET /v1/models` rather than hardcoding model IDs:
+
+- **Capability discovery**: Each model entry exposes `supports_vision: boolean` and `supports_audio: boolean`. Only show image attachment controls when `supports_vision` is `true` (`qwen4-35b-a3b` on DGX GB10 and `gemma-4-26b-a4b-it`).
+- **Wire format**: Send inline base64 data URLs via standard OpenAI `POST /v1/chat/completions` (`{"type": "image_url", "image_url": {"url": "data:<mime>;base64,..."}}`), Anthropic `POST /v1/messages` (`image` base64 source), Gemini `POST /v1beta/models/...:generateContent` (`inlineData`), or OpenAI Responses `POST /v1/responses` (`input_image`).
+- **Limits & security**: Max `20 MiB` decoded per image, max `16` images per request (`PNG`, `JPEG`, `WebP`, `GIF`). Remote `http://`/`https://` image URLs are rejected by default (SSRF protection).
+- **Vision routing & errors**: `zako-fe` automatically filters image-bearing requests onto vision-capable workers (skipping text-only fast-tier workers) and counts image payloads at a bounded token budget instead of raw base64 byte length. Sending images to a text-only model returns `400` (`vision_not_supported`); sending oversized or malformed payloads returns `400`/`413`.

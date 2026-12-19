@@ -295,6 +295,7 @@ int main(int argc, char** argv) {
     bool ipc_batch = false;
     bool ipc_mux = false;
     std::string ipc_uds_path = "";
+    std::string vision_path  = "";
     int max_slots = 1;
     int max_parked_slots = 0;
     if (const char* env_ps = std::getenv("ZAKO_MAX_PARKED_SLOTS"); env_ps && env_ps[0] != '\0') {
@@ -330,6 +331,7 @@ int main(int argc, char** argv) {
         else if (a == "--serve-batch")     serve_batch  = true;
         else if (a == "--ipc-batch")       ipc_batch = true;
         else if (a == "--ipc-uds")         ipc_uds_path = next();
+        else if (a == "--vision")          vision_path  = next();
         else if (a == "--max-slots")       max_slots    = std::max(1, std::min(Qwen4IQEngine::MAX_BATCH_SLOTS, std::stoi(next())));
         else if (a == "--max-parked-slots") max_parked_slots = std::max(0, std::min(48, std::stoi(next())));
         else if (a == "--bench-batch")     bench_batch  = std::max(1, std::min(Qwen4IQEngine::MAX_BATCH_SLOTS, std::stoi(next())));
@@ -482,6 +484,12 @@ int main(int argc, char** argv) {
     }
     if (!dump_prof.empty() || (eng.use_dynamic_residency && eng.vram_experts < eng.total_experts)) eng.enable_expert_profiler();
     if (!dump_df_tr.empty()) { eng.df_trace_fp = fopen(dump_df_tr.c_str(), "wb"); if (!eng.df_trace_fp) { fprintf(stderr, "Cannot open %s\n", dump_df_tr.c_str()); return 1; } }
+    if (!vision_path.empty()) {
+        if (!eng.vision_enc.load(vision_path)) {
+            fprintf(stderr, "[zako-core] Failed to load --vision %s\n", vision_path.c_str());
+            return 1;
+        }
+    }
     if (profile_step) eng.profile_step_latency();
 
     auto stop_ids = ignore_eos ? std::vector<int64_t>{} : parse_i64_csv(stop_str);
@@ -665,6 +673,20 @@ int main(int argc, char** argv) {
                 return false;
             };
 
+            eng.free_active_vision_buffers();
+            eng.cur_mrope_delta = 0;
+            if (!areq.vis_shm.empty()) {
+                std::string vis_err;
+                int vis_delta = 0;
+                if (!eng.prepare_vision_buffers(
+                        areq.vis_shm, req_prompt,
+                        &eng.d_active_vis_emb, &eng.d_active_vis_map, &eng.d_active_mrope_pos,
+                        &vis_delta, &vis_err)) {
+                    if (!client.send_err(hdr.req_id, 6u, std::string("vision_error: ") + vis_err)) break;
+                    continue;
+                }
+                eng.cur_mrope_delta = vis_delta;
+            }
             double pf_s = 1e-9, dec_s = 1e-9, avg_acc = 1.0;
             std::vector<int64_t> out;
             if (eff_mode == "nospec" || (eff_mode != "lookup" && !eng.has_dflash)) {
@@ -677,6 +699,8 @@ int main(int argc, char** argv) {
                 out = eng.generate_spec(req_prompt, req_max_new, req_stops, use_pl, pf_s, dec_s, avg_acc, false, strict_hc, sp, true, check_ipc_cancel, send_tokens);
             }
 
+            eng.free_active_vision_buffers();
+            eng.cur_mrope_delta = 0;
             if (!send_ok) break;
 
             const double pf_tps = (pf_s > 0.0) ? (static_cast<double>(req_prompt.size()) / pf_s) : 0.0;
@@ -699,6 +723,16 @@ int main(int argc, char** argv) {
     if (serve_batch) {
         struct Req {
             std::string id;
+            std::string vis_shm;
+            __nv_bfloat16* d_vis_emb = nullptr;
+            int32_t* d_vis_map = nullptr;
+            int3* d_mrope_pos = nullptr;
+            int mrope_delta = 0;
+            void free_vision() {
+                if (d_vis_emb)   { cudaFree(d_vis_emb);   d_vis_emb = nullptr; }
+                if (d_vis_map)   { cudaFree(d_vis_map);   d_vis_map = nullptr; }
+                if (d_mrope_pos) { cudaFree(d_mrope_pos); d_mrope_pos = nullptr; }
+            }
             int slot = -1;
             int max_new = 512;
             int gen_cnt = 0;
@@ -886,6 +920,7 @@ int main(int argc, char** argv) {
                 Req r;
                 r.id = id;
                 r.prompt.assign(req.prompt_ids.begin(), req.prompt_ids.end());
+                r.vis_shm = req.vis_shm;
                 r.stops.assign(req.stop_ids.begin(), req.stop_ids.end());
                 const auto& h = req.hdr;
                 r.sp.temperature = std::max(0.0f, h.temperature);
@@ -1221,11 +1256,26 @@ int main(int argc, char** argv) {
                 }
                 next_r.slot = free_sl;
                 next_r.pop_df = allow_batch_dflash;
+                if (free_sl >= 0 && free_sl < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_mrope_delta[free_sl] = 0;
+
+                if (!next_r.vis_shm.empty()) {
+                    std::string vis_err;
+                    if (!eng.prepare_vision_buffers(
+                            next_r.vis_shm, next_r.prompt,
+                            &next_r.d_vis_emb, &next_r.d_vis_map, &next_r.d_mrope_pos,
+                            &next_r.mrope_delta, &vis_err)) {
+                        if (ipc_any) ipc_error(next_r.id, std::string("vision_error: ") + vis_err);
+                        else proto_writer.push(fmt_proto("ERR %s vision_error %s\n", next_r.id.c_str(), vis_err.c_str()));
+                        eng.slot_scheduler.release_slot(free_sl);
+                        continue;
+                    }
+                    if (free_sl >= 0 && free_sl < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_mrope_delta[free_sl] = next_r.mrope_delta;
+                }
 
                 auto t_admit0 = std::chrono::high_resolution_clock::now();
                 bool exact_hit_done = false;
                 bool radix_restored = false;
-                if (eng.use_prefix_cache && eng.d_kv_page_table != nullptr) {
+                if (next_r.vis_shm.empty() && eng.use_prefix_cache && eng.d_kv_page_table != nullptr) {
                     int radix_toks = 0;
                     bool radix_has_next = false;
                     int64_t radix_next = 0;
@@ -1245,7 +1295,7 @@ int main(int argc, char** argv) {
                         radix_restored = true;
                     }
                 }
-                int matched_idx = (!radix_restored && eng.use_prefix_cache && eng.d_kv_page_table == nullptr)
+                int matched_idx = (next_r.vis_shm.empty() && !radix_restored && eng.use_prefix_cache && eng.d_kv_page_table == nullptr)
                     ? eng.find_best_prefix_cache(next_r.prompt, Qwen4IQEngine::PrefixLayout::BatchSlot) : -1;
                 if (radix_restored) {
                     // Zero-copy Radix KV pages + boundary GDN checkpoint already attached!
@@ -1372,16 +1422,25 @@ int main(int argc, char** argv) {
                     const bool do_df = pr.pop_df;
                     int64_t first_tok = 0;
                     auto t_pf0 = std::chrono::high_resolution_clock::now();
+                    eng.d_active_vis_emb = pr.d_vis_emb;
+                    eng.d_active_vis_map = pr.d_vis_map;
+                    eng.d_active_mrope_pos = pr.d_mrope_pos;
+                    eng.cur_mrope_delta = 0;
                     bool pf_ok = eng.prefill_slot_chunk(
                         pr.slot, pr.prompt, pr.pf_off, B, is_last, do_df, &first_tok, pr.matched_prefix_idx);
+                    eng.d_active_vis_emb = nullptr;
+                    eng.d_active_vis_map = nullptr;
+                    eng.d_active_mrope_pos = nullptr;
                     pr.pf_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_pf0).count();
                     pf_budget -= B;
                     if (cancelled(pr)) {
+                        pr.free_vision();
                         finish_cancel(pr);
                         prefilling.pop_front();
                         continue;
                     }
                     if (!pf_ok) {
+                        pr.free_vision();
                         if (ipc_any) ipc_error(pr.id, "oom_kv");
                         else proto_writer.push(fmt_proto("ERR %s oom_kv\n", pr.id.c_str()));
                         eng.release_slot_kv_pages(pr.slot);
@@ -1392,6 +1451,7 @@ int main(int argc, char** argv) {
                     }
                     pr.pf_off += B;
                     if (is_last) {
+                        pr.free_vision();
                         Req done_pf = std::move(pr);
                         prefilling.pop_front();
                         done_pf.pos = n;

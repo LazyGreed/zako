@@ -1,0 +1,895 @@
+#pragma once
+// Native Qwen4-35B-A3B Vision Encoder (27L ViT + 2x2 Spatial Merger) & 3D M-RoPE helpers.
+// Consumes `.q4vis` (`Q4VS` v1) packed sidecars and `/dev/shm/zako_vis_*` (`ZKVI` v1) SHM payloads.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#ifdef __CUDACC__
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cublas_v2.h>
+#endif
+
+namespace q4vis {
+
+static constexpr int64_t QWEN4_BOI_TOKEN_ID   = 248053;
+static constexpr int64_t QWEN4_EOI_TOKEN_ID   = 248054;
+static constexpr int64_t QWEN4_IMAGE_TOKEN_ID = 248056;
+
+static constexpr int Q4VIS_NUM_LAYERS  = 27;
+static constexpr int Q4VIS_DIM         = 1152;
+static constexpr int Q4VIS_FFN_DIM     = 4304;
+static constexpr int Q4VIS_NUM_HEADS   = 16;
+static constexpr int Q4VIS_HEAD_DIM    = 72;   // 1152 / 16
+static constexpr int Q4VIS_PATCH_DIM   = 768;  // 16 * 16 * 3
+static constexpr int Q4VIS_POS_GRID    = 48;   // 48 * 48 = 2304
+static constexpr int Q4VIS_MERGE_DIM   = 4608; // 4 * 1152
+static constexpr int Q4VIS_OUT_DIM     = 2048; // Qwen4 text hidden_size
+static constexpr float Q4VIS_LN_EPS    = 1e-6f;
+
+struct Q4VisTensorMeta {
+    std::string name;
+    std::vector<uint64_t> dims;
+    std::string dtype; // "f32" or "bf16"
+    uint64_t offset = 0;
+    uint64_t nbytes = 0;
+};
+
+struct Q4VisHeader {
+    uint64_t data_start = 0;
+    int block_count = Q4VIS_NUM_LAYERS;
+    int embedding_length = Q4VIS_DIM;
+    int feed_forward_length = Q4VIS_FFN_DIM;
+    int head_count = Q4VIS_NUM_HEADS;
+    int projection_dim = Q4VIS_OUT_DIM;
+    std::unordered_map<std::string, Q4VisTensorMeta> tensors;
+};
+
+struct ZkviImageDesc {
+    uint32_t grid_h = 0;
+    uint32_t grid_w = 0;
+    uint32_t n_patches = 0;
+    uint32_t n_soft_tokens = 0;
+};
+
+struct ZkviPayload {
+    uint32_t n_images = 0;
+    uint32_t total_patches = 0;
+    uint32_t patch_dim = 0;
+    uint32_t flags = 0;
+    std::vector<ZkviImageDesc> grids;
+    std::vector<int32_t> coords;     // [total_patches * 2] as (row, col)
+    std::vector<float> patches_f32;  // [total_patches * patch_dim]
+};
+
+inline float bf16_bits_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline uint16_t f32_to_bf16_bits(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    uint32_t lsb = (u >> 16) & 1u;
+    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
+}
+
+// Minimal deterministic JSON extractor for Q4VS v1 tensor directory (no external JSON dep).
+inline bool parse_q4vis_header(const std::string& path, Q4VisHeader& out, std::string* err = nullptr) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        if (err) *err = "failed to open " + path;
+        return false;
+    }
+    char magic[4] = {};
+    uint32_t ver = 0;
+    uint64_t hlen = 0;
+    f.read(magic, 4);
+    f.read(reinterpret_cast<char*>(&ver), 4);
+    f.read(reinterpret_cast<char*>(&hlen), 8);
+    if (!f || std::memcmp(magic, "Q4VS", 4) != 0 || ver != 1 || hlen == 0 || hlen > (64ULL << 20)) {
+        if (err) *err = "invalid Q4VS header in " + path;
+        return false;
+    }
+    std::string j(static_cast<size_t>(hlen), '\0');
+    f.read(&j[0], static_cast<std::streamsize>(hlen));
+    if (!f) {
+        if (err) *err = "truncated Q4VS header JSON";
+        return false;
+    }
+    out.data_start = ((16ULL + hlen) + 63ULL) & ~63ULL;
+    out.tensors.clear();
+
+    auto find_u64 = [](const std::string& s, size_t from, size_t to, const char* key, uint64_t& val) -> bool {
+        size_t k = s.find(key, from);
+        if (k == std::string::npos || k >= to) return false;
+        k += std::strlen(key);
+        while (k < to && (s[k] == ' ' || s[k] == ':')) ++k;
+        if (k >= to || s[k] < '0' || s[k] > '9') return false;
+        uint64_t v = 0;
+        while (k < to && s[k] >= '0' && s[k] <= '9') {
+            v = v * 10 + static_cast<uint64_t>(s[k] - '0');
+            ++k;
+        }
+        val = v;
+        return true;
+    };
+    auto find_str = [](const std::string& s, size_t from, size_t to, const char* key, std::string& val) -> bool {
+        size_t k = s.find(key, from);
+        if (k == std::string::npos || k >= to) return false;
+        k += std::strlen(key);
+        while (k < to && (s[k] == ' ' || s[k] == ':')) ++k;
+        if (k >= to || s[k] != '"') return false;
+        ++k;
+        size_t end = s.find('"', k);
+        if (end == std::string::npos || end >= to) return false;
+        val = s.substr(k, end - k);
+        return true;
+    };
+
+    size_t tpos = j.find("\"tensors\"");
+    if (tpos == std::string::npos) {
+        if (err) *err = "missing tensors array in Q4VS header";
+        return false;
+    }
+    size_t arr_start = j.find('[', tpos);
+    if (arr_start == std::string::npos) return false;
+
+    size_t cur = arr_start + 1;
+    while (cur < j.size()) {
+        size_t obj_s = j.find('{', cur);
+        if (obj_s == std::string::npos) break;
+        size_t obj_e = j.find('}', obj_s);
+        if (obj_e == std::string::npos) break;
+        Q4VisTensorMeta m;
+        if (find_str(j, obj_s, obj_e, "\"name\"", m.name) &&
+            find_str(j, obj_s, obj_e, "\"dtype\"", m.dtype) &&
+            find_u64(j, obj_s, obj_e, "\"offset\"", m.offset) &&
+            find_u64(j, obj_s, obj_e, "\"nbytes\"", m.nbytes)) {
+            size_t dpos = j.find("\"dims\"", obj_s);
+            if (dpos != std::string::npos && dpos < obj_e) {
+                size_t ds = j.find('[', dpos);
+                size_t de = j.find(']', ds);
+                if (ds != std::string::npos && de != std::string::npos && de < obj_e) {
+                    size_t p = ds + 1;
+                    while (p < de) {
+                        while (p < de && (j[p] < '0' || j[p] > '9')) ++p;
+                        if (p >= de) break;
+                        uint64_t dv = 0;
+                        while (p < de && j[p] >= '0' && j[p] <= '9') {
+                            dv = dv * 10 + static_cast<uint64_t>(j[p] - '0');
+                            ++p;
+                        }
+                        m.dims.push_back(dv);
+                    }
+                }
+            }
+            out.tensors.emplace(m.name, std::move(m));
+        }
+        cur = obj_e + 1;
+    }
+    if (out.tensors.empty()) {
+        if (err) *err = "empty tensor directory in Q4VS header";
+        return false;
+    }
+    return true;
+}
+
+inline bool read_zkvi_shm(const std::string& shm_name, ZkviPayload& out, std::string* err = nullptr,
+                          const std::string& shm_dir = "/dev/shm") {
+    // Handle combined "vis_shm|aud_shm" by taking the vision component.
+    std::string vis_name = shm_name;
+    size_t bar = vis_name.find('|');
+    if (bar != std::string::npos) vis_name = vis_name.substr(0, bar);
+
+    if (vis_name.rfind("zako_vis_", 0) != 0 || vis_name.find('/') != std::string::npos ||
+        vis_name.find("..") != std::string::npos) {
+        if (err) *err = "invalid vision shm name: " + vis_name;
+        return false;
+    }
+    std::string full_path = shm_dir + "/" + vis_name;
+    std::ifstream f(full_path, std::ios::binary);
+    if (!f) {
+        if (err) *err = "failed to open vision shm: " + full_path;
+        return false;
+    }
+    char magic[4] = {};
+    uint32_t ver = 0, n_img = 0, tot_p = 0, pdim = 0, flags = 0;
+    f.read(magic, 4);
+    f.read(reinterpret_cast<char*>(&ver), 4);
+    f.read(reinterpret_cast<char*>(&n_img), 4);
+    f.read(reinterpret_cast<char*>(&tot_p), 4);
+    f.read(reinterpret_cast<char*>(&pdim), 4);
+    f.read(reinterpret_cast<char*>(&flags), 4);
+    if (!f || std::memcmp(magic, "ZKVI", 4) != 0 || ver != 1 || n_img == 0 || tot_p == 0 || pdim != Q4VIS_PATCH_DIM) {
+        if (err) *err = "invalid ZKVI header";
+        return false;
+    }
+    out.n_images = n_img;
+    out.total_patches = tot_p;
+    out.patch_dim = pdim;
+    out.flags = flags;
+    out.grids.resize(n_img);
+    uint64_t sum_p = 0;
+    for (uint32_t i = 0; i < n_img; ++i) {
+        f.read(reinterpret_cast<char*>(&out.grids[i].grid_h), 4);
+        f.read(reinterpret_cast<char*>(&out.grids[i].grid_w), 4);
+        f.read(reinterpret_cast<char*>(&out.grids[i].n_patches), 4);
+        f.read(reinterpret_cast<char*>(&out.grids[i].n_soft_tokens), 4);
+        sum_p += out.grids[i].n_patches;
+    }
+    if (!f || sum_p != tot_p) {
+        if (err) *err = "ZKVI grid patch count mismatch";
+        return false;
+    }
+    out.coords.resize(static_cast<size_t>(tot_p) * 2);
+    f.read(reinterpret_cast<char*>(out.coords.data()),
+           static_cast<std::streamsize>(out.coords.size() * sizeof(int32_t)));
+    if (!f) {
+        if (err) *err = "truncated ZKVI coords";
+        return false;
+    }
+    const size_t n_elems = static_cast<size_t>(tot_p) * pdim;
+    out.patches_f32.resize(n_elems);
+    if (flags == 0) {
+        f.read(reinterpret_cast<char*>(out.patches_f32.data()),
+               static_cast<std::streamsize>(n_elems * sizeof(float)));
+    } else if (flags == 1) {
+        std::vector<uint16_t> tmp(n_elems);
+        f.read(reinterpret_cast<char*>(tmp.data()),
+               static_cast<std::streamsize>(n_elems * sizeof(uint16_t)));
+        for (size_t i = 0; i < n_elems; ++i) out.patches_f32[i] = bf16_bits_to_f32(tmp[i]);
+    } else {
+        if (err) *err = "unsupported ZKVI flags";
+        return false;
+    }
+    if (!f) {
+        if (err) *err = "truncated ZKVI patch payload";
+        return false;
+    }
+    return true;
+}
+
+// Build per-token 3D M-RoPE (T, H, W) positions, visual token scatter map, and decode mrope_delta.
+// For text-only prompts (grids.empty()), returns 1D (i, i, i), all -1 vis map, and delta = 0.
+inline bool build_qwen4_multimodal_plan(
+    const std::vector<int64_t>& prompt_ids,
+    const std::vector<ZkviImageDesc>& grids,
+    std::vector<std::array<int32_t, 3>>& out_mrope_pos,
+    std::vector<int32_t>& out_vis_map,
+    int32_t& out_mrope_delta,
+    std::string* err = nullptr
+) {
+    const size_t n = prompt_ids.size();
+    out_mrope_pos.resize(n);
+    out_vis_map.assign(n, -1);
+
+    size_t img_idx = 0;
+    int32_t vis_cursor = 0;
+    int32_t cur_pos = 0;
+    size_t i = 0;
+    while (i < n) {
+        if (prompt_ids[i] == QWEN4_IMAGE_TOKEN_ID) {
+            if (img_idx >= grids.size()) {
+                if (err) *err = "more image token runs in prompt than images in ZKVI";
+                return false;
+            }
+            const auto& g = grids[img_idx++];
+            const int32_t mh = static_cast<int32_t>(g.grid_h / 2);
+            const int32_t mw = static_cast<int32_t>(g.grid_w / 2);
+            const size_t expected = static_cast<size_t>(g.n_soft_tokens);
+            if (static_cast<size_t>(mh) * static_cast<size_t>(mw) != expected || i + expected > n) {
+                if (err) *err = "image soft token count mismatch";
+                return false;
+            }
+            for (size_t k = 0; k < expected; ++k) {
+                if (prompt_ids[i + k] != QWEN4_IMAGE_TOKEN_ID) {
+                    if (err) *err = "non-contiguous image_pad token run";
+                    return false;
+                }
+                int32_t by = static_cast<int32_t>(k / static_cast<size_t>(mw));
+                int32_t bx = static_cast<int32_t>(k % static_cast<size_t>(mw));
+                out_mrope_pos[i + k] = {cur_pos, cur_pos + by, cur_pos + bx};
+                out_vis_map[i + k] = vis_cursor++;
+            }
+            cur_pos += std::max(mh, mw);
+            i += expected;
+        } else {
+            out_mrope_pos[i] = {cur_pos, cur_pos, cur_pos};
+            cur_pos += 1;
+            i += 1;
+        }
+    }
+    if (img_idx != grids.size()) {
+        if (err) *err = "unused images in ZKVI payload";
+        return false;
+    }
+    out_mrope_delta = cur_pos - static_cast<int32_t>(n);
+    return true;
+}
+
+#ifdef __CUDACC__
+
+// ============================================================================
+// CUDA Kernels for Qwen4-35B-A3B 27L ViT + 2x2 Spatial Merger
+// ============================================================================
+
+// Add patch_embd.bias + bilinearly interpolated 48x48 learned 2D position embedding.
+// Grid: P, Block: 256 (covers D=1152 via stride 256)
+__global__ void k_q4vis_add_bias_pos_embed(
+    __nv_bfloat16* __restrict__ x,               // [P, 1152] in/out
+    const float* __restrict__ patch_b,           // [1152]
+    const float* __restrict__ pos_emb,           // [2304, 1152] (48x48 row-major)
+    const int32_t* __restrict__ coords,          // [P, 2] as (py, px)
+    int P, int grid_h, int grid_w
+) {
+    int p = blockIdx.x;
+    if (p >= P) return;
+    int py = coords[p * 2 + 0];
+    int px = coords[p * 2 + 1];
+
+    float fy = (grid_h > 1) ? (static_cast<float>(py) * (Q4VIS_POS_GRID - 1) / static_cast<float>(grid_h - 1)) : 0.0f;
+    float fx = (grid_w > 1) ? (static_cast<float>(px) * (Q4VIS_POS_GRID - 1) / static_cast<float>(grid_w - 1)) : 0.0f;
+    int y0 = static_cast<int>(floorf(fy));
+    int x0 = static_cast<int>(floorf(fx));
+    int y1 = min(y0 + 1, Q4VIS_POS_GRID - 1);
+    int x1 = min(x0 + 1, Q4VIS_POS_GRID - 1);
+    float wy = fy - static_cast<float>(y0);
+    float wx = fx - static_cast<float>(x0);
+    float w00 = (1.0f - wy) * (1.0f - wx);
+    float w01 = (1.0f - wy) * wx;
+    float w10 = wy * (1.0f - wx);
+    float w11 = wy * wx;
+
+    const float* p00 = pos_emb + (size_t)(y0 * Q4VIS_POS_GRID + x0) * Q4VIS_DIM;
+    const float* p01 = pos_emb + (size_t)(y0 * Q4VIS_POS_GRID + x1) * Q4VIS_DIM;
+    const float* p10 = pos_emb + (size_t)(y1 * Q4VIS_POS_GRID + x0) * Q4VIS_DIM;
+    const float* p11 = pos_emb + (size_t)(y1 * Q4VIS_POS_GRID + x1) * Q4VIS_DIM;
+    __nv_bfloat16* row = x + (size_t)p * Q4VIS_DIM;
+
+    for (int d = threadIdx.x; d < Q4VIS_DIM; d += blockDim.x) {
+        float v = __bfloat162float(row[d]) + patch_b[d]
+                + w00 * p00[d] + w01 * p01[d] + w10 * p10[d] + w11 * p11[d];
+        row[d] = __float2bfloat16(v);
+    }
+}
+
+// Standard LayerNorm [P, 1152] with FP32 weight & bias -> BF16 out.
+// Grid: P, Block: 256
+__global__ void k_q4vis_layernorm(
+    const __nv_bfloat16* __restrict__ in,
+    const float* __restrict__ w,
+    const float* __restrict__ b,
+    __nv_bfloat16* __restrict__ out,
+    int P
+) {
+    int p = blockIdx.x;
+    if (p >= P) return;
+    const __nv_bfloat16* src = in + (size_t)p * Q4VIS_DIM;
+    __nv_bfloat16* dst = out + (size_t)p * Q4VIS_DIM;
+
+    float sum = 0.0f;
+    float sq = 0.0f;
+    for (int d = threadIdx.x; d < Q4VIS_DIM; d += blockDim.x) {
+        float v = __bfloat162float(src[d]);
+        sum += v;
+        sq += v * v;
+    }
+    __shared__ float s_sum[8];
+    __shared__ float s_sq[8];
+    unsigned mask = 0xFFFFFFFFu;
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_down_sync(mask, sum, off);
+        sq  += __shfl_down_sync(mask, sq,  off);
+    }
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    if (lane == 0) { s_sum[warp] = sum; s_sq[warp] = sq; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float ts = 0.0f, tq = 0.0f;
+        for (int i = 0; i < 8; ++i) { ts += s_sum[i]; tq += s_sq[i]; }
+        float mean = ts * (1.0f / Q4VIS_DIM);
+        float var = fmaxf(0.0f, tq * (1.0f / Q4VIS_DIM) - mean * mean);
+        s_sum[0] = mean;
+        s_sq[0] = rsqrtf(var + Q4VIS_LN_EPS);
+    }
+    __syncthreads();
+    float mean = s_sum[0];
+    float rstd = s_sq[0];
+    for (int d = threadIdx.x; d < Q4VIS_DIM; d += blockDim.x) {
+        float v = (__bfloat162float(src[d]) - mean) * rstd * w[d] + b[d];
+        dst[d] = __float2bfloat16(v);
+    }
+}
+
+// Split [P, 3456] QKV + bias into [16, P, 72] Q, K, V and apply 2D RoPE to Q and K.
+// Grid: (P, 16), Block: 72
+__global__ void k_q4vis_qkv_bias_rope2d(
+    const __nv_bfloat16* __restrict__ qkv,       // [P, 3456]
+    const float* __restrict__ qkv_b,             // [3456]
+    const int32_t* __restrict__ coords,          // [P, 2] as (py, px)
+    __nv_bfloat16* __restrict__ Q,               // [16, P, 72]
+    __nv_bfloat16* __restrict__ K,               // [16, P, 72]
+    __nv_bfloat16* __restrict__ V,               // [16, P, 72]
+    int P
+) {
+    int p = blockIdx.x;
+    int h = blockIdx.y;
+    int d = threadIdx.x; // 0..71
+    if (p >= P || h >= Q4VIS_NUM_HEADS || d >= Q4VIS_HEAD_DIM) return;
+
+    const int col = h * Q4VIS_HEAD_DIM + d;
+    const __nv_bfloat16* row = qkv + (size_t)p * (3 * Q4VIS_DIM);
+
+    __shared__ float sq[72];
+    __shared__ float sk[72];
+    sq[d] = __bfloat162float(row[col]) + qkv_b[col];
+    sk[d] = __bfloat162float(row[Q4VIS_DIM + col]) + qkv_b[Q4VIS_DIM + col];
+    float vv = __bfloat162float(row[2 * Q4VIS_DIM + col]) + qkv_b[2 * Q4VIS_DIM + col];
+    __syncthreads();
+
+    int py = coords[p * 2 + 0];
+    int px = coords[p * 2 + 1];
+    int j = (d < 36) ? d : (d - 36); // 0..35: 0..17 -> py, 18..35 -> px
+    int k_idx = (j < 18) ? j : (j - 18);
+    float pos = (j < 18) ? static_cast<float>(py) : static_cast<float>(px);
+    float inv_freq = powf(10000.0f, -static_cast<float>(2 * k_idx) / 36.0f);
+    float ang = pos * inv_freq;
+    float cs, sn;
+    sincosf(ang, &sn, &cs);
+
+    float q_rot = (d < 36) ? (sq[d] * cs - sq[d + 36] * sn) : (sq[d] * cs + sq[d - 36] * sn);
+    float k_rot = (d < 36) ? (sk[d] * cs - sk[d + 36] * sn) : (sk[d] * cs + sk[d - 36] * sn);
+
+    size_t dst = ((size_t)h * P + p) * Q4VIS_HEAD_DIM + d;
+    Q[dst] = __float2bfloat16(q_rot);
+    K[dst] = __float2bfloat16(k_rot);
+    V[dst] = __float2bfloat16(vv);
+}
+
+// Bidirectional FP32-accumulated online-softmax SDPA for Qwen4 ViT (H=16, D=72).
+// Grid: (P, 16), Block: 128 (4 warps; each warp handles a tile of keys, reduced at end, or 72 threads for D=72).
+// Using Block=72: each thread owns 1 output dim `d` of `Q[h, p, d]` and loops over keys in shared-memory tiles!
+__global__ void __launch_bounds__(128) k_q4vis_sdpa(
+    const __nv_bfloat16* __restrict__ Q,         // [16, P, 72]
+    const __nv_bfloat16* __restrict__ K,         // [16, P, 72]
+    const __nv_bfloat16* __restrict__ V,         // [16, P, 72]
+    __nv_bfloat16* __restrict__ out,             // [P, 1152]
+    int P
+) {
+    int p = blockIdx.x;
+    int h = blockIdx.y;
+    int tid = threadIdx.x; // 0..127
+    if (p >= P || h >= Q4VIS_NUM_HEADS) return;
+
+    const float scale = 1.0f / sqrtf(static_cast<float>(Q4VIS_HEAD_DIM));
+    const __nv_bfloat16* q_ptr = Q + ((size_t)h * P + p) * Q4VIS_HEAD_DIM;
+    const __nv_bfloat16* k_base = K + (size_t)h * P * Q4VIS_HEAD_DIM;
+    const __nv_bfloat16* v_base = V + (size_t)h * P * Q4VIS_HEAD_DIM;
+
+    __shared__ float s_q[72];
+    if (tid < 72) s_q[tid] = __bfloat162float(q_ptr[tid]) * scale;
+    __syncthreads();
+
+    // Online softmax across 4 warps (each warp processes stride-4 keys, then combine across 4 warps).
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f; // lane owns d = lane, lane+32, lane+64 (if < 72)
+
+    for (int kp = warp; kp < P; kp += 4) {
+        const __nv_bfloat16* kp_ptr = k_base + (size_t)kp * Q4VIS_HEAD_DIM;
+        float dot = s_q[lane] * __bfloat162float(kp_ptr[lane])
+                  + s_q[lane + 32] * __bfloat162float(kp_ptr[lane + 32]);
+        if (lane < 8) dot += s_q[lane + 64] * __bfloat162float(kp_ptr[lane + 64]);
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+
+        float m_new = fmaxf(m_i, dot);
+        float alpha = expf(m_i - m_new);
+        float beta  = expf(dot - m_new);
+        l_i = l_i * alpha + beta;
+        m_i = m_new;
+
+        const __nv_bfloat16* vp_ptr = v_base + (size_t)kp * Q4VIS_HEAD_DIM;
+        acc0 = acc0 * alpha + beta * __bfloat162float(vp_ptr[lane]);
+        acc1 = acc1 * alpha + beta * __bfloat162float(vp_ptr[lane + 32]);
+        if (lane < 8) acc2 = acc2 * alpha + beta * __bfloat162float(vp_ptr[lane + 64]);
+    }
+
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+    __shared__ float s_o[4][72];
+    if (lane == 0) { s_m[warp] = m_i; s_l[warp] = l_i; }
+    s_o[warp][lane] = acc0;
+    s_o[warp][lane + 32] = acc1;
+    if (lane < 8) s_o[warp][lane + 64] = acc2;
+    __syncthreads();
+
+    if (tid < 72) {
+        float mg = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
+        float w0 = expf(s_m[0] - mg);
+        float w1 = expf(s_m[1] - mg);
+        float w2 = expf(s_m[2] - mg);
+        float w3 = expf(s_m[3] - mg);
+        float denom = w0 * s_l[0] + w1 * s_l[1] + w2 * s_l[2] + w3 * s_l[3];
+        float num = w0 * s_o[0][tid] + w1 * s_o[1][tid] + w2 * s_o[2][tid] + w3 * s_o[3][tid];
+        out[(size_t)p * Q4VIS_DIM + h * Q4VIS_HEAD_DIM + tid] = __float2bfloat16(num / fmaxf(denom, 1e-12f));
+    }
+}
+
+// Residual + bias: x[i] += y[i] + b[i % D]
+__global__ void k_q4vis_add_bias_residual(
+    __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ y,
+    const float* __restrict__ b,
+    int rows, int D
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)rows * D;
+    if (idx >= total) return;
+    int col = static_cast<int>(idx % D);
+    float v = __bfloat162float(x[idx]) + __bfloat162float(y[idx]) + b[col];
+    x[idx] = __float2bfloat16(v);
+}
+
+// In-place bias + gelu_pytorch_tanh
+__global__ void k_q4vis_bias_gelu_tanh(
+    __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ b,
+    int rows, int D
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)rows * D;
+    if (idx >= total) return;
+    int col = static_cast<int>(idx % D);
+    float v = __bfloat162float(x[idx]) + b[col];
+    const float k0 = 0.7978845608028654f; // sqrt(2/pi)
+    float g = 0.5f * v * (1.0f + tanhf(k0 * (v + 0.044715f * v * v * v)));
+    x[idx] = __float2bfloat16(g);
+}
+
+// In-place bias add: x[i] += b[i % D]
+__global__ void k_q4vis_add_bias(
+    __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ b,
+    int rows, int D
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)rows * D;
+    if (idx >= total) return;
+    int col = static_cast<int>(idx % D);
+    x[idx] = __float2bfloat16(__bfloat162float(x[idx]) + b[col]);
+}
+
+// Scatter encoded visual embeddings [S_total, 2048] into d_hyper [B, 4 * 2048] for any token with vis_map[b] >= 0.
+// Grid: B, Block: 256 (each thread copies uint4 = 8 BF16 elements -> 256 * 8 = 2048)
+__global__ void __launch_bounds__(256) k_q4vis_scatter_hyper(
+    const int32_t* __restrict__ vis_map,         // [B], -1 for text, >= 0 for visual token index
+    const __nv_bfloat16* __restrict__ vis_emb,   // [S_total, 2048]
+    __nv_bfloat16* __restrict__ hyper_out        // [B, 8192]
+) {
+    int b = blockIdx.x;
+    int vi = vis_map[b];
+    if (vi < 0) return;
+    int tid = threadIdx.x;
+    uint4 v = reinterpret_cast<const uint4*>(vis_emb + (size_t)vi * Q4VIS_OUT_DIM)[tid];
+    uint4* dst = reinterpret_cast<uint4*>(hyper_out + (size_t)b * (4 * Q4VIS_OUT_DIM));
+    dst[0 * 256 + tid] = v;
+    dst[1 * 256 + tid] = v;
+    dst[2 * 256 + tid] = v;
+    dst[3 * 256 + tid] = v;
+}
+
+class Qwen4VisionEncoder {
+public:
+    struct BlockWeights {
+        float* ln1_w = nullptr;
+        float* ln1_b = nullptr;
+        __nv_bfloat16* qkv_w = nullptr;
+        float* qkv_b = nullptr;
+        __nv_bfloat16* out_w = nullptr;
+        float* out_b = nullptr;
+        float* ln2_w = nullptr;
+        float* ln2_b = nullptr;
+        __nv_bfloat16* up_w = nullptr;
+        float* up_b = nullptr;
+        __nv_bfloat16* down_w = nullptr;
+        float* down_b = nullptr;
+    };
+
+    bool loaded = false;
+    __nv_bfloat16* d_patch_w = nullptr;
+    float* d_patch_b = nullptr;
+    float* d_pos_emb = nullptr;
+    BlockWeights blk[Q4VIS_NUM_LAYERS];
+    float* d_post_ln_w = nullptr;
+    float* d_post_ln_b = nullptr;
+    __nv_bfloat16* d_mm0_w = nullptr;
+    float* d_mm0_b = nullptr;
+    __nv_bfloat16* d_mm2_w = nullptr;
+    float* d_mm2_b = nullptr;
+
+    ~Qwen4VisionEncoder() { unload(); }
+
+    void unload() {
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_patch_w); cf(d_patch_b); cf(d_pos_emb);
+        for (int i = 0; i < Q4VIS_NUM_LAYERS; ++i) {
+            cf(blk[i].ln1_w); cf(blk[i].ln1_b);
+            cf(blk[i].qkv_w); cf(blk[i].qkv_b);
+            cf(blk[i].out_w); cf(blk[i].out_b);
+            cf(blk[i].ln2_w); cf(blk[i].ln2_b);
+            cf(blk[i].up_w);  cf(blk[i].up_b);
+            cf(blk[i].down_w); cf(blk[i].down_b);
+        }
+        cf(d_post_ln_w); cf(d_post_ln_b);
+        cf(d_mm0_w); cf(d_mm0_b);
+        cf(d_mm2_w); cf(d_mm2_b);
+        loaded = false;
+    }
+
+    bool load(const std::string& q4vis_path) {
+        unload();
+        Q4VisHeader hdr;
+        std::string err;
+        if (!parse_q4vis_header(q4vis_path, hdr, &err)) {
+            fprintf(stderr, "[q4vis] %s\n", err.c_str());
+            return false;
+        }
+        std::ifstream f(q4vis_path, std::ios::binary);
+        if (!f) return false;
+
+        auto load_f32 = [&](const std::string& name, float*& dst, size_t expected_elems) -> bool {
+            auto it = hdr.tensors.find(name);
+            if (it == hdr.tensors.end()) {
+                fprintf(stderr, "[q4vis] missing tensor %s\n", name.c_str());
+                return false;
+            }
+            const auto& m = it->second;
+            std::vector<float> buf(expected_elems);
+            f.seekg(static_cast<std::streamoff>(hdr.data_start + m.offset));
+            if (m.dtype == "f32" && m.nbytes == expected_elems * 4) {
+                f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(m.nbytes));
+            } else if (m.dtype == "bf16" && m.nbytes == expected_elems * 2) {
+                std::vector<uint16_t> tmp(expected_elems);
+                f.read(reinterpret_cast<char*>(tmp.data()), static_cast<std::streamsize>(m.nbytes));
+                for (size_t i = 0; i < expected_elems; ++i) buf[i] = bf16_bits_to_f32(tmp[i]);
+            } else {
+                fprintf(stderr, "[q4vis] bad size/dtype for %s (%s, %llu)\n", name.c_str(), m.dtype.c_str(), (unsigned long long)m.nbytes);
+                return false;
+            }
+            if (!f) return false;
+            if (cudaMalloc(&dst, expected_elems * sizeof(float)) != cudaSuccess) return false;
+            if (cudaMemcpy(dst, buf.data(), expected_elems * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            return true;
+        };
+
+        auto load_bf16 = [&](const std::string& name, __nv_bfloat16*& dst, size_t expected_elems) -> bool {
+            auto it = hdr.tensors.find(name);
+            if (it == hdr.tensors.end()) {
+                fprintf(stderr, "[q4vis] missing tensor %s\n", name.c_str());
+                return false;
+            }
+            const auto& m = it->second;
+            std::vector<uint16_t> buf(expected_elems);
+            f.seekg(static_cast<std::streamoff>(hdr.data_start + m.offset));
+            if (m.dtype == "bf16" && m.nbytes == expected_elems * 2) {
+                f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(m.nbytes));
+            } else if (m.dtype == "f32" && m.nbytes == expected_elems * 4) {
+                std::vector<float> tmp(expected_elems);
+                f.read(reinterpret_cast<char*>(tmp.data()), static_cast<std::streamsize>(m.nbytes));
+                for (size_t i = 0; i < expected_elems; ++i) buf[i] = f32_to_bf16_bits(tmp[i]);
+            } else {
+                fprintf(stderr, "[q4vis] bad size/dtype for %s (%s, %llu)\n", name.c_str(), m.dtype.c_str(), (unsigned long long)m.nbytes);
+                return false;
+            }
+            if (!f) return false;
+            if (cudaMalloc(&dst, expected_elems * sizeof(__nv_bfloat16)) != cudaSuccess) return false;
+            if (cudaMemcpy(dst, buf.data(), expected_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            return true;
+        };
+
+        bool ok = load_bf16("v.patch_embd.weight", d_patch_w, (size_t)Q4VIS_DIM * Q4VIS_PATCH_DIM)
+               && load_f32 ("v.patch_embd.bias",   d_patch_b, Q4VIS_DIM)
+               && load_f32 ("v.position_embd.weight", d_pos_emb, (size_t)Q4VIS_POS_GRID * Q4VIS_POS_GRID * Q4VIS_DIM);
+        for (int i = 0; i < Q4VIS_NUM_LAYERS && ok; ++i) {
+            std::string p = "v.blk." + std::to_string(i) + ".";
+            ok = ok && load_f32 (p + "ln1.weight",      blk[i].ln1_w,  Q4VIS_DIM)
+                    && load_f32 (p + "ln1.bias",        blk[i].ln1_b,  Q4VIS_DIM)
+                    && load_bf16(p + "attn_qkv.weight", blk[i].qkv_w,  (size_t)3 * Q4VIS_DIM * Q4VIS_DIM)
+                    && load_f32 (p + "attn_qkv.bias",   blk[i].qkv_b,  3 * Q4VIS_DIM)
+                    && load_bf16(p + "attn_out.weight", blk[i].out_w,  (size_t)Q4VIS_DIM * Q4VIS_DIM)
+                    && load_f32 (p + "attn_out.bias",   blk[i].out_b,  Q4VIS_DIM)
+                    && load_f32 (p + "ln2.weight",      blk[i].ln2_w,  Q4VIS_DIM)
+                    && load_f32 (p + "ln2.bias",        blk[i].ln2_b,  Q4VIS_DIM)
+                    && load_bf16(p + "ffn_up.weight",   blk[i].up_w,   (size_t)Q4VIS_FFN_DIM * Q4VIS_DIM)
+                    && load_f32 (p + "ffn_up.bias",     blk[i].up_b,   Q4VIS_FFN_DIM)
+                    && load_bf16(p + "ffn_down.weight", blk[i].down_w, (size_t)Q4VIS_DIM * Q4VIS_FFN_DIM)
+                    && load_f32 (p + "ffn_down.bias",   blk[i].down_b, Q4VIS_DIM);
+        }
+        ok = ok && load_f32 ("v.post_ln.weight", d_post_ln_w, Q4VIS_DIM)
+                && load_f32 ("v.post_ln.bias",   d_post_ln_b, Q4VIS_DIM)
+                && load_bf16("mm.0.weight",      d_mm0_w,     (size_t)Q4VIS_MERGE_DIM * Q4VIS_MERGE_DIM)
+                && load_f32 ("mm.0.bias",        d_mm0_b,     Q4VIS_MERGE_DIM)
+                && load_bf16("mm.2.weight",      d_mm2_w,     (size_t)Q4VIS_OUT_DIM * Q4VIS_MERGE_DIM)
+                && load_f32 ("mm.2.bias",        d_mm2_b,     Q4VIS_OUT_DIM);
+        if (!ok) {
+            unload();
+            return false;
+        }
+        loaded = true;
+        fprintf(stderr, "[q4vis] Loaded Qwen4 27L ViT + 2x2 merger from %s (%zu tensors)\n",
+                q4vis_path.c_str(), hdr.tensors.size());
+        return true;
+    }
+
+    // Encode all images in `payload` into newly allocated device buffer `*d_out_emb` ([total_soft, 2048] BF16).
+    // Caller owns `*d_out_emb` and must `cudaFree` it after prefill completes.
+    bool encode(
+        const ZkviPayload& payload,
+        cublasHandle_t cublas,
+        cudaStream_t stream,
+        __nv_bfloat16** d_out_emb,
+        int* out_total_soft
+    ) const {
+        if (!loaded || payload.grids.empty()) return false;
+        int total_soft = 0;
+        int max_P = 0;
+        for (const auto& g : payload.grids) {
+            total_soft += static_cast<int>(g.n_soft_tokens);
+            max_P = std::max(max_P, static_cast<int>(g.n_patches));
+        }
+        if (total_soft <= 0 || max_P <= 0) return false;
+
+        __nv_bfloat16* d_out = nullptr;
+        if (cudaMalloc(&d_out, (size_t)total_soft * Q4VIS_OUT_DIM * sizeof(__nv_bfloat16)) != cudaSuccess) return false;
+
+        // Reusable per-image scratch buffers sized to max_P
+        int max_S = max_P / 4;
+        __nv_bfloat16 *d_patches = nullptr, *d_x = nullptr, *d_norm = nullptr, *d_qkv = nullptr;
+        __nv_bfloat16 *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_attn = nullptr;
+        __nv_bfloat16 *d_proj = nullptr, *d_ffn = nullptr, *d_mm = nullptr;
+        int32_t* d_coords = nullptr;
+
+        auto cleanup = [&]() {
+            if (d_patches) cudaFree(d_patches);
+            if (d_x) cudaFree(d_x);
+            if (d_norm) cudaFree(d_norm);
+            if (d_qkv) cudaFree(d_qkv);
+            if (d_q) cudaFree(d_q);
+            if (d_k) cudaFree(d_k);
+            if (d_v) cudaFree(d_v);
+            if (d_attn) cudaFree(d_attn);
+            if (d_proj) cudaFree(d_proj);
+            if (d_ffn) cudaFree(d_ffn);
+            if (d_mm) cudaFree(d_mm);
+            if (d_coords) cudaFree(d_coords);
+        };
+
+        if (cudaMalloc(&d_patches, (size_t)max_P * Q4VIS_PATCH_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&d_x,       (size_t)max_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&d_norm,    (size_t)max_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&d_qkv,     (size_t)max_P * 3 * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&d_q,       (size_t)max_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&d_k,       (size_t)max_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&d_v,       (size_t)max_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&d_attn,    (size_t)max_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&d_proj,    (size_t)max_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&d_ffn,     (size_t)max_P * Q4VIS_FFN_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&d_mm,      (size_t)max_S * Q4VIS_MERGE_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&d_coords,  (size_t)max_P * 2 * sizeof(int32_t)) != cudaSuccess) {
+            cleanup();
+            cudaFree(d_out);
+            return false;
+        }
+
+        // Row-major C[M, N] = A[M, K] @ B[N, K]^T  <=>  col-major C^T[N, M] = B^T[N, K] @ A^T[K, M]
+        auto gemm_nt = [&](const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C, int M, int N, int K) {
+            const float alpha = 1.0f, beta = 0.0f;
+            cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                N, M, K,
+                &alpha,
+                B, CUDA_R_16BF, K,
+                A, CUDA_R_16BF, K,
+                &beta,
+                C, CUDA_R_16BF, N,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+            );
+        };
+
+        cublasSetStream(cublas, stream);
+        size_t patch_off = 0;
+        int soft_off = 0;
+        std::vector<uint16_t> h_bf16;
+
+        for (const auto& g : payload.grids) {
+            const int P = static_cast<int>(g.n_patches);
+            const int S = static_cast<int>(g.n_soft_tokens);
+            const size_t n_pe = (size_t)P * Q4VIS_PATCH_DIM;
+            h_bf16.resize(n_pe);
+            const float* src_p = payload.patches_f32.data() + patch_off * Q4VIS_PATCH_DIM;
+            for (size_t i = 0; i < n_pe; ++i) h_bf16[i] = f32_to_bf16_bits(src_p[i]);
+
+            cudaMemcpyAsync(d_patches, h_bf16.data(), n_pe * sizeof(uint16_t), cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(d_coords, payload.coords.data() + patch_off * 2,
+                            (size_t)P * 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+
+            // 1. Patch embedding + 2D learned pos embed
+            gemm_nt(d_patches, d_patch_w, d_x, P, Q4VIS_DIM, Q4VIS_PATCH_DIM);
+            k_q4vis_add_bias_pos_embed<<<P, 256, 0, stream>>>(
+                d_x, d_patch_b, d_pos_emb, d_coords, P, static_cast<int>(g.grid_h), static_cast<int>(g.grid_w));
+
+            // 2. 27 ViT transformer blocks
+            for (int l = 0; l < Q4VIS_NUM_LAYERS; ++l) {
+                const auto& lw = blk[l];
+                k_q4vis_layernorm<<<P, 256, 0, stream>>>(d_x, lw.ln1_w, lw.ln1_b, d_norm, P);
+                gemm_nt(d_norm, lw.qkv_w, d_qkv, P, 3 * Q4VIS_DIM, Q4VIS_DIM);
+                k_q4vis_qkv_bias_rope2d<<<dim3(P, Q4VIS_NUM_HEADS), Q4VIS_HEAD_DIM, 0, stream>>>(
+                    d_qkv, lw.qkv_b, d_coords, d_q, d_k, d_v, P);
+                k_q4vis_sdpa<<<dim3(P, Q4VIS_NUM_HEADS), 128, 0, stream>>>(d_q, d_k, d_v, d_attn, P);
+                gemm_nt(d_attn, lw.out_w, d_proj, P, Q4VIS_DIM, Q4VIS_DIM);
+                {
+                    int tot = P * Q4VIS_DIM;
+                    k_q4vis_add_bias_residual<<<(tot + 255) / 256, 256, 0, stream>>>(d_x, d_proj, lw.out_b, P, Q4VIS_DIM);
+                }
+
+                k_q4vis_layernorm<<<P, 256, 0, stream>>>(d_x, lw.ln2_w, lw.ln2_b, d_norm, P);
+                gemm_nt(d_norm, lw.up_w, d_ffn, P, Q4VIS_FFN_DIM, Q4VIS_DIM);
+                {
+                    int tot = P * Q4VIS_FFN_DIM;
+                    k_q4vis_bias_gelu_tanh<<<(tot + 255) / 256, 256, 0, stream>>>(d_ffn, lw.up_b, P, Q4VIS_FFN_DIM);
+                }
+                gemm_nt(d_ffn, lw.down_w, d_proj, P, Q4VIS_DIM, Q4VIS_FFN_DIM);
+                {
+                    int tot = P * Q4VIS_DIM;
+                    k_q4vis_add_bias_residual<<<(tot + 255) / 256, 256, 0, stream>>>(d_x, d_proj, lw.down_b, P, Q4VIS_DIM);
+                }
+            }
+
+            // 3. Post-LN + 2x2 Spatial Merger (patches already ordered in 2x2 merge blocks -> [S, 4608] directly!)
+            k_q4vis_layernorm<<<P, 256, 0, stream>>>(d_x, d_post_ln_w, d_post_ln_b, d_norm, P);
+            gemm_nt(d_norm, d_mm0_w, d_mm, S, Q4VIS_MERGE_DIM, Q4VIS_MERGE_DIM);
+            {
+                int tot = S * Q4VIS_MERGE_DIM;
+                k_q4vis_bias_gelu_tanh<<<(tot + 255) / 256, 256, 0, stream>>>(d_mm, d_mm0_b, S, Q4VIS_MERGE_DIM);
+            }
+            __nv_bfloat16* dst_img = d_out + (size_t)soft_off * Q4VIS_OUT_DIM;
+            gemm_nt(d_mm, d_mm2_w, dst_img, S, Q4VIS_OUT_DIM, Q4VIS_MERGE_DIM);
+            {
+                int tot = S * Q4VIS_OUT_DIM;
+                k_q4vis_add_bias<<<(tot + 255) / 256, 256, 0, stream>>>(dst_img, d_mm2_b, S, Q4VIS_OUT_DIM);
+            }
+
+            patch_off += static_cast<size_t>(P);
+            soft_off += S;
+        }
+
+        cudaStreamSynchronize(stream);
+        cleanup();
+        *d_out_emb = d_out;
+        *out_total_soft = total_soft;
+        return true;
+    }
+};
+
+#endif // __CUDACC__
+
+} // namespace q4vis

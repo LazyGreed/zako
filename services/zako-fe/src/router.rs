@@ -181,6 +181,12 @@ pub fn estimate_prompt_tokens_from_json(body: &[u8]) -> usize {
                     for p in parts {
                         if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
                             chars += t.len();
+                        } else if matches!(
+                            p.get("type").and_then(|v| v.as_str()),
+                            Some("image_url" | "input_image" | "image")
+                        ) {
+                            // Flat per-image token reserve (1024 tok * 4 chars) without counting base64 bytes.
+                            chars += 4096;
                         }
                     }
                 }
@@ -208,6 +214,29 @@ pub fn estimate_prompt_tokens_from_json(body: &[u8]) -> usize {
 }
 
 /// Default output token headroom reserved when routing requests that omit `max_tokens`.
+
+/// Return true when an OpenAI-normalized request body contains any image content part.
+pub fn request_has_vision_from_json(body: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(messages) = val.get("messages").and_then(|m| m.as_array()) else {
+        return false;
+    };
+    messages.iter().any(|msg| {
+        msg.get("content")
+            .and_then(|c| c.as_array())
+            .is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    matches!(
+                        p.get("type").and_then(|v| v.as_str()),
+                        Some("image_url" | "input_image" | "image")
+                    )
+                })
+            })
+    })
+}
+
 pub const DEFAULT_MIN_OUTPUT_RESERVE_TOKENS: u64 = 16_384;
 
 /// Extract requested output token budget (`max_completion_tokens` / `max_tokens` / `max_output_tokens`),

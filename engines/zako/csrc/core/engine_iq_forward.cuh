@@ -729,7 +729,9 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
             is_multi_slot ? 0 : cur_kv_base,
             kv_pt_arg, kv_pt_stride, kv_pt_slots,
             k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg,
-            tree_on ? d_tree_rope_pos : nullptr);
+            tree_on ? d_tree_rope_pos : nullptr,
+            cur_mrope_pos,
+            cur_mrope_pos ? 0 : cur_mrope_delta);
 
         if (overlap_idx_full || overlap_idx_post) {
             CUDA_CHECK(cudaStreamWaitEvent(stream, ev_idx_done, 0));
@@ -1456,6 +1458,9 @@ inline void Qwen4IQEngine::forward_target_body(int B, bool is_verify, bool use_s
             }
         } else {
             k_embed_widen_iq<<<B, 256, 0, stream>>>(d_tok_ids, d_embed, d_hyper);
+        }
+        if (d_active_vis_emb != nullptr && cur_vis_map != nullptr && !in_graph_capture) {
+            q4vis::k_q4vis_scatter_hyper<<<B, 256, 0, stream>>>(cur_vis_map, d_active_vis_emb, d_hyper);
         }
         // Wave 105: Stage PLE inputs before Layer 0 (zero Layer-0 drain!); on prefill (B>16) overlap NVMe PLE with Layer 0 GPU!
         // Wave 113: If precomp_ple is provided, skip staging + Layer-0 async completely (already precomputed in host RAM)!

@@ -1,3 +1,4 @@
+#include "qwen4_vision.cuh"
 #pragma once
 // Qwen4IQEngine state layout, nested descriptors, alloc/query helpers, and method declarations.
 
@@ -1034,7 +1035,73 @@ struct Qwen4IQEngine {
     int8_t*                       d_tree_parent          = nullptr; // [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
     uint8_t*                      d_tree_depth           = nullptr; // [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
     uint8_t*                      d_tree_anc_mask        = nullptr; // [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
-    int32_t*                      d_tree_rope_pos        = nullptr; // [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
+    int32_t*                      d_tree_rope_pos        = nullptr;
+    q4vis::Qwen4VisionEncoder     vision_enc;
+    __nv_bfloat16*                d_active_vis_emb       = nullptr;
+    int32_t*                      d_active_vis_map       = nullptr;
+    int3*                         d_active_mrope_pos     = nullptr;
+    const int32_t*                cur_vis_map            = nullptr;
+    const int3*                   cur_mrope_pos          = nullptr;
+    int                           cur_mrope_delta        = 0;
+    int                           slot_mrope_delta[MAX_BATCH_SLOTS] = {};
+
+    bool prepare_vision_buffers(
+        const std::string& vis_shm,
+        const std::vector<int64_t>& prompt_ids,
+        __nv_bfloat16** out_emb,
+        int32_t** out_map,
+        int3** out_mrope,
+        int* out_delta,
+        std::string* err = nullptr
+    ) {
+        if (!vision_enc.loaded) {
+            if (err) *err = "vision_not_loaded";
+            return false;
+        }
+        q4vis::ZkviPayload payload;
+        if (!q4vis::read_zkvi_shm(vis_shm, payload, err)) return false;
+        std::vector<std::array<int32_t, 3>> mrope_pos;
+        std::vector<int32_t> vis_map;
+        int32_t delta = 0;
+        if (!q4vis::build_qwen4_multimodal_plan(prompt_ids, payload.grids, mrope_pos, vis_map, delta, err)) {
+            return false;
+        }
+        __nv_bfloat16* d_emb = nullptr;
+        int n_soft = 0;
+        if (!vision_enc.encode(payload, cublas_h, stream, &d_emb, &n_soft)) {
+            if (err) *err = "vision_encode_failed";
+            return false;
+        }
+        int32_t* d_map = nullptr;
+        int3* d_mrope = nullptr;
+        const size_t n = prompt_ids.size();
+        if (cudaMalloc(&d_map, n * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&d_mrope, n * sizeof(int3)) != cudaSuccess) {
+            if (d_emb) cudaFree(d_emb);
+            if (d_map) cudaFree(d_map);
+            if (d_mrope) cudaFree(d_mrope);
+            if (err) *err = "vision_oom";
+            return false;
+        }
+        std::vector<int3> h_mrope(n);
+        for (size_t i = 0; i < n; ++i) h_mrope[i] = make_int3(mrope_pos[i][0], mrope_pos[i][1], mrope_pos[i][2]);
+        cudaMemcpyAsync(d_map, vis_map.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_mrope, h_mrope.data(), n * sizeof(int3), cudaMemcpyHostToDevice, stream);
+        cudaStreamSynchronize(stream);
+        *out_emb = d_emb;
+        *out_map = d_map;
+        *out_mrope = d_mrope;
+        *out_delta = delta;
+        return true;
+    }
+
+    void free_active_vision_buffers() {
+        if (d_active_vis_emb)   { cudaFree(d_active_vis_emb);   d_active_vis_emb = nullptr; }
+        if (d_active_vis_map)   { cudaFree(d_active_vis_map);   d_active_vis_map = nullptr; }
+        if (d_active_mrope_pos) { cudaFree(d_active_mrope_pos); d_active_mrope_pos = nullptr; }
+        cur_vis_map = nullptr;
+        cur_mrope_pos = nullptr;
+    } // [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
     int32_t*                      d_tree_argmax_i32      = nullptr; // [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
     int32_t*                      d_tree_acc_nodes       = nullptr; // [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
     int64_t*                      d_tree_acc_toks        = nullptr; // [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
