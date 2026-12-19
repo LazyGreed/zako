@@ -611,11 +611,12 @@ pub async fn handle_inference(
     let mut last_err = String::new();
     let output_reserve = crate::router::estimate_output_reserve_tokens_from_json(&forward_bytes);
     let require_vision = crate::router::request_has_vision_from_json(&forward_bytes);
+    let require_audio = crate::router::request_has_audio_from_json(&forward_bytes);
     let mut min_ctx_tokens = est_tokens.saturating_add(output_reserve);
     let mut last_ctx_err: Option<(StatusCode, Bytes)> = None;
 
     for attempt in 0..max_attempts {
-        let (node, mut lease) = match state.cluster.reserve_for_request(
+        let (node, mut lease) = match state.cluster.reserve_for_request_with_capabilities(
             model_ref,
             group_hint,
             &exclude,
@@ -623,6 +624,7 @@ pub async fn handle_inference(
             &forward_bytes,
             min_ctx_tokens,
             require_vision,
+            require_audio,
         ).await {
             Ok(pair) => pair,
             Err(DispatchError::Unavailable)
@@ -686,6 +688,17 @@ pub async fn handle_inference(
                             min_ctx_tokens = min_ctx_tokens.max(node_ctx.saturating_add(1));
                         }
                         last_ctx_err = Some((status, body));
+                        continue;
+                    }
+                    if matches!(
+                        status,
+                        StatusCode::INTERNAL_SERVER_ERROR
+                            | StatusCode::BAD_GATEWAY
+                            | StatusCode::SERVICE_UNAVAILABLE
+                            | StatusCode::GATEWAY_TIMEOUT
+                    ) && attempt + 1 < max_attempts
+                    {
+                        last_err = format!("upstream {} returned {}", node.name, status.as_u16());
                         continue;
                     }
                     if let (Some(buf), Some(c)) = (&state.usage_buffer, &ctx) {
@@ -919,7 +932,7 @@ pub async fn handle_audio_transcription(
 
     let group = headers.get("x-zako-routing-group").and_then(|v| v.to_str().ok())
         .filter(|_| state.cluster.is_serial(&parsed.model));
-    let (node, lease) = match state.cluster.reserve(
+    let (node, mut lease) = match state.cluster.reserve(
         &parsed.model,
         group,
         &[],
@@ -968,6 +981,9 @@ pub async fn handle_audio_transcription(
                 .await
                 .map(|b| b.to_bytes())
                 .unwrap_or_default();
+            if status.is_success() {
+                lease.success();
+            }
             if let (Some(buf), Some(c)) = (&state.usage_buffer, &ctx) {
                 buf.record(UsageEvent {
                     user_id: c.user_id.clone(),
@@ -1005,7 +1021,7 @@ fn record_usage_from_json(
         return None;
     }
     let val: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    if val.is_object() && val["error"].is_null() {
+    if val.as_object().is_some_and(|o| !o.is_empty()) && val["error"].is_null() {
         lease.success();
     }
     record_usage_from_value(usage_buffer, ctx, model, &val, lease.elapsed_ms(), quota)

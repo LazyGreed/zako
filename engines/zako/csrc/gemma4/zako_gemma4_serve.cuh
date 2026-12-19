@@ -762,7 +762,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                 PendingReq req;
                 req.uds_req_id = hdr.req_id;
                 req.rid = std::to_string(hdr.req_id);
-                req.max_new = std::max(1, static_cast<int>(areq.hdr.max_new));
+                req.max_new = std::max(1, zako_ipc::clamp_u32_to_i32(areq.hdr.max_new));
                 req.prompt.reserve(areq.prompt_ids.size());
                 for (uint32_t id : areq.prompt_ids) req.prompt.push_back(static_cast<int32_t>(id));
                 if (areq.stop_ids.empty()) {
@@ -772,16 +772,16 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                     for (uint32_t id : areq.stop_ids) req.stops.push_back(static_cast<int32_t>(id));
                 }
                 req.sp = default_sp;
-                req.sp.temp  = areq.hdr.temperature;
-                req.sp.top_p = areq.hdr.top_p;
-                req.sp.top_k = static_cast<int>(areq.hdr.top_k);
-                req.sp.min_p = areq.hdr.min_p;
-                req.sp.pres  = areq.hdr.presence_penalty;
-                req.sp.freq  = areq.hdr.frequency_penalty;
-                req.sp.rep   = areq.hdr.repetition_penalty;
+                req.sp.temp  = zako_ipc::sanitize_f32(areq.hdr.temperature, default_sp.temp, 0.0f, 100.0f);
+                req.sp.top_p = zako_ipc::sanitize_f32(areq.hdr.top_p, default_sp.top_p, 0.0f, 1.0f);
+                req.sp.top_k = zako_ipc::clamp_u32_to_i32(areq.hdr.top_k);
+                req.sp.min_p = zako_ipc::sanitize_f32(areq.hdr.min_p, default_sp.min_p, 0.0f, 1.0f);
+                req.sp.pres  = zako_ipc::sanitize_f32(areq.hdr.presence_penalty, 0.0f, -10.0f, 10.0f);
+                req.sp.freq  = zako_ipc::sanitize_f32(areq.hdr.frequency_penalty, 0.0f, -10.0f, 10.0f);
+                req.sp.rep   = zako_ipc::sanitize_f32(areq.hdr.repetition_penalty, 1.0f, 0.1f, 10.0f);
                 req.sp.seed            = areq.hdr.seed;
                 req.sp.has_seed        = (areq.hdr.seed != 0ULL);
-                req.sp.think_budget    = static_cast<int>(areq.hdr.think_budget);
+                req.sp.think_budget    = zako_ipc::clamp_u32_to_i32(areq.hdr.think_budget);
                 req.sp.starts_in_think = (hdr.flags & zako_ipc::FLAG_IN_THINK) != 0u;
                 if (areq.hdr.grammar_mode == 1)      req.sp.grammar_mode = zako_grammar::GrammarMode::JSON_OBJECT;
                 else if (areq.hdr.grammar_mode == 2) req.sp.grammar_mode = zako_grammar::GrammarMode::JSON_VALUE;

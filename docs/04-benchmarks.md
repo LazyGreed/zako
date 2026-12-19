@@ -1,6 +1,6 @@
 # Benchmarks and Certification
 
-All live cluster measurements below were collected on commit `9df1466` (`v0.1.2`) through the production Rust serving stack (`zako-worker` -> native CUDA engine) using a standardized, apples-to-apples `/v1/chat/completions` harness.
+All live cluster measurements below were collected on commit `9df1466` (`v0.1.3`) through the production Rust serving stack (`zako-worker` -> native CUDA engine) using a standardized, apples-to-apples `/v1/chat/completions` harness.
 
 ## Methodology
 

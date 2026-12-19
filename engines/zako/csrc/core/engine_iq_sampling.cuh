@@ -219,9 +219,10 @@ inline std::pair<int64_t, bool> Qwen4IQEngine::sample_from_full_logits(
     const float eff_temp = sp.effective_temperature(in_think);
     if (eff_temp <= 0.0f) {
         int best_id = 0;
-        float best_v = logits[0];
-        for (int i = 1; i < vocab_size; ++i) {
-            if (logits[i] > best_v) { best_v = logits[i]; best_id = i; }
+        float best_v = -INFINITY;
+        for (int i = 0; i < vocab_size; ++i) {
+            const float v = logits[i];
+            if (std::isfinite(v) && v > best_v) { best_v = v; best_id = i; }
         }
         return {(int64_t)best_id, (draft_tok >= 0 && (int64_t)best_id == draft_tok)};
     }
@@ -235,11 +236,14 @@ inline std::pair<int64_t, bool> Qwen4IQEngine::sample_from_full_logits(
             return (a.v != b.v) ? (a.v > b.v) : (a.id < b.id);
         };
         cands.reserve(K + 1);
-        for (int i = 0; i < K; ++i) cands.push_back({i, logits[i]});
+        for (int i = 0; i < K; ++i) {
+            const float v = std::isfinite(logits[i]) ? logits[i] : -INFINITY;
+            cands.push_back({i, v});
+        }
         std::make_heap(cands.begin(), cands.end(), worse);
         for (int i = K; i < vocab_size; ++i) {
-            float v = logits[i];
-            if (v > cands.front().v) {
+            const float v = logits[i];
+            if (std::isfinite(v) && v > cands.front().v) {
                 std::pop_heap(cands.begin(), cands.end(), worse);
                 cands.back() = {i, v};
                 std::push_heap(cands.begin(), cands.end(), worse);
@@ -249,14 +253,22 @@ inline std::pair<int64_t, bool> Qwen4IQEngine::sample_from_full_logits(
             return (a.v != b.v) ? (a.v > b.v) : (a.id < b.id);
         });
     } else {
-        float max_v = logits[0];
-        for (int i = 1; i < vocab_size; ++i) if (logits[i] > max_v) max_v = logits[i];
-        const float thresh = max_v - (float)(28.0 * (double)eff_temp);
-        cands.reserve(256);
+        float max_v = -INFINITY;
         for (int i = 0; i < vocab_size; ++i) {
-            if (logits[i] >= thresh) cands.push_back({i, logits[i]});
+            const float v = logits[i];
+            if (std::isfinite(v) && v > max_v) max_v = v;
         }
-        if (cands.empty()) cands.push_back({0, logits[0]});
+        if (!std::isfinite(max_v)) {
+            cands.push_back({0, 0.0f});
+        } else {
+            const float thresh = max_v - (float)(28.0 * (double)eff_temp);
+            cands.reserve(256);
+            for (int i = 0; i < vocab_size; ++i) {
+                const float v = logits[i];
+                if (std::isfinite(v) && v >= thresh) cands.push_back({i, v});
+            }
+            if (cands.empty()) cands.push_back({0, 0.0f});
+        }
         std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
             return (a.v != b.v) ? (a.v > b.v) : (a.id < b.id);
         });
@@ -271,7 +283,7 @@ inline std::pair<int64_t, bool> Qwen4IQEngine::sample_from_full_logits(
         probs[i] = p;
         sum += p;
     }
-    if (sum <= 0.0) return {(int64_t)cands[0].id, (draft_tok >= 0 && (int64_t)cands[0].id == draft_tok)};
+    if (!std::isfinite(sum) || sum <= 0.0) return {(int64_t)cands[0].id, (draft_tok >= 0 && (int64_t)cands[0].id == draft_tok)};
     for (size_t i = 0; i < n; ++i) probs[i] /= sum;
 
     if (sp.min_p > 0.0f && sp.min_p < 1.0f) {
@@ -426,7 +438,7 @@ inline std::pair<int64_t, bool> Qwen4IQEngine::sample_from_topk(
         probs[i] = p;
         sum += p;
     }
-    if (sum <= 0.0) return {(int64_t)cands[0].id, (draft_tok >= 0 && (int64_t)cands[0].id == draft_tok)};
+    if (!std::isfinite(sum) || sum <= 0.0) return {(int64_t)cands[0].id, (draft_tok >= 0 && (int64_t)cands[0].id == draft_tok)};
     for (int i = 0; i < n; ++i) probs[i] /= sum;
 
     if (sp.min_p > 0.0f && sp.min_p < 1.0f) {
@@ -515,6 +527,7 @@ inline std::pair<int64_t, bool> Qwen4IQEngine::sample_from_topk(
 
 inline bool Qwen4IQEngine::can_use_gpu_top32(bool use_sample, bool lm_is_s8tc, const SamplingParams& sp) {
     if (!use_sample || !lm_is_s8tc) return false;
+    if (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f || sp.repetition_penalty != 1.0f) return false;
     if (sp.top_k > 0 && sp.top_k <= 32) return true;
     if (sp.top_k == 0 && sp.top_p > 0.0f && sp.top_p <= 0.98f) return true;
     return false;

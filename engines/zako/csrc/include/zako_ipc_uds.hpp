@@ -2,6 +2,8 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -124,6 +126,18 @@ static_assert(offsetof(AddHeader, mode_id)         == 55, "mode_id offset");
 static_assert(offsetof(AddHeader, n_prompt)        == 56, "n_prompt offset");
 static_assert(offsetof(AddHeader, vis_shm_len)     == 60, "vis_shm_len offset");
 static_assert(offsetof(AddHeader, schema_keys_len) == 62, "schema_keys_len offset");
+
+// Safe numeric sanitizers for wire-decoded sampling / budget fields
+inline float sanitize_f32(float v, float fallback, float lo, float hi) {
+    if (!std::isfinite(v)) return fallback;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+inline int clamp_u32_to_i32(uint32_t v) {
+    return (v > static_cast<uint32_t>(INT_MAX)) ? INT_MAX : static_cast<int>(v);
+}
 
 // Little-endian wire helpers
 inline void put_le16(uint8_t* dst, uint16_t v) {

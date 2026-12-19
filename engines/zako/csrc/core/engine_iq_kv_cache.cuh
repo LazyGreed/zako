@@ -2119,6 +2119,8 @@ inline void Qwen4IQEngine::save_prefix_cache_slot(
             for (int pg = 0; pg < n_pages; ++pg) {
                 const int32_t phys = pt_row ? pt_row[pg] : -1;
                 if (phys < 0 || phys >= kMaxPhysPages) {
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    prefix_cache_pool.erase(prefix_cache_pool.begin() + target_idx);
                     cur_kv_base = saved_kv_base;
                     cur_paged_slot = saved_paged_slot;
                     return;

@@ -97,7 +97,7 @@ fn parse_image_data_url(raw_url: &str) -> Option<(String, &str)> {
     let mut saw_base64 = false;
     let mut last_was_base64 = false;
     for seg in segments {
-        if seg == "base64" {
+        if seg.eq_ignore_ascii_case("base64") {
             saw_base64 = true;
             last_was_base64 = true;
         } else {
@@ -132,6 +132,15 @@ pub fn decode_image_url(
     }
 
     if let Some((mime, b64_raw)) = parse_image_data_url(raw_url) {
+        let max_b64_len = ((MAX_IMAGE_BYTES + 2) / 3) * 4 + 4;
+        // Fast O(N) non-whitespace byte count before allocating or decoding.
+        let non_ws_len = b64_raw.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+        if non_ws_len > max_b64_len {
+            return Err(MmError::image_too_large(format!(
+                "Image payload exceeds {} MiB limit",
+                MAX_IMAGE_BYTES / (1024 * 1024)
+            )));
+        }
         let cleaned = strip_ascii_whitespace(b64_raw);
         let data = BASE64_STANDARD
             .decode(cleaned.as_bytes())
@@ -328,7 +337,7 @@ pub fn extract_multimodal_from_messages_with_native_audio(
                 if let Some(text) = block_obj.get("text").and_then(Value::as_str) {
                     parts.push(text.to_string());
                 }
-            } else if matches!(btype, Some("image_url" | "input_image")) {
+            } else if matches!(btype, Some("image_url" | "input_image" | "image")) {
                 let block_detail = block_obj.get("detail").and_then(Value::as_str);
                 let (url, detail) = match block_obj.get("image_url") {
                     Some(Value::Object(img_obj)) => {

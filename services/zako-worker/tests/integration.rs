@@ -400,6 +400,8 @@ fn chat_templates_gemma_and_qwen() {
     let msgs = vec![ChatMessage {
         role: "user".to_string(),
         content: serde_json::Value::String("hi".to_string()),
+        name: None,
+        tool_call_id: None,
         reasoning_content: None,
         tool_calls: None,
     }];
@@ -505,6 +507,8 @@ fn chat_template_qwen4_xml_tools_and_history_parity() {
         ChatMessage {
             role: "user".to_string(),
             content: serde_json::Value::String("list files".to_string()),
+            name: None,
+            tool_call_id: None,
             reasoning_content: None,
             tool_calls: None,
         },
@@ -512,12 +516,16 @@ fn chat_template_qwen4_xml_tools_and_history_parity() {
         ChatMessage {
             role: "tool".to_string(),
             content: serde_json::Value::String("README.md".to_string()),
+            name: None,
+            tool_call_id: None,
             reasoning_content: None,
             tool_calls: None,
         },
         ChatMessage {
             role: "assistant".to_string(),
             content: serde_json::Value::String("Done.".to_string()),
+            name: None,
+            tool_call_id: None,
             reasoning_content: None,
             tool_calls: None,
         },
@@ -549,8 +557,8 @@ fn chat_template_qwen4_xml_tools_and_history_parity() {
         None,
         true,
     );
-    assert!(gemma_prompt.contains("<tool_call>{"));
-    assert!(gemma_prompt.contains("\"name\":\"bash\""));
+    assert!(gemma_prompt.contains("<|tool>declaration:bash"));
+    assert!(gemma_prompt.contains("<|tool_call>call:bash{"));
 }
 
 #[tokio::test]
@@ -2792,4 +2800,62 @@ fn qwen4_sampling_defaults_match_thinking_and_non_thinking_presets() {
     let greedy_sp = zako_worker::resolve_sampling_for_mode(entry, &greedy_req, false);
     assert!((greedy_sp.temperature - 0.0).abs() < 1e-6);
     assert!((greedy_sp.presence_penalty - 0.0).abs() < 1e-6);
+}
+
+
+#[test]
+fn wave2_xml_schema_indentation_gemma4_and_think_budget_regressions() {
+    use zako_worker::http::resolve_think_budget;
+
+    // 1. Explicit think_budget = Some(0) stays 0, and small max_tokens <= 256 is clamped.
+    assert_eq!(resolve_think_budget(false, true, Some("high"), Some(0), 4096), 0);
+    assert_eq!(resolve_think_budget(false, true, Some("high"), None, 128), 127);
+
+    // 2. Schema-aware XML tool parser preserves string types & code indentation & embedded tags.
+    let tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string" },
+                    "id": { "type": "string" },
+                    "count": { "type": "integer" }
+                }
+            }
+        }
+    })];
+    let raw = "<tool_call>\n<function=write_file>\n<parameter=code>\n    def f():\n        return '</parameter>'\n</parameter>\n<parameter=id>\n007\n</parameter>\n<parameter=count>\n42\n</parameter>\n</function>\n</tool_call>";
+    let mut parser = ReasoningToolParser::new(false, true).with_tool_schemas(Some(&tools));
+    let mut out = parser.push(raw);
+    let tail = parser.finish();
+    out.tool_calls.extend(tail.tool_calls);
+    assert_eq!(out.tool_calls.len(), 1);
+    let args: serde_json::Value =
+        serde_json::from_str(out.tool_calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["code"], "    def f():\n        return '</parameter>'");
+    assert_eq!(args["id"], "007");
+    assert_eq!(args["count"], 42);
+
+    // 3. Gemma 4 native <|tool_call>call:fn{...}<tool_call|> parsing.
+    let gemma_out = ReasoningToolParser::parse_complete(
+        "<|tool_call>call:list_dir{path:<|\"|>/tmp<|\"|>,limit:5}<tool_call|>",
+        false,
+        true,
+    );
+    assert_eq!(gemma_out.tool_calls.len(), 1);
+    assert_eq!(gemma_out.tool_calls[0]["function"]["name"], "list_dir");
+    let gargs: serde_json::Value =
+        serde_json::from_str(gemma_out.tool_calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(gargs["path"], "/tmp");
+    assert_eq!(gargs["limit"], 5);
+
+    // 4. Truncated unclosed <tool_call> at EOF does not emit a fake tool_call.
+    let trunc = ReasoningToolParser::parse_complete(
+        "<tool_call>\n<function=write_file>\n<parameter=code>\npartial",
+        false,
+        true,
+    );
+    assert!(trunc.tool_calls.is_empty());
 }

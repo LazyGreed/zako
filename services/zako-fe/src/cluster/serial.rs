@@ -85,7 +85,9 @@ struct Waiter {
     group: Option<String>,
     exclude: Vec<String>,
     arrival: u64,
+    min_context_tokens: u64,
     require_vision: bool,
+    require_audio: bool,
 }
 
 // Locally observed service time per endpoint. No prompt or user data is retained.
@@ -253,6 +255,7 @@ impl ClusterInner {
                 && n.models.contains(&w.model)
                 && n.advertises(&w.model, &w.requested)
                 && (!w.require_vision || n.model_supports_vision(&w.model))
+                && (!w.require_audio || n.model_supports_audio(&w.model))
                 && !w.exclude.contains(&n.name)
                 && group.map_or(w.group.is_none(), |g| g.members.contains(&n.name))
         })
@@ -386,6 +389,17 @@ impl ClusterInner {
 
     fn choose(&self, w: &Waiter, hint: Option<u64>, cluster: &ClusterState) -> ClusterNode {
         let mut nodes: Vec<_> = self.available(w).collect();
+        if w.min_context_tokens > 0 && nodes.len() > 1 {
+            let fits = |n: &&ClusterNode| {
+                n.model_max_seq(&w.model)
+                    .map_or(true, |ctx| w.min_context_tokens < ctx)
+            };
+            if nodes.iter().any(fits) {
+                nodes.retain(fits);
+            } else if let Some(max_ctx) = nodes.iter().filter_map(|n| n.model_max_seq(&w.model)).max() {
+                nodes.retain(|n| n.model_max_seq(&w.model).map_or(true, |ctx| ctx >= max_ctx));
+            }
+        }
         let group = self.group(w);
         if let Some(g) = group {
             nodes.sort_by_key(|n| g.members.iter().position(|name| name == &n.name));
@@ -524,6 +538,31 @@ impl ClusterState {
         min_context_tokens: u64,
         require_vision: bool,
     ) -> Result<(ClusterNode, NodeLease), DispatchError> {
+        self.reserve_for_request_with_capabilities(
+            model,
+            group,
+            exclude,
+            identity,
+            body,
+            min_context_tokens,
+            require_vision,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn reserve_for_request_with_capabilities(
+        &self,
+        model: &str,
+        group: Option<&str>,
+        exclude: &[String],
+        identity: Option<(&str, i64)>,
+        body: &[u8],
+        min_context_tokens: u64,
+        require_vision: bool,
+        require_audio: bool,
+    ) -> Result<(ClusterNode, NodeLease), DispatchError> {
         let model = model.trim();
         let Some(canonical) = self.serial_model(model) else {
             let mut inner = self.update().map_err(|_| DispatchError::Unavailable)?;
@@ -536,6 +575,7 @@ impl ClusterState {
                     true,
                     min_context_tokens,
                     require_vision,
+                    require_audio,
                 )
                 .ok_or(DispatchError::Unavailable)?;
             let model_key = node.normalized_model_key(model);
@@ -556,6 +596,7 @@ impl ClusterState {
             inner.nodes.get_mut(&node.name).unwrap().acquire();
             let lease = NodeLease {
                 cluster: self.clone(),
+                node_name: node.name.clone(),
                 url: node.base_url.clone(),
                 reservation: None,
                 serial_model: None,
@@ -574,7 +615,9 @@ impl ClusterState {
             group: group.map(str::to_owned),
             exclude: exclude.to_vec(),
             arrival: 0,
+            min_context_tokens,
             require_vision,
+            require_audio,
         };
         self.reserve_serial(waiter, prefix(user, &canonical, body))
             .await
@@ -615,6 +658,9 @@ impl ClusterState {
                     if inner.candidates(&ticket.waiter).next().is_none() {
                         return Err(DispatchError::Unavailable);
                     }
+                    if inner.serial.pending.len() >= MAX_PENDING {
+                        return Err(DispatchError::Full);
+                    }
                     Arc::get_mut(&mut ticket.waiter).unwrap().arrival = inner.serial.turn;
                     inner.serial.pending.push(ticket.waiter.clone());
                     ticket.queued = true;
@@ -638,6 +684,7 @@ impl ClusterState {
                     inner.nodes.get_mut(&node.name).unwrap().acquire();
                     let lease = NodeLease {
                         cluster: self.clone(),
+                        node_name: node.name.clone(),
                         url: node.base_url.clone(),
                         reservation: Some(ticket.waiter.clone()),
                         serial_model: Some(ticket.waiter.model.clone()),
@@ -678,6 +725,7 @@ impl ClusterState {
 
 pub(crate) struct NodeLease {
     cluster: ClusterState,
+    node_name: String,
     url: String,
     reservation: Option<Arc<Waiter>>,
     pub(crate) serial_model: Option<String>,
@@ -742,12 +790,13 @@ impl Drop for NodeLease {
                     }
                 }
             }
-            for node in inner
+            if let Some(node) = inner.nodes.get_mut(&self.node_name).filter(|n| n.gateway_active != 0) {
+                node.release();
+            } else if let Some(node) = inner
                 .nodes
                 .values_mut()
-                .filter(|n| n.base_url == self.url && n.gateway_active != 0)
+                .find(|n| n.base_url == self.url && n.gateway_active != 0)
             {
-                // Only a worker observation can restore zero reported capacity.
                 node.release();
             }
         }

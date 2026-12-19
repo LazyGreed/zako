@@ -696,17 +696,19 @@ int main(int argc, char** argv) {
                     st.stop_ids.clear();
                     for (uint32_t id : areq.stop_ids) st.stop_ids.push_back(static_cast<int>(id));
                     st.sp = default_sp;
-                    st.sp.temperature        = areq.hdr.temperature;
-                    st.sp.think_temperature  = areq.hdr.think_temperature;
-                    st.sp.top_p              = areq.hdr.top_p;
-                    st.sp.top_k              = static_cast<int>(areq.hdr.top_k);
-                    st.sp.min_p              = areq.hdr.min_p;
-                    st.sp.presence_penalty   = areq.hdr.presence_penalty;
-                    st.sp.frequency_penalty  = areq.hdr.frequency_penalty;
-                    st.sp.repetition_penalty = areq.hdr.repetition_penalty;
+                    st.sp.temperature        = zako_ipc::sanitize_f32(areq.hdr.temperature, default_sp.temperature, 0.0f, 100.0f);
+                    st.sp.think_temperature  = std::isfinite(areq.hdr.think_temperature)
+                        ? (areq.hdr.think_temperature < 0.0f ? -1.0f : std::min(areq.hdr.think_temperature, 100.0f))
+                        : -1.0f;
+                    st.sp.top_p              = zako_ipc::sanitize_f32(areq.hdr.top_p, default_sp.top_p, 0.0f, 1.0f);
+                    st.sp.top_k              = zako_ipc::clamp_u32_to_i32(areq.hdr.top_k);
+                    st.sp.min_p              = zako_ipc::sanitize_f32(areq.hdr.min_p, default_sp.min_p, 0.0f, 1.0f);
+                    st.sp.presence_penalty   = zako_ipc::sanitize_f32(areq.hdr.presence_penalty, 0.0f, -10.0f, 10.0f);
+                    st.sp.frequency_penalty  = zako_ipc::sanitize_f32(areq.hdr.frequency_penalty, 0.0f, -10.0f, 10.0f);
+                    st.sp.repetition_penalty = zako_ipc::sanitize_f32(areq.hdr.repetition_penalty, 1.0f, 0.1f, 10.0f);
                     st.sp.seed               = areq.hdr.seed;
                     st.sp.start_in_think     = (hdr.flags & zako_ipc::FLAG_IN_THINK) ? 1 : -1;
-                    st.sp.thinking_token_budget = static_cast<int>(areq.hdr.think_budget);
+                    st.sp.thinking_token_budget = zako_ipc::clamp_u32_to_i32(areq.hdr.think_budget);
                     st.think_tokens_generated = 0;
                     st.sp.stop_on_eos        = !st.stop_ids.empty();
                     st.token_counts.clear();
@@ -738,8 +740,9 @@ int main(int argc, char** argv) {
                         active_grammar = &st.grammar;
                     }
 
-                    const int req_max_new = std::max(1, static_cast<int>(areq.hdr.max_new));
+                    const int req_max_new = std::max(1, zako_ipc::clamp_u32_to_i32(areq.hdr.max_new));
                     st.n_gen = std::max(1, std::min(req_max_new, eng.slot_caches[free_si].max_seq - static_cast<int>(pids.size())));
+                    st.in_think = st.sp.detect_in_think_from_prompt(pids);
 
                     eng.bind_slot(free_si);
                     const auto tp0 = std::chrono::steady_clock::now();
@@ -750,7 +753,6 @@ int main(int argc, char** argv) {
                         if (!client.send_err(hdr.req_id, 6u, "prefill_failed")) running = false;
                         continue;
                     }
-                    st.in_think = st.sp.detect_in_think_from_prompt(pids);
                     st.think_tokens_generated = 0;
                     {
                         int64_t tok64 = tok;
@@ -869,17 +871,19 @@ int main(int argc, char** argv) {
             for (uint32_t id : areq.stop_ids) stop_ids.push_back(static_cast<int>(id));
 
             auto sp = default_sp;
-            sp.temperature        = areq.hdr.temperature;
-            sp.think_temperature  = areq.hdr.think_temperature;
-            sp.top_p              = areq.hdr.top_p;
-            sp.top_k              = static_cast<int>(areq.hdr.top_k);
-            sp.min_p              = areq.hdr.min_p;
-            sp.presence_penalty   = areq.hdr.presence_penalty;
-            sp.frequency_penalty  = areq.hdr.frequency_penalty;
-            sp.repetition_penalty = areq.hdr.repetition_penalty;
+            sp.temperature        = zako_ipc::sanitize_f32(areq.hdr.temperature, default_sp.temperature, 0.0f, 100.0f);
+            sp.think_temperature  = std::isfinite(areq.hdr.think_temperature)
+                ? (areq.hdr.think_temperature < 0.0f ? -1.0f : std::min(areq.hdr.think_temperature, 100.0f))
+                : -1.0f;
+            sp.top_p              = zako_ipc::sanitize_f32(areq.hdr.top_p, default_sp.top_p, 0.0f, 1.0f);
+            sp.top_k              = zako_ipc::clamp_u32_to_i32(areq.hdr.top_k);
+            sp.min_p              = zako_ipc::sanitize_f32(areq.hdr.min_p, default_sp.min_p, 0.0f, 1.0f);
+            sp.presence_penalty   = zako_ipc::sanitize_f32(areq.hdr.presence_penalty, 0.0f, -10.0f, 10.0f);
+            sp.frequency_penalty  = zako_ipc::sanitize_f32(areq.hdr.frequency_penalty, 0.0f, -10.0f, 10.0f);
+            sp.repetition_penalty = zako_ipc::sanitize_f32(areq.hdr.repetition_penalty, 1.0f, 0.1f, 10.0f);
             sp.seed               = areq.hdr.seed;
             sp.start_in_think     = (hdr.flags & zako_ipc::FLAG_IN_THINK) ? 1 : -1;
-            sp.thinking_token_budget = static_cast<int>(areq.hdr.think_budget);
+            sp.thinking_token_budget = zako_ipc::clamp_u32_to_i32(areq.hdr.think_budget);
             sp.stop_on_eos        = !stop_ids.empty();
 
             std::string eff_mode = spec_mode;
@@ -955,7 +959,13 @@ int main(int argc, char** argv) {
 
             bool cancelled = false;
             bool quit_during_gen = false;
+            bool send_ok = true;
             auto check_ipc_cancel = [&]() -> bool {
+                if (!send_ok) {
+                    cancelled = true;
+                    quit_during_gen = true;
+                    return true;
+                }
                 while (zako_ipc::poll_readable(client.fd(), 0)) {
                     zako_ipc::ZkipHeader chdr{};
                     std::vector<uint8_t> cpay;
@@ -986,10 +996,14 @@ int main(int argc, char** argv) {
                     BlackwellLAMQEngine::SpecStats sst;
                     std::vector<uint32_t> batch_u32;
                     auto on_toks = [&](const int* toks, int cnt) {
-                        if (cnt <= 0) return;
+                        if (cnt <= 0 || !send_ok) return;
                         batch_u32.resize(static_cast<size_t>(cnt));
                         for (int i = 0; i < cnt; ++i) batch_u32[static_cast<size_t>(i)] = static_cast<uint32_t>(toks[i]);
-                        client.send_tok(hdr.req_id, 0u, batch_u32.data(), static_cast<uint16_t>(cnt));
+                        if (!client.send_tok(hdr.req_id, 0u, batch_u32.data(), static_cast<uint16_t>(cnt))) {
+                            send_ok = false;
+                            cancelled = true;
+                            quit_during_gen = true;
+                        }
                     };
                     eng.run_spec_decode(pids, tok, n_gen, eff_mode, sp, token_counts, rng, stop_ids, out, sst, on_toks, structured_flag, check_ipc_cancel);
                     avg_acc = static_cast<double>(sst.total_emitted) / std::max(1, sst.steps);

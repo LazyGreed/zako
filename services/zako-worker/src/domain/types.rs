@@ -42,6 +42,10 @@ pub struct ChatMessage {
     pub role: String,
     #[serde(default)]
     pub content: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
     #[serde(default, alias = "reasoning", skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,6 +115,8 @@ pub struct ChatCompletionRequest {
     pub thinking: Option<serde_json::Value>,
     #[serde(default)]
     pub enable_thinking: Option<bool>,
+    #[serde(default)]
+    pub preserve_thinking: Option<bool>,
     #[serde(default)]
     pub chat_template_kwargs: Option<serde_json::Value>,
     #[serde(default)]

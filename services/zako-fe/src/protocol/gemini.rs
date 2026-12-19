@@ -407,14 +407,49 @@ pub fn openai_chunk_to_gemini_chunk(chunk: &Value) -> Option<Value> {
 }
 
 /// Stateful stream translator for Gemini `:streamGenerateContent?alt=sse`.
+fn map_http_code_to_gemini_status(code: i64) -> &'static str {
+    match code {
+        400 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        429 => "RESOURCE_EXHAUSTED",
+        503 => "UNAVAILABLE",
+        504 => "DEADLINE_EXCEEDED",
+        _ => "INTERNAL",
+    }
+}
+
 #[derive(Default)]
 pub struct GeminiStreamTranslator {
     finished: bool,
+    pending_tool_calls: std::collections::BTreeMap<usize, (String, String)>,
 }
 
 impl GeminiStreamTranslator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn flush_pending_tool_calls(&mut self) -> Vec<Value> {
+        let pending = std::mem::take(&mut self.pending_tool_calls);
+        pending
+            .into_values()
+            .filter(|(name, _)| !name.is_empty())
+            .map(|(name, args)| {
+                let args_val = if args.trim().is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str::<Value>(&args).unwrap_or_else(|_| json!({ "raw": args }))
+                };
+                json!({
+                    "functionCall": {
+                        "name": name,
+                        "args": args_val
+                    }
+                })
+            })
+            .collect()
     }
 
     pub fn feed_chunk(&mut self, chunk: &Value) -> Vec<SseEvent> {
@@ -433,11 +468,102 @@ impl GeminiStreamTranslator {
                 "error": {
                     "code": code,
                     "message": msg,
-                    "status": "INTERNAL"
+                    "status": map_http_code_to_gemini_status(code)
                 }
             }))];
         }
-        match openai_chunk_to_gemini_chunk(chunk) {
+
+        let choice = chunk
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first());
+        let finish_reason = choice
+            .and_then(|c| c.get("finish_reason"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+
+        if let Some(tcs) = choice
+            .and_then(|c| c.get("delta"))
+            .and_then(|d| d.get("tool_calls"))
+            .and_then(Value::as_array)
+        {
+            for tc in tcs {
+                let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let entry = self.pending_tool_calls.entry(idx).or_default();
+                if let Some(fn_obj) = tc.get("function").and_then(Value::as_object) {
+                    if let Some(name) = fn_obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        entry.0 = name.to_string();
+                    }
+                    if let Some(arg_piece) = fn_obj.get("arguments").and_then(Value::as_str) {
+                        entry.1.push_str(arg_piece);
+                    }
+                }
+            }
+            let mut stripped = chunk.clone();
+            if let Some(d) = stripped
+                .get_mut("choices")
+                .and_then(Value::as_array_mut)
+                .and_then(|a| a.first_mut())
+                .and_then(|c| c.get_mut("delta"))
+                .and_then(Value::as_object_mut)
+            {
+                d.remove("tool_calls");
+            }
+            let mut out = openai_chunk_to_gemini_chunk(&stripped);
+            if finish_reason.is_some() && !self.pending_tool_calls.is_empty() {
+                let flushed = self.flush_pending_tool_calls();
+                if let Some(ref mut payload) = out {
+                    if let Some(parts) = payload
+                        .get_mut("candidates")
+                        .and_then(Value::as_array_mut)
+                        .and_then(|a| a.first_mut())
+                        .and_then(|c| c.get_mut("content"))
+                        .and_then(|c| c.get_mut("parts"))
+                        .and_then(Value::as_array_mut)
+                    {
+                        parts.extend(flushed);
+                    }
+                } else {
+                    out = Some(json!({
+                        "candidates": [{
+                            "content": { "role": "model", "parts": flushed },
+                            "index": 0,
+                            "finishReason": map_finish_reason_to_gemini(finish_reason.map(|s| json!(s)).as_ref())
+                        }]
+                    }));
+                }
+            }
+            return match out {
+                Some(payload) => vec![SseEvent::data_only(payload)],
+                None => Vec::new(),
+            };
+        }
+
+        let mut out = openai_chunk_to_gemini_chunk(chunk);
+        if finish_reason.is_some() && !self.pending_tool_calls.is_empty() {
+            let flushed = self.flush_pending_tool_calls();
+            if let Some(ref mut payload) = out {
+                if let Some(parts) = payload
+                    .get_mut("candidates")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|a| a.first_mut())
+                    .and_then(|c| c.get_mut("content"))
+                    .and_then(|c| c.get_mut("parts"))
+                    .and_then(Value::as_array_mut)
+                {
+                    parts.extend(flushed);
+                }
+            } else {
+                out = Some(json!({
+                    "candidates": [{
+                        "content": { "role": "model", "parts": flushed },
+                        "index": 0,
+                        "finishReason": map_finish_reason_to_gemini(finish_reason.map(|s| json!(s)).as_ref())
+                    }]
+                }));
+            }
+        }
+        match out {
             Some(payload) => vec![SseEvent::data_only(payload)],
             None => Vec::new(),
         }
@@ -445,6 +571,18 @@ impl GeminiStreamTranslator {
 
     pub fn finish(&mut self) -> Vec<SseEvent> {
         self.finished = true;
+        if !self.pending_tool_calls.is_empty() {
+            let flushed = self.flush_pending_tool_calls();
+            if !flushed.is_empty() {
+                return vec![SseEvent::data_only(json!({
+                    "candidates": [{
+                        "content": { "role": "model", "parts": flushed },
+                        "index": 0,
+                        "finishReason": "STOP"
+                    }]
+                }))];
+            }
+        }
         Vec::new()
     }
 }

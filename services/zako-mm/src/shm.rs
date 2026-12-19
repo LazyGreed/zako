@@ -114,7 +114,7 @@ fn sanitize_or_generate_rid(request_id: Option<&str>) -> String {
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
             .take(64)
             .collect();
-        if !cleaned.is_empty() {
+        if cleaned.len() >= 4 {
             return cleaned;
         }
     }
@@ -288,7 +288,13 @@ pub fn read_vision_shm(path_or_name: &str, shm_dir: impl AsRef<Path>) -> Result<
     let full_path = if p.is_absolute() {
         p.to_path_buf()
     } else {
-        shm_dir.as_ref().join(path_or_name)
+        let clean = path_or_name.trim();
+        if !is_safe_shm_name(clean) {
+            return Err(MmError::shm_io(format!(
+                "Unsafe vision SHM name rejected: {clean}"
+            )));
+        }
+        shm_dir.as_ref().join(clean)
     };
     let raw = fs::read(&full_path).map_err(|e| {
         MmError::shm_io(format!("Failed reading vision SHM {}: {e}", full_path.display()))
@@ -341,9 +347,17 @@ pub fn parse_zkvi_bytes(raw: &[u8]) -> Result<ParsedVisionShm> {
 
     let is_bf16 = (flags & ZKVI_FLAG_BF16) != 0;
     let elem_bytes: usize = if is_bf16 { 2 } else { 4 };
-    let coords_nbytes = (total_patches as usize) * 8;
-    let patches_nbytes = (total_patches as usize) * (patch_dim as usize) * elem_bytes;
-    let expected_total = offset + coords_nbytes + patches_nbytes;
+    let coords_nbytes = (total_patches as usize)
+        .checked_mul(8)
+        .ok_or_else(|| MmError::shm_io("ZKVI coords byte size overflow"))?;
+    let patches_nbytes = (total_patches as usize)
+        .checked_mul(patch_dim as usize)
+        .and_then(|v| v.checked_mul(elem_bytes))
+        .ok_or_else(|| MmError::shm_io("ZKVI patches byte size overflow"))?;
+    let expected_total = offset
+        .checked_add(coords_nbytes)
+        .and_then(|v| v.checked_add(patches_nbytes))
+        .ok_or_else(|| MmError::shm_io("ZKVI total byte size overflow"))?;
     if raw.len() != expected_total {
         return Err(MmError::shm_io(format!(
             "ZKVI byte size mismatch: got {}, expected {expected_total}",

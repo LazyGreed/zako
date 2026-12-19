@@ -646,9 +646,18 @@ impl EngineHandle {
             self.inner.mark_dead_with_error(e.to_string());
             return Err(WorkerError::Ipc(e));
         }
-        rx.await.map_err(|_| {
-            WorkerError::Internal("engine UDS stream closed before control reply".to_string())
-        })?
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(WorkerError::Internal(
+                "engine UDS stream closed before control reply".to_string(),
+            )),
+            Err(_) => {
+                self.inner.remove_pending(req_id);
+                Err(WorkerError::Internal(
+                    "engine control frame timed out after 10s".to_string(),
+                ))
+            }
+        }
     }
 
     /// Send `Ping` and verify matching `Pong`.
@@ -686,6 +695,16 @@ impl EngineHandle {
         req: AddRequest,
         extra_flags: u32,
     ) -> WorkerResult<(u64, mpsc::Receiver<EngineEvent>)> {
+        self.generate_stream_with_flags_and_guards(req, extra_flags, Vec::new())
+            .await
+    }
+
+    pub async fn generate_stream_with_flags_and_guards(
+        &self,
+        req: AddRequest,
+        extra_flags: u32,
+        guards: Vec<Box<dyn std::any::Any + Send + Sync>>,
+    ) -> WorkerResult<(u64, mpsc::Receiver<EngineEvent>)> {
         if !self.is_alive() {
             return Err(WorkerError::Internal(
                 "engine process is not alive".to_string(),
@@ -701,6 +720,7 @@ impl EngineHandle {
         let handle = self.clone();
 
         tokio::spawn(async move {
+            let _guards = guards;
             let mut recorder = SpanRecorder::new(handle.timings.clone(), req_id);
             let slot = tokio::select! {
                 biased;
@@ -778,8 +798,18 @@ impl EngineHandle {
                                 writer.send_cancel(req_id).await
                             })
                             .await;
-                            if let Ok(Err(e)) = cancel_res {
-                                inner.mark_dead_with_error(e.to_string());
+                            match cancel_res {
+                                Ok(Ok(())) => {
+                                    if inner.conn_slots == 1 {
+                                        inner.mark_dead_with_error(
+                                            "slow consumer overflow forced connection reset".into(),
+                                        );
+                                    }
+                                }
+                                Ok(Err(e)) => inner.mark_dead_with_error(e.to_string()),
+                                Err(_) => inner.mark_dead_with_error(
+                                    "slow consumer cancel timed out".into(),
+                                ),
                             }
                             recorder.publish();
                             let _ = tx

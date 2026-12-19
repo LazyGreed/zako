@@ -37,7 +37,7 @@ use crate::parser::ReasoningToolParser;
 use crate::pool::ModelPool;
 use crate::telemetry::{process_rss_mib, TelemetryCollector};
 use crate::tokenizer::{
-    apply_chat_template_with_options, normalize_reasoning_effort, TokenizerWrapper,
+    normalize_reasoning_effort, TokenizerWrapper,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -414,6 +414,8 @@ fn prepare_multimodal(
             ChatMessage {
                 role,
                 content,
+                name: None,
+                tool_call_id: None,
                 reasoning_content: messages.get(idx).and_then(|m| m.reasoning_content.clone()),
                 tool_calls: messages.get(idx).and_then(|m| m.tool_calls.clone()),
             }
@@ -620,6 +622,9 @@ pub fn resolve_think_budget(
     if !thinking_enabled {
         return 0;
     }
+    if explicit_budget == Some(0) {
+        return 0;
+    }
     let base = match explicit_budget {
         Some(v) => v,
         None if is_gemma4 => match normalize_reasoning_effort(effort) {
@@ -648,7 +653,12 @@ pub fn resolve_think_budget(
             base.min(max_think)
         }
     } else {
-        base
+        let max_think = max_tokens.saturating_sub(1);
+        if base == 0 {
+            max_think
+        } else {
+            base.min(max_think)
+        }
     }
 }
 
@@ -1023,7 +1033,7 @@ async fn handle_chat_completions(
     };
 
     let req_id_str = state.next_id("chatcmpl");
-    let mm = if !has_multimodal_blocks(&raw_msgs) {
+    let mut mm = if !has_multimodal_blocks(&raw_msgs) {
         PreparedMultimodal {
             messages: req.messages.clone(),
             vis_handle: None,
@@ -1111,17 +1121,39 @@ async fn handle_chat_completions(
         .or(kwargs_thinking)
         .or(thinking_obj_flag);
 
-    let (prompt_text, starts_in_think) = apply_chat_template_with_options(
+    for (name, val, min_v, max_v, allow_zero_min) in [
+        ("temperature", req.temperature, 0.0f32, 100.0f32, true),
+        ("think_temperature", req.think_temperature, -1.0f32, 100.0f32, true),
+        ("top_p", req.top_p, 0.0f32, 1.0f32, false),
+        ("min_p", req.min_p, 0.0f32, 1.0f32, true),
+        ("presence_penalty", req.presence_penalty, -10.0f32, 10.0f32, true),
+        ("frequency_penalty", req.frequency_penalty, -10.0f32, 10.0f32, true),
+        ("repetition_penalty", req.repetition_penalty, 0.0f32, 10.0f32, false),
+    ] {
+        if let Some(v) = val {
+            let ok = v.is_finite()
+                && v <= max_v
+                && if allow_zero_min { v >= min_v } else { v > min_v };
+            if !ok {
+                lease.release().await;
+                state.failed_requests.fetch_add(1, Ordering::Relaxed);
+                return Err(WorkerError::BadRequest(format!(
+                    "invalid sampling parameter `{name}`: {v}"
+                )));
+            }
+        }
+    }
+
+    let (mut prompt_ids, starts_in_think) = match crate::tokenizer::encode_chat_prompt_safe(
+        &tok,
         &canonical,
         &mm.messages,
         req.tools.as_deref(),
         eff_reasoning_effort,
         eff_enable_thinking,
         true,
-    );
-
-    let mut prompt_ids = match tok.encode(&prompt_text, false) {
-        Ok(ids) => ids,
+    ) {
+        Ok(res) => res,
         Err(e) => {
             lease.release().await;
             state.failed_requests.fetch_add(1, Ordering::Relaxed);
@@ -1155,9 +1187,6 @@ async fn handle_chat_completions(
     }
 
     let prompt_tokens = prompt_ids.len() as u32;
-    state
-        .total_prompt_tokens
-        .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
 
     let vis_shm_name = match (mm.vis_handle.as_ref(), mm.aud_handle.as_ref()) {
         (Some(v), Some(a)) => format!("{}|{}", v.shm_name, a.shm_name),
@@ -1173,7 +1202,16 @@ async fn handle_chat_completions(
     let sampling = resolve_sampling_for_mode(&entry, &req, thinking_enabled);
     let stop_ids = resolve_stop_ids(&tok, req.stop.as_ref());
     let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
-    let explicit_think_budget = req.thinking_token_budget.or(req.think_budget);
+    let thinking_budget_tokens = req
+        .thinking
+        .as_ref()
+        .and_then(|v| v.get("budget_tokens"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n.min(u32::MAX as u64) as u32);
+    let explicit_think_budget = req
+        .thinking_token_budget
+        .or(req.think_budget)
+        .or(thinking_budget_tokens);
     let think_budget = resolve_think_budget(
         entry.is_gemma4(),
         thinking_enabled,
@@ -1209,7 +1247,17 @@ async fn handle_chat_completions(
     } else {
         0
     };
-    let (_, mut rx) = match handle.generate_stream_with_flags(add_req, extra_flags).await {
+    let mut shm_guards: Vec<Box<dyn std::any::Any + Send + Sync>> = Vec::new();
+    if let Some(v) = mm.vis_handle.take() {
+        shm_guards.push(Box::new(v));
+    }
+    if let Some(a) = mm.aud_handle.take() {
+        shm_guards.push(Box::new(a));
+    }
+    let (_, mut rx) = match handle
+        .generate_stream_with_flags_and_guards(add_req, extra_flags, shm_guards)
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             lease.release().await;
@@ -1217,6 +1265,9 @@ async fn handle_chat_completions(
             return Err(e);
         }
     };
+    state
+        .total_prompt_tokens
+        .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
 
     let created = unix_now();
     let context_window = entry.max_seq;
@@ -1238,6 +1289,7 @@ async fn handle_chat_completions(
         let req_id_cl = req_id_str.clone();
         let vis_guard = mm.vis_handle;
         let aud_guard = mm.aud_handle;
+        let tools_for_parser = req.tools.clone();
 
         tokio::spawn(async move {
             let _vis_guard = vis_guard;
@@ -1295,7 +1347,8 @@ async fn handle_chat_completions(
                 }
             }
 
-            let mut parser = ReasoningToolParser::new(starts_in_think, has_tools);
+            let mut parser = ReasoningToolParser::new(starts_in_think, has_tools)
+                .with_tool_schemas(tools_for_parser.as_deref());
             let mut pending_toks: Vec<u32> = Vec::new();
             let mut comp_count = 0u32;
             let mut failed = false;
@@ -1612,7 +1665,8 @@ async fn handle_chat_completions(
         };
 
     let raw_text = tok.decode(&all_tokens, false).unwrap_or_default();
-    let mut parser = ReasoningToolParser::new(starts_in_think, has_tools);
+    let mut parser =
+        ReasoningToolParser::new(starts_in_think, has_tools).with_tool_schemas(req.tools.as_deref());
     let mut parsed = parser.push(&raw_text);
     let tail = parser.finish();
     parsed.reasoning.push_str(&tail.reasoning);
@@ -1662,6 +1716,8 @@ async fn handle_chat_completions(
             message: ChatMessage {
                 role: "assistant".to_string(),
                 content: serde_json::Value::String(parsed.content),
+                name: None,
+                tool_call_id: None,
                 reasoning_content: if parsed.reasoning.is_empty() {
                     None
                 } else {
@@ -2269,6 +2325,8 @@ mod tests {
             ChatMessage {
                 role: "assistant".to_string(),
                 content: serde_json::Value::String(String::new()),
+                name: None,
+                tool_call_id: None,
                 reasoning_content: Some("inspecting tool output".to_string()),
                 tool_calls: Some(tool_calls.clone()),
             },
@@ -2278,6 +2336,8 @@ mod tests {
                     { "type": "text", "text": "describe image" },
                     { "type": "image_url", "image_url": { "url": png_1x1_data_url } }
                 ]),
+                name: None,
+                tool_call_id: None,
                 reasoning_content: None,
                 tool_calls: None,
             },

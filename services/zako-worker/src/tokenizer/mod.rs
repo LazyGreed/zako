@@ -47,6 +47,63 @@ impl TokenizerWrapper {
         Ok(enc.get_ids().to_vec())
     }
 
+    /// Encode untrusted user/tool text without allowing embedded chat/EOS/tool
+    /// control tokens (e.g. `<|im_end|>`, `<|im_start|>`, `<|turn>`, `<turn|>`)
+    /// to resolve to special token IDs. Legitimate multimodal placeholders
+    /// inserted by `zako-mm` are encoded separately as structural segments.
+    pub fn encode_ordinary(&self, text: &str) -> WorkerResult<Vec<u32>> {
+        const CONTROL_MARKERS: &[&str] = &[
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<|eot_id|>",
+            "<|turn>",
+            "<turn|>",
+            "<end_of_turn>",
+            "<|tool>",
+            "<tool|>",
+            "<|tool_call>",
+            "<tool_call|>",
+            "<|tool_response>",
+            "<tool_response|>",
+            "<|channel>",
+            "<channel|>",
+            "<|think|>",
+            "<bos>",
+            "<eos>",
+        ];
+        let mut out = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut earliest: Option<(usize, &str)> = None;
+            for &m in CONTROL_MARKERS {
+                if let Some(pos) = rest.find(m) {
+                    if earliest.map_or(true, |(best, _)| pos < best) {
+                        earliest = Some((pos, m));
+                    }
+                }
+            }
+            match earliest {
+                None => {
+                    out.extend(self.encode(rest, false)?);
+                    break;
+                }
+                Some((pos, marker)) => {
+                    if pos > 0 {
+                        out.extend(self.encode(&rest[..pos], false)?);
+                    }
+                    // Split the control marker after its first char (`<`) so the tokenizer
+                    // emits ordinary text tokens instead of the special AddedToken ID.
+                    let split_at = marker.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                    out.extend(self.encode(&marker[..split_at], false)?);
+                    out.extend(self.encode(&marker[split_at..], false)?);
+                    rest = &rest[pos + marker.len()..];
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> WorkerResult<String> {
         self.inner
             .decode(ids, skip_special_tokens)
@@ -110,39 +167,190 @@ fn render_qwen4_tool_calls(out: &mut String, tool_calls: &[Value]) {
         out.push_str("<tool_call>\n<function=");
         out.push_str(name);
         out.push_str(">\n");
-        if let Some(Value::Object(map)) = args {
-            for (k, v) in map {
-                out.push_str("<parameter=");
-                out.push_str(&k);
-                out.push_str(">\n");
-                match v {
+        match args {
+            Some(Value::Object(map)) => {
+                for (k, v) in map {
+                    out.push_str("<parameter=");
+                    out.push_str(&k);
+                    out.push_str(">\n");
+                    match v {
+                        Value::String(s) => out.push_str(&s),
+                        other => {
+                            if let Ok(j) = serde_json::to_string(&other) {
+                                out.push_str(&j);
+                            }
+                        }
+                    }
+                    out.push_str("\n</parameter>\n");
+                }
+            }
+            Some(other) => {
+                out.push_str("<parameter=input>\n");
+                match other {
                     Value::String(s) => out.push_str(&s),
-                    other => {
-                        if let Ok(j) = serde_json::to_string(&other) {
+                    v => {
+                        if let Ok(j) = serde_json::to_string(&v) {
                             out.push_str(&j);
                         }
                     }
                 }
                 out.push_str("\n</parameter>\n");
             }
+            None => {}
         }
         out.push_str("</function>\n</tool_call>");
     }
 }
 
+fn format_gemma_arg(val: &Value) -> String {
+    match val {
+        Value::String(s) => format!("<|\"|>{s}<|\"|>"),
+        Value::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+        Value::Null => "null".to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Array(arr) => {
+            let items: Vec<String> = arr.iter().map(format_gemma_arg).collect();
+            format!("[{}]", items.join(","))
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let pairs: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{k}:{}", format_gemma_arg(&map[k])))
+                .collect();
+            format!("{{{}}}", pairs.join(","))
+        }
+    }
+}
+
+fn format_gemma_param_schema(props: &serde_json::Map<String, Value>) -> String {
+    let mut keys: Vec<&String> = props.keys().collect();
+    keys.sort();
+    let mut parts = Vec::with_capacity(keys.len());
+    for k in keys {
+        let v = &props[k];
+        let mut fields = Vec::new();
+        if let Some(desc) = v.get("description").and_then(|d| d.as_str()) {
+            fields.push(format!("description:<|\"|>{desc}<|\"|>"));
+        }
+        if let Some(en) = v.get("enum") {
+            fields.push(format!("enum:{}", format_gemma_arg(en)));
+        }
+        if let Some(sub) = v.get("properties").and_then(|p| p.as_object()) {
+            fields.push(format!("properties:{{{}}}", format_gemma_param_schema(sub)));
+        }
+        if let Some(req) = v.get("required").and_then(|r| r.as_array()) {
+            let ritems: Vec<String> = req
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| format!("<|\"|>{s}<|\"|>"))
+                .collect();
+            if !ritems.is_empty() {
+                fields.push(format!("required:[{}]", ritems.join(",")));
+            }
+        }
+        let ty = v
+            .get("type")
+            .and_then(|t| t.as_str())
+            .unwrap_or("STRING")
+            .to_ascii_uppercase();
+        fields.push(format!("type:<|\"|>{ty}<|\"|>"));
+        parts.push(format!("{k}:{{{}}}", fields.join(",")));
+    }
+    parts.join(",")
+}
+
+fn render_gemma_tool_declaration(out: &mut String, tool: &Value) {
+    let func = tool.get("function").unwrap_or(tool);
+    let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let desc = func.get("description").and_then(|v| v.as_str()).unwrap_or("");
+    out.push_str("<|tool>declaration:");
+    out.push_str(name);
+    out.push_str("{description:<|\"|>");
+    out.push_str(desc);
+    out.push_str("<|\"|>");
+    if let Some(params) = func.get("parameters").and_then(|p| p.as_object()) {
+        out.push_str(",parameters:{");
+        let mut first = true;
+        if let Some(props) = params.get("properties").and_then(|p| p.as_object()) {
+            out.push_str("properties:{");
+            out.push_str(&format_gemma_param_schema(props));
+            out.push('}');
+            first = false;
+        }
+        if let Some(req) = params.get("required").and_then(|r| r.as_array()) {
+            let ritems: Vec<String> = req
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| format!("<|\"|>{s}<|\"|>"))
+                .collect();
+            if !ritems.is_empty() {
+                if !first {
+                    out.push(',');
+                }
+                out.push_str("required:[");
+                out.push_str(&ritems.join(","));
+                out.push(']');
+                first = false;
+            }
+        }
+        if !first {
+            out.push(',');
+        }
+        out.push_str("type:<|\"|>OBJECT<|\"|>");
+        out.push('}');
+    }
+    out.push_str("}<tool|>");
+}
+
 fn render_gemma_tool_calls(out: &mut String, tool_calls: &[Value]) {
     for tc in tool_calls {
         let (name, args) = extract_tool_call_parts(tc);
-        let obj = serde_json::json!({
-            "name": name,
-            "arguments": args.unwrap_or_else(|| serde_json::json!({})),
-        });
-        out.push_str("<tool_call>");
-        if let Ok(j) = serde_json::to_string(&obj) {
-            out.push_str(&j);
+        out.push_str("<|tool_call>call:");
+        out.push_str(name);
+        out.push('{');
+        if let Some(Value::Object(map)) = args {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(k);
+                out.push(':');
+                out.push_str(&format_gemma_arg(&map[k]));
+            }
+        } else if let Some(other) = args {
+            out.push_str("value:");
+            out.push_str(&format_gemma_arg(&other));
         }
-        out.push_str("</tool_call>");
+        out.push_str("}<tool_call|>");
     }
+}
+
+fn render_gemma_tool_response(out: &mut String, tool_name: &str, body: &str) {
+    out.push_str("<|tool_response>response:");
+    out.push_str(tool_name);
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body.trim()) {
+        out.push('{');
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        for (i, k) in keys.into_iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(k);
+            out.push(':');
+            out.push_str(&format_gemma_arg(&map[k]));
+        }
+        out.push('}');
+    } else {
+        out.push_str("{value:");
+        out.push_str(&format_gemma_arg(&Value::String(body.to_string())));
+        out.push('}');
+    }
+    out.push_str("<tool_response|>");
 }
 
 /// Format OpenAI-style chat messages using Gemma 4 (`<|turn>...<turn|>`) or Qwen4/ChatML (`<|im_start|>...<|im_end|>`)
@@ -183,18 +391,26 @@ pub fn apply_chat_template_with_options(
                 idx = 1;
             }
             if let Some(tool_list) = tools.filter(|t| !t.is_empty()) {
-                if has_leading_sys {
-                    out.push('\n');
-                }
-                out.push_str("You have access to the following tools. To call a tool, respond with a <tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call> block:\n");
-                if let Ok(j) = serde_json::to_string(tool_list) {
-                    out.push_str(&j);
+                for tool in tool_list {
+                    render_gemma_tool_declaration(&mut out, tool);
                 }
             }
             out.push_str("<turn|>\n");
         }
 
-        for msg in &messages[idx..] {
+        let rest_msgs = &messages[idx..];
+        let mut last_tc_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for msg in rest_msgs {
+            if msg.role == "tool" {
+                let tname = msg
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| last_tc_names.get(id).map(String::as_str))
+                    .or(msg.name.as_deref())
+                    .unwrap_or("unknown");
+                render_gemma_tool_response(&mut out, tname, &msg.content_text());
+                continue;
+            }
             let role = match msg.role.as_str() {
                 "assistant" => "model",
                 "system" | "developer" => "system",
@@ -203,14 +419,31 @@ pub fn apply_chat_template_with_options(
             out.push_str("<|turn>");
             out.push_str(role);
             out.push('\n');
-            out.push_str(msg.content_text().trim());
             if role == "model" {
+                if let Some(ref r) = msg.reasoning_content {
+                    let rt = r.trim();
+                    if !rt.is_empty() {
+                        out.push_str("<|channel>thought\n");
+                        out.push_str(rt);
+                        out.push_str("\n<channel|>");
+                    }
+                }
                 if let Some(ref tcs) = msg.tool_calls {
                     if !tcs.is_empty() {
+                        for tc in tcs {
+                            if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                                let (fname, _) = extract_tool_call_parts(tc);
+                                if !fname.is_empty() {
+                                    last_tc_names.insert(id.to_string(), fname.to_string());
+                                }
+                            }
+                        }
                         render_gemma_tool_calls(&mut out, tcs);
                     }
                 }
             }
+            let txt = msg.content_text();
+            out.push_str(txt.trim());
             out.push_str("<turn|>\n");
         }
 
@@ -322,4 +555,99 @@ pub fn apply_chat_template(
         add_generation_prompt,
     )
     .0
+}
+
+
+/// Sanitize untrusted user/tool message text before template rendering so
+/// injected control tokens cannot spoof chat roles, EOS, or tool delimiters.
+/// Legitimate multimodal placeholders (`<|image_pad|>`, `<|vision_start|>`,
+/// `<|vision_end|>`, `<|image|>`, `<|audio|>`) are left intact.
+pub fn encode_chat_prompt_safe(
+    tok: &TokenizerWrapper,
+    model_id: &str,
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    reasoning_effort: Option<&str>,
+    enable_thinking: Option<bool>,
+    add_generation_prompt: bool,
+) -> WorkerResult<(Vec<u32>, bool)> {
+    // Replace untrusted control tokens inside user/tool message text with unique
+    // placeholder sentinels, render the template normally, then split on the
+    // sentinels and encode untrusted slices with `encode_ordinary`.
+    let mut untrusted_slices: Vec<(String, String)> = Vec::new();
+    let mut sanitized_msgs: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    for (idx, m) in messages.iter().enumerate() {
+        let mut mc = m.clone();
+        if matches!(mc.role.as_str(), "user" | "tool") {
+            let txt = mc.content_text();
+            if txt.contains("<|") || txt.contains("<turn|>") || txt.contains("<eos>") || txt.contains("<bos>") || txt.contains("<end_of_turn>") {
+                let sentinel = format!("\u{E000}ZAKO_UNTRUSTED_{idx}\u{E001}");
+                untrusted_slices.push((sentinel.clone(), txt));
+                mc.content = Value::String(sentinel);
+            }
+        }
+        sanitized_msgs.push(mc);
+    }
+
+    let (prompt_text, starts_in_think) = apply_chat_template_with_options(
+        model_id,
+        &sanitized_msgs,
+        tools,
+        reasoning_effort,
+        enable_thinking,
+        add_generation_prompt,
+    );
+
+    if untrusted_slices.is_empty() {
+        let ids = tok.encode(&prompt_text, false)?;
+        return Ok((ids, starts_in_think));
+    }
+
+    let mut ids = Vec::new();
+    let mut rest = prompt_text.as_str();
+    for (sentinel, original) in &untrusted_slices {
+        if let Some(pos) = rest.find(sentinel.as_str()) {
+            if pos > 0 {
+                ids.extend(tok.encode(&rest[..pos], false)?);
+            }
+            // Preserve legitimate multimodal placeholder tokens inserted by zako-mm
+            // while preventing role/EOS/tool control token injection.
+            let mut seg = original.as_str();
+            const MM_MARKERS: &[&str] = &[
+                "<|vision_start|>",
+                "<|image_pad|>",
+                "<|vision_end|>",
+                "<|image|>",
+                "<|audio|>",
+            ];
+            while !seg.is_empty() {
+                let mut earliest: Option<(usize, &str)> = None;
+                for &mm in MM_MARKERS {
+                    if let Some(p) = seg.find(mm) {
+                        if earliest.map_or(true, |(best, _)| p < best) {
+                            earliest = Some((p, mm));
+                        }
+                    }
+                }
+                match earliest {
+                    None => {
+                        ids.extend(tok.encode_ordinary(seg)?);
+                        break;
+                    }
+                    Some((p, mm)) => {
+                        if p > 0 {
+                            ids.extend(tok.encode_ordinary(&seg[..p])?);
+                        }
+                        ids.extend(tok.encode(mm, false)?);
+                        seg = &seg[p + mm.len()..];
+                    }
+                }
+            }
+            rest = &rest[pos + sentinel.len()..];
+        }
+    }
+    if !rest.is_empty() {
+        ids.extend(tok.encode(rest, false)?);
+    }
+    Ok((ids, starts_in_think))
 }

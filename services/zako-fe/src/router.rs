@@ -237,6 +237,28 @@ pub fn request_has_vision_from_json(body: &[u8]) -> bool {
     })
 }
 
+/// Fast scan returning `true` if the OpenAI-style chat body contains an audio block.
+pub fn request_has_audio_from_json(body: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(messages) = val.get("messages").and_then(|m| m.as_array()) else {
+        return false;
+    };
+    messages.iter().any(|msg| {
+        msg.get("content")
+            .and_then(|c| c.as_array())
+            .is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    matches!(
+                        p.get("type").and_then(|v| v.as_str()),
+                        Some("input_audio" | "audio")
+                    )
+                })
+            })
+    })
+}
+
 pub const DEFAULT_MIN_OUTPUT_RESERVE_TOKENS: u64 = 16_384;
 
 /// Extract requested output token budget (`max_completion_tokens` / `max_tokens` / `max_output_tokens`),

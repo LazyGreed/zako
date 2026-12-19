@@ -11,6 +11,8 @@ const GEMMA_CHANNEL_OPEN_SHORT: &str = "<|channel>thought";
 const GEMMA_CHANNEL_CLOSE: &str = "<channel|>";
 const TOOL_CALL_OPEN: &str = "<tool_call>";
 const TOOL_CALL_CLOSE: &str = "</tool_call>";
+const GEMMA_TOOL_CALL_OPEN: &str = "<|tool_call>";
+const GEMMA_TOOL_CALL_CLOSE: &str = "<tool_call|>";
 
 const SPECIAL_STOP_TOKENS: &[&str] = &[
     "<|im_end|>",
@@ -28,6 +30,7 @@ enum ParserMode {
     InGemmaThought,
     InGemmaChannel,
     InToolCall,
+    InGemmaToolCall,
 }
 
 /// Output emitted by a single incremental `push()` or `finish()` step.
@@ -52,6 +55,9 @@ pub struct ReasoningToolParser {
     tool_buf: String,
     tool_call_seq: u32,
     extract_fenced_json_tools: bool,
+    emitted_any_tool_call: bool,
+    accumulated_content: String,
+    tool_schemas: std::collections::HashMap<String, Value>,
 }
 
 impl ReasoningToolParser {
@@ -66,7 +72,24 @@ impl ReasoningToolParser {
             tool_buf: String::new(),
             tool_call_seq: 0,
             extract_fenced_json_tools,
+            emitted_any_tool_call: false,
+            accumulated_content: String::new(),
+            tool_schemas: std::collections::HashMap::new(),
         }
+    }
+
+    pub fn with_tool_schemas(mut self, tools: Option<&[Value]>) -> Self {
+        if let Some(list) = tools {
+            for t in list {
+                let func = t.get("function").unwrap_or(t);
+                if let Some(name) = func.get("name").and_then(Value::as_str) {
+                    if let Some(params) = func.get("parameters") {
+                        self.tool_schemas.insert(name.to_string(), params.clone());
+                    }
+                }
+            }
+        }
+        self
     }
 
     pub fn push(&mut self, piece: &str) -> ParsedDelta {
@@ -76,25 +99,54 @@ impl ReasoningToolParser {
         }
         self.buf.push_str(piece);
         self.drain(false, &mut out);
+        if !out.tool_calls.is_empty() {
+            self.emitted_any_tool_call = true;
+        }
+        if self.extract_fenced_json_tools && !out.content.is_empty() {
+            self.accumulated_content.push_str(&out.content);
+        }
         out
     }
 
     pub fn finish(&mut self) -> ParsedDelta {
         let mut out = ParsedDelta::default();
         self.drain(true, &mut out);
-        if self.mode == ParserMode::InToolCall && !self.tool_buf.trim().is_empty() {
+        if matches!(self.mode, ParserMode::InToolCall | ParserMode::InGemmaToolCall) {
+            // An unclosed `<tool_call>` at EOF means generation was truncated (e.g. max_tokens).
+            // Only emit a tool_call if the body is already a complete JSON object or closed `</function>`;
+            // otherwise flush as raw content so `finish_reason: "length"` is not masked as `"tool_calls"`.
             let body = std::mem::take(&mut self.tool_buf);
-            if let Some(tc) = self.parse_tool_call_body(&body) {
-                out.tool_calls.push(tc);
-            } else {
+            let complete = body.contains("</function>")
+                || (body.trim().starts_with('{') && serde_json::from_str::<Value>(body.trim()).is_ok());
+            if complete {
+                if let Some(tc) = self.parse_tool_call_body(&body) {
+                    out.tool_calls.push(tc);
+                } else {
+                    out.content.push_str(&body);
+                }
+            } else if !body.is_empty() {
                 out.content.push_str(&body);
             }
             self.mode = ParserMode::Normal;
         }
+        if !out.tool_calls.is_empty() {
+            self.emitted_any_tool_call = true;
+        }
         if self.extract_fenced_json_tools && !out.content.is_empty() {
-            let (cleaned, extracted) = self.extract_json_tool_calls_from_text(&out.content);
+            self.accumulated_content.push_str(&out.content);
+        }
+        if self.extract_fenced_json_tools
+            && !self.emitted_any_tool_call
+            && !self.accumulated_content.is_empty()
+        {
+            let full = std::mem::take(&mut self.accumulated_content);
+            let (cleaned, extracted) = self.extract_json_tool_calls_from_text(&full);
             if !extracted.is_empty() {
-                out.content = cleaned;
+                self.emitted_any_tool_call = true;
+                // Only replace `out.content` if all accumulated content came from this flush.
+                if out.content.len() == full.len() {
+                    out.content = cleaned;
+                }
                 out.tool_calls.extend(extracted);
             }
         }
@@ -113,12 +165,12 @@ impl ReasoningToolParser {
         out.reasoning.push_str(&tail.reasoning);
         out.content.push_str(&tail.content);
         out.tool_calls.extend(tail.tool_calls);
-
-        if extract_fenced_json_tools && !out.content.is_empty() {
-            let (cleaned, extracted) = p.extract_json_tool_calls_from_text(&out.content);
+        if extract_fenced_json_tools && !out.tool_calls.is_empty() && !out.content.is_empty() {
+            // Strip any fenced/standalone JSON tool call block that was already extracted in finish().
+            let mut tmp = Self::new(false, false);
+            let (cleaned, extracted) = tmp.extract_json_tool_calls_from_text(&out.content);
             if !extracted.is_empty() {
                 out.content = cleaned;
-                out.tool_calls.extend(extracted);
             }
         }
         out
@@ -138,6 +190,7 @@ impl ReasoningToolParser {
                         GEMMA_CHANNEL_OPEN,
                         GEMMA_CHANNEL_OPEN_SHORT,
                         TOOL_CALL_OPEN,
+                        GEMMA_TOOL_CALL_OPEN,
                         "<|im_end|>",
                         "<|endoftext|>",
                         "<turn|>",
@@ -178,6 +231,10 @@ impl ReasoningToolParser {
                             TOOL_CALL_OPEN => {
                                 self.tool_buf.clear();
                                 self.mode = ParserMode::InToolCall;
+                            }
+                            GEMMA_TOOL_CALL_OPEN => {
+                                self.tool_buf.clear();
+                                self.mode = ParserMode::InGemmaToolCall;
                             }
                             _ => {
                                 // Stop special token stripped silently
@@ -300,6 +357,35 @@ impl ReasoningToolParser {
                     }
                     break;
                 }
+                ParserMode::InGemmaToolCall => {
+                    let close_tags = &[GEMMA_TOOL_CALL_CLOSE];
+                    if let Some((pos, tag)) = find_earliest_tag(&self.buf, close_tags) {
+                        if pos > 0 {
+                            self.tool_buf.push_str(&self.buf[..pos]);
+                        }
+                        self.buf.drain(..pos + tag.len());
+                        let body = std::mem::take(&mut self.tool_buf);
+                        if let Some(tc) = self.parse_gemma_tool_call_body(&body) {
+                            out.tool_calls.push(tc);
+                        } else {
+                            out.content.push_str(&body);
+                        }
+                        self.mode = ParserMode::Normal;
+                        continue;
+                    }
+                    if flush_all {
+                        self.tool_buf.push_str(&self.buf);
+                        self.buf.clear();
+                        break;
+                    }
+                    let keep = longest_partial_suffix(&self.buf, close_tags);
+                    let emit_len = self.buf.len().saturating_sub(keep);
+                    if emit_len > 0 {
+                        self.tool_buf.push_str(&self.buf[..emit_len]);
+                        self.buf.drain(..emit_len);
+                    }
+                    break;
+                }
             }
         }
     }
@@ -340,10 +426,15 @@ impl ReasoningToolParser {
                 return None;
             }
             let after_fn = &rest[gt + 1..];
-            let inner = after_fn
-                .split("</function>")
-                .next()
-                .unwrap_or(after_fn);
+            let inner = match after_fn.rfind("</function>") {
+                Some(idx) => &after_fn[..idx],
+                None => after_fn,
+            };
+            let fn_schema_props = self
+                .tool_schemas
+                .get(&fn_name)
+                .and_then(|s| s.get("properties"))
+                .and_then(Value::as_object);
             let mut map = serde_json::Map::new();
             let mut cursor = inner;
             while let Some(p_start) = cursor.find("<parameter=") {
@@ -353,14 +444,57 @@ impl ReasoningToolParser {
                 };
                 let p_name = p_rest[..p_gt].trim().to_string();
                 let val_start = &p_rest[p_gt + 1..];
-                let (raw_val, next_cursor) = if let Some(p_end) = val_start.find("</parameter>") {
-                    (&val_start[..p_end], &val_start[p_end + "</parameter>".len()..])
+                let close_tag = "</parameter>";
+                let mut found_end: Option<usize> = None;
+                let mut search_from = 0usize;
+                while let Some(rel) = val_start[search_from..].find(close_tag) {
+                    let pos = search_from + rel;
+                    let after = val_start[pos + close_tag.len()..].trim_start();
+                    if after.is_empty() || after.starts_with("<parameter=") {
+                        found_end = Some(pos);
+                        break;
+                    }
+                    search_from = pos + close_tag.len();
+                }
+                if found_end.is_none() {
+                    found_end = val_start.rfind(close_tag);
+                }
+                let (raw_val, next_cursor) = if let Some(p_end) = found_end {
+                    (&val_start[..p_end], &val_start[p_end + close_tag.len()..])
                 } else {
                     (val_start, "")
                 };
-                let trimmed = raw_val.trim();
-                let parsed_val = serde_json::from_str::<Value>(trimmed)
-                    .unwrap_or_else(|_| Value::String(trimmed.to_string()));
+                let stripped = raw_val
+                    .strip_prefix("\r\n")
+                    .or_else(|| raw_val.strip_prefix('\n'))
+                    .unwrap_or(raw_val);
+                let stripped = stripped
+                    .strip_suffix("\r\n")
+                    .or_else(|| stripped.strip_suffix('\n'))
+                    .unwrap_or(stripped);
+                let schema_type = fn_schema_props
+                    .and_then(|props| props.get(&p_name))
+                    .and_then(|p| p.get("type"))
+                    .and_then(Value::as_str);
+                let parsed_val = match schema_type {
+                    Some("string") => Value::String(stripped.to_string()),
+                    Some("integer") | Some("number") | Some("boolean") | Some("array") | Some("object") => {
+                        serde_json::from_str::<Value>(stripped.trim())
+                            .unwrap_or_else(|_| Value::String(stripped.to_string()))
+                    }
+                    _ => {
+                        let t = stripped.trim();
+                        let leading_zero_num = t.len() > 1
+                            && t.starts_with('0')
+                            && t.as_bytes()[1].is_ascii_digit();
+                        if leading_zero_num {
+                            Value::String(stripped.to_string())
+                        } else {
+                            serde_json::from_str::<Value>(t)
+                                .unwrap_or_else(|_| Value::String(stripped.to_string()))
+                        }
+                    }
+                };
                 map.insert(p_name, parsed_val);
                 cursor = next_cursor;
             }
@@ -368,6 +502,72 @@ impl ReasoningToolParser {
             return Some(self.next_tool_call_value(fn_name, args_json));
         }
         None
+    }
+
+    /// Parse Gemma 4 native `call:fn_name{key:<|"|>val<|"|>,num:42}` body.
+    fn parse_gemma_tool_call_body(&mut self, raw: &str) -> Option<Value> {
+        let s = raw.trim();
+        let rest = s.strip_prefix("call:")?;
+        let brace = rest.find('{')?;
+        let fn_name = rest[..brace].trim().to_string();
+        if fn_name.is_empty() {
+            return None;
+        }
+        let inner = rest[brace + 1..].strip_suffix('}')?.trim();
+        let mut json_buf = String::with_capacity(inner.len() + 16);
+        json_buf.push('{');
+        let bytes = inner.as_bytes();
+        let mut i = 0usize;
+        let mut expect_key = true;
+        while i < bytes.len() {
+            if inner[i..].starts_with("<|\"|>") {
+                i += 5;
+                let end = inner[i..].find("<|\"|>").map(|p| i + p).unwrap_or(bytes.len());
+                let lit = &inner[i..end];
+                if let Ok(esc) = serde_json::to_string(lit) {
+                    json_buf.push_str(&esc);
+                }
+                i = (end + 5).min(bytes.len());
+                expect_key = false;
+                continue;
+            }
+            let ch = inner[i..].chars().next().unwrap();
+            if expect_key && (ch.is_ascii_alphabetic() || ch == '_') {
+                let start = i;
+                while i < bytes.len() {
+                    let c = bytes[i] as char;
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let ident = &inner[start..i];
+                if inner[i..].trim_start().starts_with(':') {
+                    json_buf.push('"');
+                    json_buf.push_str(ident);
+                    json_buf.push('"');
+                    expect_key = false;
+                    continue;
+                } else {
+                    json_buf.push_str(ident);
+                    continue;
+                }
+            }
+            if ch == ',' || ch == '{' {
+                expect_key = true;
+            } else if ch == ':' {
+                expect_key = false;
+            }
+            json_buf.push(ch);
+            i += ch.len_utf8();
+        }
+        json_buf.push('}');
+        let args_str = match serde_json::from_str::<Value>(&json_buf) {
+            Ok(v) => serde_json::to_string(&v).unwrap_or_else(|_| "{}".into()),
+            Err(_) => "{}".to_string(),
+        };
+        Some(self.next_tool_call_value(fn_name, args_str))
     }
 
     /// Extract fenced ```json {"name": ..., "arguments": ...} ``` or standalone JSON tool calls.

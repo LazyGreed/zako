@@ -154,6 +154,14 @@ impl ClusterNode {
             .unwrap_or(false)
     }
 
+    pub fn model_supports_audio(&self, model: &str) -> bool {
+        self.canonical_model_id(model)
+            .and_then(|id| self.model_metadata.get(id))
+            .and_then(|meta| meta.get("supports_audio"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     pub fn model_max_seq(&self, model: &str) -> Option<u64> {
         self.canonical_model_id(model)
             .and_then(|id| self.model_metadata.get(id))
@@ -1036,9 +1044,11 @@ impl ClusterState {
             false,
             min_context_tokens,
             require_vision,
+            false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select_snapshot(
         &self,
         inner: &ClusterInner,
@@ -1048,6 +1058,7 @@ impl ClusterState {
         ordinary_only: bool,
         min_context_tokens: u64,
         require_vision: bool,
+        require_audio: bool,
     ) -> Option<ClusterNode> {
         let requested = model.unwrap_or("").trim();
         let canonical = self.serial_id(inner, requested);
@@ -1093,6 +1104,7 @@ impl ClusterState {
             .filter(|n| n.routable_with_leases(inner.serial.count(&n.base_url)))
             .filter(|n| model_str.is_empty() || n.supports_model(model_str))
             .filter(|n| !require_vision || model_str.is_empty() || n.model_supports_vision(model_str))
+            .filter(|n| !require_audio || model_str.is_empty() || n.model_supports_audio(model_str))
             .filter(|n| if serial {
                 !n.models.is_empty() && inner.serial.available(n, model_str) && n.advertises(model_str, requested)
             } else {
@@ -1138,8 +1150,12 @@ impl ClusterState {
                 .filter(|n| n.allows_dispatch(inner.serial.count(&n.base_url)))
                 .filter(|n| !exclude.iter().any(|e| e == &n.name))
                 .filter(|n| !require_vision || model_str.is_empty() || n.model_supports_vision(model_str))
+                .filter(|n| !require_audio || model_str.is_empty() || n.model_supports_audio(model_str))
                 .filter(|n| ordinary_target(n))
                 .collect();
+            if !model_str.is_empty() && fallback.iter().any(|n| n.supports_model(model_str)) {
+                fallback.retain(|n| n.supports_model(model_str));
+            }
             filter_by_context(&mut fallback);
             if fallback.iter().any(|n| free_slots(n) > 0) {
                 fallback.retain(|n| free_slots(n) > 0);

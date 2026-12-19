@@ -618,16 +618,18 @@ int main(int argc, char** argv) {
             for (uint32_t id : areq.stop_ids) req_stops.push_back(static_cast<int64_t>(id));
 
             Qwen4IQEngine::SamplingParams sp = cli_sp;
-            sp.temperature           = std::max(0.0f, areq.hdr.temperature);
-            sp.think_temperature     = std::isnan(areq.hdr.think_temperature) ? -1.0f : areq.hdr.think_temperature;
-            sp.top_p                 = areq.hdr.top_p;
-            sp.top_k                 = static_cast<int>(areq.hdr.top_k);
-            sp.min_p                 = std::max(0.0f, std::min(1.0f, areq.hdr.min_p));
-            sp.presence_penalty      = areq.hdr.presence_penalty;
-            sp.frequency_penalty     = areq.hdr.frequency_penalty;
-            sp.repetition_penalty    = areq.hdr.repetition_penalty;
+            sp.temperature           = zako_ipc::sanitize_f32(areq.hdr.temperature, cli_sp.temperature, 0.0f, 100.0f);
+            sp.think_temperature     = std::isfinite(areq.hdr.think_temperature)
+                ? (areq.hdr.think_temperature < 0.0f ? -1.0f : std::min(areq.hdr.think_temperature, 100.0f))
+                : -1.0f;
+            sp.top_p                 = zako_ipc::sanitize_f32(areq.hdr.top_p, cli_sp.top_p, 0.0f, 1.0f);
+            sp.top_k                 = zako_ipc::clamp_u32_to_i32(areq.hdr.top_k);
+            sp.min_p                 = zako_ipc::sanitize_f32(areq.hdr.min_p, cli_sp.min_p, 0.0f, 1.0f);
+            sp.presence_penalty      = zako_ipc::sanitize_f32(areq.hdr.presence_penalty, 0.0f, -10.0f, 10.0f);
+            sp.frequency_penalty     = zako_ipc::sanitize_f32(areq.hdr.frequency_penalty, 0.0f, -10.0f, 10.0f);
+            sp.repetition_penalty    = zako_ipc::sanitize_f32(areq.hdr.repetition_penalty, 1.0f, 0.1f, 10.0f);
             sp.seed                  = areq.hdr.seed;
-            sp.thinking_token_budget = static_cast<int>(areq.hdr.think_budget);
+            sp.thinking_token_budget = zako_ipc::clamp_u32_to_i32(areq.hdr.think_budget);
             sp.start_in_think        = (hdr.flags & zako_ipc::FLAG_IN_THINK) ? 1 : -1;
 
             std::string eff_mode = mode;
@@ -925,18 +927,20 @@ int main(int argc, char** argv) {
                 r.vis_shm = req.vis_shm;
                 r.stops.assign(req.stop_ids.begin(), req.stop_ids.end());
                 const auto& h = req.hdr;
-                r.sp.temperature = std::max(0.0f, h.temperature);
-                r.sp.think_temperature = h.think_temperature;
-                r.sp.top_p = h.top_p;
-                r.sp.top_k = static_cast<int>(h.top_k);
-                r.sp.min_p = std::clamp(h.min_p, 0.0f, 1.0f);
-                r.sp.presence_penalty = h.presence_penalty;
-                r.sp.frequency_penalty = h.frequency_penalty;
-                r.sp.repetition_penalty = h.repetition_penalty;
+                r.sp.temperature = zako_ipc::sanitize_f32(h.temperature, r.sp.temperature, 0.0f, 100.0f);
+                r.sp.think_temperature = std::isfinite(h.think_temperature)
+                    ? (h.think_temperature < 0.0f ? -1.0f : std::min(h.think_temperature, 100.0f))
+                    : -1.0f;
+                r.sp.top_p = zako_ipc::sanitize_f32(h.top_p, r.sp.top_p, 0.0f, 1.0f);
+                r.sp.top_k = zako_ipc::clamp_u32_to_i32(h.top_k);
+                r.sp.min_p = zako_ipc::sanitize_f32(h.min_p, r.sp.min_p, 0.0f, 1.0f);
+                r.sp.presence_penalty = zako_ipc::sanitize_f32(h.presence_penalty, 0.0f, -10.0f, 10.0f);
+                r.sp.frequency_penalty = zako_ipc::sanitize_f32(h.frequency_penalty, 0.0f, -10.0f, 10.0f);
+                r.sp.repetition_penalty = zako_ipc::sanitize_f32(h.repetition_penalty, 1.0f, 0.1f, 10.0f);
                 r.sp.seed = h.seed;
-                r.think_budget = static_cast<int>(h.think_budget);
+                r.think_budget = zako_ipc::clamp_u32_to_i32(h.think_budget);
                 r.start_in_think = (flags & zako_ipc::FLAG_IN_THINK) ? 1 : -1;
-                enqueue(std::move(r), static_cast<int>(h.max_new));
+                enqueue(std::move(r), std::max(1, zako_ipc::clamp_u32_to_i32(h.max_new)));
             };
             if (ipc_mux) {
                 fprintf(stderr, "[zako-core] ZKIP v1 mux UDS listening: %s (max_slots=%d, max_ctx=%d)\n",

@@ -199,6 +199,7 @@ struct PoolInner {
     aliases: HashMap<String, String>,
     factory: Arc<dyn EngineFactory>,
     evictions: u64,
+    queued_requests: usize,
 }
 
 impl PoolInner {
@@ -352,6 +353,7 @@ impl ModelPool {
                 aliases,
                 factory,
                 evictions: 0,
+                queued_requests: 0,
             })),
         }
     }
@@ -408,7 +410,7 @@ impl ModelPool {
             free_slots,
             max_slots: max_slots_total,
             active_requests: active_total,
-            queued_requests: 0,
+            queued_requests: guard.queued_requests,
             memory_used_gib,
             memory_budget_gib: guard.memory_budget_gib,
             evictions: guard.evictions,
@@ -598,6 +600,7 @@ impl ModelPool {
                     // Singleflight: await the broadcast outcome of the in-flight load so
                     // concurrent waiters receive errors immediately instead of retrying back-to-back.
                     if let Some(mut rx) = load_result_rx {
+                        guard.queued_requests += 1;
                         drop(guard);
                         let outcome = loop {
                             if let Some(res) = rx.borrow().clone() {
@@ -607,6 +610,10 @@ impl ModelPool {
                                 break None;
                             }
                         };
+                        {
+                            let mut g = self.inner.lock().await;
+                            g.queued_requests = g.queued_requests.saturating_sub(1);
+                        }
                         match outcome {
                             Some(Ok(())) => continue,
                             Some(Err(msg)) => return Err(WorkerError::Internal(msg)),
