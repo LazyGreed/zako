@@ -166,7 +166,7 @@ impl WorkerPool {
     }
 }
 
-/// Fast, zero-tokenizer heuristic to estimate prompt token count for P/D routing (>= 8K-16K).
+/// Fast, zero-tokenizer heuristic to estimate prompt token count for P/D and context routing.
 pub fn estimate_prompt_tokens_from_json(body: &[u8]) -> usize {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
         return body.len() / 4;
@@ -184,6 +184,19 @@ pub fn estimate_prompt_tokens_from_json(body: &[u8]) -> usize {
                         }
                     }
                 }
+            }
+            if let Some(rc) = msg.get("reasoning_content").and_then(|v| v.as_str()) {
+                chars += rc.len();
+            }
+            if let Some(tc) = msg.get("tool_calls") {
+                if let Ok(s) = serde_json::to_string(tc) {
+                    chars += s.len();
+                }
+            }
+        }
+        if let Some(tools) = val.get("tools") {
+            if let Ok(s) = serde_json::to_string(tools) {
+                chars += s.len();
             }
         }
     } else if let Some(prompt) = val.get("prompt").and_then(|p| p.as_str()) {

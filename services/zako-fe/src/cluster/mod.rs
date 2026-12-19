@@ -146,6 +146,17 @@ impl ClusterNode {
             .map(str::to_ascii_lowercase)
     }
 
+    pub fn model_max_seq(&self, model: &str) -> Option<u64> {
+        self.canonical_model_id(model)
+            .and_then(|id| self.model_metadata.get(id))
+            .and_then(|meta| {
+                meta.get("context_window")
+                    .or_else(|| meta.get("max_seq"))
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v > 0)
+            })
+    }
+
     pub fn model_max_slots(&self, model: &str) -> usize {
         let model_slots = self
             .canonical_model_id(model)
@@ -986,8 +997,19 @@ impl ClusterState {
         group_hint: Option<&str>,
         exclude: &[String],
     ) -> Option<ClusterNode> {
+        self.select_node_for_context(model, group_hint, exclude, 0)
+    }
+
+    /// Select best node for `model` whose advertised `max_seq`/`context_window` fits `min_context_tokens`.
+    pub fn select_node_for_context(
+        &self,
+        model: Option<&str>,
+        group_hint: Option<&str>,
+        exclude: &[String],
+        min_context_tokens: u64,
+    ) -> Option<ClusterNode> {
         let inner = self.inner.read().ok()?;
-        self.select_snapshot(&inner, model, group_hint, exclude, false)
+        self.select_snapshot(&inner, model, group_hint, exclude, false, min_context_tokens)
     }
 
     fn select_snapshot(
@@ -997,6 +1019,7 @@ impl ClusterState {
         group_hint: Option<&str>,
         exclude: &[String],
         ordinary_only: bool,
+        min_context_tokens: u64,
     ) -> Option<ClusterNode> {
         let requested = model.unwrap_or("").trim();
         let canonical = self.serial_id(inner, requested);
@@ -1048,6 +1071,22 @@ impl ClusterState {
             })
             .collect();
 
+        let filter_by_context = |pool: &mut Vec<&ClusterNode>| {
+            if min_context_tokens == 0 || pool.len() <= 1 || model_str.is_empty() {
+                return;
+            }
+            let fits = |n: &&ClusterNode| {
+                n.model_max_seq(model_str)
+                    .map_or(true, |ctx| min_context_tokens < ctx)
+            };
+            if pool.iter().any(fits) {
+                pool.retain(fits);
+            } else if let Some(max_ctx) = pool.iter().filter_map(|n| n.model_max_seq(model_str)).max() {
+                pool.retain(|n| n.model_max_seq(model_str).map_or(true, |ctx| ctx >= max_ctx));
+            }
+        };
+        filter_by_context(&mut candidates);
+
         let gw_in_flight = |n: &ClusterNode| -> usize {
             n.normalized_model_key(model_str)
                 .map_or(0, |key| inner.serial.model_in_flight(&n.base_url, &key))
@@ -1071,6 +1110,7 @@ impl ClusterState {
                 .filter(|n| !exclude.iter().any(|e| e == &n.name))
                 .filter(|n| ordinary_target(n))
                 .collect();
+            filter_by_context(&mut fallback);
             if fallback.iter().any(|n| free_slots(n) > 0) {
                 fallback.retain(|n| free_slots(n) > 0);
             }
@@ -1774,5 +1814,48 @@ mod tests {
             .unwrap();
         assert_eq!(q3.name, "node-big");
         drop((l1, l2, ql1, ql2, ql3));
+    }
+
+    #[test]
+    fn select_node_for_context_prefers_larger_max_seq_node() {
+        let model = "qwen4-35b-a3b";
+        let cluster = ClusterState::with_serial_models("");
+        cluster.apply_heartbeat(
+            "node-small",
+            &json!({
+                "url": "http://node-small.local:8989",
+                "ready": true,
+                "max_slots": 8,
+                "free_slots": 8,
+                "models": [model],
+                "model_metadata": [{"id": model, "max_slots": 8, "max_seq": 27376, "context_window": 27376}]
+            }),
+            1.0,
+        );
+        cluster.apply_heartbeat(
+            "node-big",
+            &json!({
+                "url": "http://node-big.local:8989",
+                "ready": true,
+                "max_slots": 32,
+                "free_slots": 32,
+                "models": [model],
+                "model_metadata": [{"id": model, "max_slots": 32, "max_seq": 131072, "context_window": 131072}]
+            }),
+            1.0,
+        );
+
+        // Prompt > 27,376 tokens must never select node-small.
+        for _ in 0..8 {
+            let picked = cluster
+                .select_node_for_context(Some(model), None, &[], 35_000)
+                .unwrap();
+            assert_eq!(picked.name, "node-big");
+        }
+        // Prompt exceeding all nodes still routes to the largest-context node.
+        let overflow = cluster
+            .select_node_for_context(Some(model), None, &[], 200_000)
+            .unwrap();
+        assert_eq!(overflow.name, "node-big");
     }
 }

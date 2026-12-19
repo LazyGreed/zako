@@ -609,14 +609,17 @@ pub async fn handle_inference(
     let mut exclude = Vec::new();
     let max_attempts = state.cluster.list_nodes().len().max(1);
     let mut last_err = String::new();
+    let mut min_ctx_tokens = est_tokens;
+    let mut last_ctx_err: Option<(StatusCode, Bytes)> = None;
 
-    for _ in 0..max_attempts {
-        let (node, mut lease) = match state.cluster.reserve(
+    for attempt in 0..max_attempts {
+        let (node, mut lease) = match state.cluster.reserve_for_context(
             model_ref,
             group_hint,
             &exclude,
             ctx.as_ref().map(|c| (c.user_id.as_str(), c.eff_max_concurrent)),
             &forward_bytes,
+            min_ctx_tokens,
         ).await {
             Ok(pair) => pair,
             Err(DispatchError::Unavailable)
@@ -669,6 +672,19 @@ pub async fn handle_inference(
                     .unwrap_or(false);
 
                 if !status.is_success() {
+                    let body = upstream_resp
+                        .into_body()
+                        .collect()
+                        .await
+                        .map(|b| b.to_bytes())
+                        .unwrap_or_default();
+                    if is_context_length_exceeded(status, &body) && attempt + 1 < max_attempts {
+                        if let Some(node_ctx) = node.model_max_seq(model_ref) {
+                            min_ctx_tokens = min_ctx_tokens.max(node_ctx.saturating_add(1));
+                        }
+                        last_ctx_err = Some((status, body));
+                        continue;
+                    }
                     if let (Some(buf), Some(c)) = (&state.usage_buffer, &ctx) {
                         buf.record(UsageEvent {
                             user_id: c.user_id.clone(),
@@ -681,12 +697,6 @@ pub async fn handle_inference(
                             timestamp: unix_now_f64(),
                         });
                     }
-                    let body = upstream_resp
-                        .into_body()
-                        .collect()
-                        .await
-                        .map(|b| b.to_bytes())
-                        .unwrap_or_default();
                     return Response::builder()
                         .status(status)
                         .header(CONTENT_TYPE, "application/json")
@@ -813,10 +823,37 @@ pub async fn handle_inference(
         }
     }
 
+    if let Some((status, body)) = last_ctx_err {
+        if let (Some(buf), Some(c)) = (&state.usage_buffer, &ctx) {
+            buf.record(UsageEvent {
+                user_id: c.user_id.clone(),
+                key_id: if c.key_id.is_empty() { None } else { Some(c.key_id.clone()) },
+                model: model_ref.to_string(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                error: true,
+                latency_ms: 0.0,
+                timestamp: unix_now_f64(),
+            });
+        }
+        return Response::builder()
+            .status(status)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(body).map_err(|n| match n {}).boxed())
+            .expect("valid context error response");
+    }
+
     json_response(
         StatusCode::BAD_GATEWAY,
         json!({"error": {"message": format!("all upstream nodes failed: {last_err}")}}).to_string(),
     )
+}
+
+fn is_context_length_exceeded(status: StatusCode, body: &[u8]) -> bool {
+    status == StatusCode::BAD_REQUEST
+        && std::str::from_utf8(body)
+            .map(|s| s.to_ascii_lowercase().contains("context_length_exceeded"))
+            .unwrap_or(false)
 }
 
 /// Handle `POST /v1/audio/transcriptions` (validates multipart/WAV then forwards upstream).
@@ -1678,5 +1715,29 @@ mod tests {
         let (h3, b3) = build_req("whisper-allowed");
         let resp3 = handle_audio_transcription(Arc::clone(&state), h3, b3).await;
         assert_eq!(resp3.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn context_length_exceeded_detector_and_tool_token_estimation() {
+        assert!(is_context_length_exceeded(
+            StatusCode::BAD_REQUEST,
+            br#"{"error":{"message":"context_length_exceeded","code":"context_length_exceeded"}}"#
+        ));
+        assert!(!is_context_length_exceeded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            br#"{"error":{"message":"context_length_exceeded"}}"#
+        ));
+        assert!(!is_context_length_exceeded(
+            StatusCode::BAD_REQUEST,
+            br#"{"error":{"message":"invalid JSON"}}"#
+        ));
+        let payload = serde_json::to_vec(&json!({
+            "messages": [
+                {"role": "assistant", "content": "ok", "reasoning_content": "a".repeat(4000)}
+            ],
+            "tools": [{"type": "function", "function": {"name": "bash", "description": "b".repeat(4000)}}]
+        }))
+        .unwrap();
+        assert!(crate::router::estimate_prompt_tokens_from_json(&payload) >= 2000);
     }
 }

@@ -491,11 +491,24 @@ impl ClusterState {
         identity: Option<(&str, i64)>,
         body: &[u8],
     ) -> Result<(ClusterNode, NodeLease), DispatchError> {
+        self.reserve_for_context(model, group, exclude, identity, body, 0)
+            .await
+    }
+
+    pub(crate) async fn reserve_for_context(
+        &self,
+        model: &str,
+        group: Option<&str>,
+        exclude: &[String],
+        identity: Option<(&str, i64)>,
+        body: &[u8],
+        min_context_tokens: u64,
+    ) -> Result<(ClusterNode, NodeLease), DispatchError> {
         let model = model.trim();
         let Some(canonical) = self.serial_model(model) else {
             let mut inner = self.update().map_err(|_| DispatchError::Unavailable)?;
             let node = self
-                .select_snapshot(&inner, Some(model), group, exclude, true)
+                .select_snapshot(&inner, Some(model), group, exclude, true, min_context_tokens)
                 .ok_or(DispatchError::Unavailable)?;
             let model_key = node.normalized_model_key(model);
             *inner
