@@ -2655,6 +2655,14 @@ __global__ void qwen4_moe_reduce_hc_combine_bf16_sm120_kernel(
 // - Exact FP32 online softmax -> 0-DIFF greedy parity!
 // ============================================================================
 static constexpr int QSA_SPLITS = 16;
+static inline int qsa_choose_splits(int pos_est, int nq) {
+    if (nq >= 8) return (pos_est <= 1024) ? 2 : 4;
+    if (nq >= 2) return (pos_est <= 512) ? 2 : ((pos_est <= 2048) ? 4 : 8);
+    if (pos_est <= 256) return 2;
+    if (pos_est <= 1024) return 4;
+    if (pos_est <= 2048) return 8;
+    return QSA_SPLITS;
+}
 
 template <bool FP4_KV = false>
 __global__ void qwen4_qsa_attend_gqa8_splitk_kernel(
@@ -2674,7 +2682,7 @@ __global__ void qwen4_qsa_attend_gqa8_splitk_kernel(
     float* __restrict__ part_m,                // [T, 16, QSA_SPLITS]
     float* __restrict__ part_l,                // [T, 16, QSA_SPLITS]
     float* __restrict__ part_o,                // [T, 16, QSA_SPLITS, 256]
-    int T, int vram_cap, int uva_cap
+    int T, int vram_cap, int uva_cap, int n_splits = QSA_SPLITS
 ) {
     // Grid: (2 kv_heads, QSA_SPLITS, T), Block: 128 threads = 8 half-warps (16 lanes each)
     // Wait: 16 lanes x 16 elems = 256 dims! Each half-warp handles 1 of the 8 Q heads?
@@ -2702,7 +2710,7 @@ __global__ void qwen4_qsa_attend_gqa8_splitk_kernel(
     int n_tail = (pos + 1) - tail_start;
     int total_kv = n_grp * 4 + n_tail;
 
-    int per = (total_kv + QSA_SPLITS - 1) / QSA_SPLITS;
+    int per = (total_kv + n_splits - 1) / n_splits;
     int idx0 = sp * per;
     int idx1 = min(total_kv, idx0 + per);
 
@@ -2842,7 +2850,7 @@ __global__ void qwen4_qsa_splitk_reduce_kernel(
     const float* __restrict__ part_o,          // [T, 16, QSA_SPLITS, 256]
     const __nv_bfloat16* __restrict__ gate,    // [T, 16, 256]
     __nv_bfloat16* __restrict__ out,           // [T, 16, 256]
-    int T
+    int T, int n_splits = QSA_SPLITS
 ) {
     // Grid: (16, T), Block: 256
     int h = blockIdx.x;
@@ -2851,14 +2859,12 @@ __global__ void qwen4_qsa_splitk_reduce_kernel(
     int64_t base_m = ((int64_t)t * 16 + h) * QSA_SPLITS;
 
     float gm = -1e30f;
-    #pragma unroll
-    for (int sp = 0; sp < QSA_SPLITS; ++sp) {
+    for (int sp = 0; sp < n_splits; ++sp) {
         if (part_l[base_m + sp] > 0.0f) gm = fmaxf(gm, part_m[base_m + sp]);
     }
     float gl = 0.0f;
     float go = 0.0f;
-    #pragma unroll
-    for (int sp = 0; sp < QSA_SPLITS; ++sp) {
+    for (int sp = 0; sp < n_splits; ++sp) {
         float pl = part_l[base_m + sp];
         if (pl > 0.0f) {
             float sc = expf(part_m[base_m + sp] - gm);

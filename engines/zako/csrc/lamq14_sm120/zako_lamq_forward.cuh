@@ -302,21 +302,22 @@
                         }
                         qwen4_qsa_topk512_sm120_kernel<<<1, 256, 0, stream>>>(
                             d_qsa_scores, nullptr, sp_b, d_qsa_top_g, d_qsa_top_c, 1, sc.max_groups);
+                        const int n_sp = qsa_choose_splits(sp_b, 1);
                         if (sc.kv_mode == 3) {
-                            qwen4_qsa_attend_gqa8_splitk_kernel<true><<<dim3(2, QSA_SPLITS, 1), 128, 0, stream>>>(
+                            qwen4_qsa_attend_gqa8_splitk_kernel<true><<<dim3(2, n_sp, 1), 128, 0, stream>>>(
                                 d_q + (size_t)b * 4096, sc.k_q8[fi], sc.k_sc[fi], sc.v_q8[fi], sc.v_sc[fi],
                                 sc.k_q8_uva_dev[fi], sc.k_sc_uva_dev[fi], sc.v_q8_uva_dev[fi], sc.v_sc_uva_dev[fi],
                                 d_qsa_top_g, d_qsa_top_c, nullptr, sp_b,
-                                d_qsa_pm, d_qsa_pl, d_qsa_po, 1, sc.kv_vram_cap, sc.kv_uva_cap);
+                                d_qsa_pm, d_qsa_pl, d_qsa_po, 1, sc.kv_vram_cap, sc.kv_uva_cap, n_sp);
                         } else {
-                            qwen4_qsa_attend_gqa8_splitk_kernel<false><<<dim3(2, QSA_SPLITS, 1), 128, 0, stream>>>(
+                            qwen4_qsa_attend_gqa8_splitk_kernel<false><<<dim3(2, n_sp, 1), 128, 0, stream>>>(
                                 d_q + (size_t)b * 4096, sc.k_q8[fi], sc.k_sc[fi], sc.v_q8[fi], sc.v_sc[fi],
                                 sc.k_q8_uva_dev[fi], sc.k_sc_uva_dev[fi], sc.v_q8_uva_dev[fi], sc.v_sc_uva_dev[fi],
                                 d_qsa_top_g, d_qsa_top_c, nullptr, sp_b,
-                                d_qsa_pm, d_qsa_pl, d_qsa_po, 1, sc.kv_vram_cap, sc.kv_uva_cap);
+                                d_qsa_pm, d_qsa_pl, d_qsa_po, 1, sc.kv_vram_cap, sc.kv_uva_cap, n_sp);
                         }
                         qwen4_qsa_splitk_reduce_kernel<<<dim3(16, 1), 256, 0, stream>>>(
-                            d_qsa_pm, d_qsa_pl, d_qsa_po, d_gate + (size_t)b * 4096, d_bf16_d + (size_t)b * 4096, 1);
+                            d_qsa_pm, d_qsa_pl, d_qsa_po, d_gate + (size_t)b * 4096, d_bf16_d + (size_t)b * 4096, 1, n_sp);
                     }
                 } else if (T == 1 && can_run_t1_on_stream2(L.k_proj) && can_run_t1_on_stream2(L.v_proj)) {
                     // Dual-stream FA: overlap k_proj + v_proj + idx_qk on stream2 behind q_proj + q_norm_rope on stream!
@@ -514,23 +515,24 @@
                         for (int q0 = 0; q0 < nt; q0 += 16) {
                             int nq = std::min(16, nt - q0);
                             int gq = qt0 + q0;
+                            const int n_sp = qsa_choose_splits(start_pos + gq + nq, nq);
                             if (cache.kv_mode == 3) {
-                                qwen4_qsa_attend_gqa8_splitk_kernel<true><<<dim3(2, QSA_SPLITS, nq), 128, 0, stream>>>(
+                                qwen4_qsa_attend_gqa8_splitk_kernel<true><<<dim3(2, n_sp, nq), 128, 0, stream>>>(
                                     d_q + (size_t)gq * 4096, k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
                                     k_q8_u, k_sc_u, v_q8_u, v_sc_u,
                                     d_qsa_top_g + (size_t)q0 * 512, d_qsa_top_c + q0,
                                     (pos_dev ? (pos_dev + gq) : nullptr), start_pos + gq,
-                                    d_qsa_pm, d_qsa_pl, d_qsa_po, nq, cache.kv_vram_cap, cache.kv_uva_cap);
+                                    d_qsa_pm, d_qsa_pl, d_qsa_po, nq, cache.kv_vram_cap, cache.kv_uva_cap, n_sp);
                             } else {
-                                qwen4_qsa_attend_gqa8_splitk_kernel<false><<<dim3(2, QSA_SPLITS, nq), 128, 0, stream>>>(
+                                qwen4_qsa_attend_gqa8_splitk_kernel<false><<<dim3(2, n_sp, nq), 128, 0, stream>>>(
                                     d_q + (size_t)gq * 4096, k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
                                     k_q8_u, k_sc_u, v_q8_u, v_sc_u,
                                     d_qsa_top_g + (size_t)q0 * 512, d_qsa_top_c + q0,
                                     (pos_dev ? (pos_dev + gq) : nullptr), start_pos + gq,
-                                    d_qsa_pm, d_qsa_pl, d_qsa_po, nq, cache.kv_vram_cap, cache.kv_uva_cap);
+                                    d_qsa_pm, d_qsa_pl, d_qsa_po, nq, cache.kv_vram_cap, cache.kv_uva_cap, n_sp);
                             }
                             qwen4_qsa_splitk_reduce_kernel<<<dim3(16, nq), 256, 0, stream>>>(
-                                d_qsa_pm, d_qsa_pl, d_qsa_po, d_gate + (size_t)gq * 4096, d_bf16_d + (size_t)gq * 4096, nq);
+                                d_qsa_pm, d_qsa_pl, d_qsa_po, d_gate + (size_t)gq * 4096, d_bf16_d + (size_t)gq * 4096, nq, n_sp);
                         }
                     }
                 }
@@ -1081,7 +1083,7 @@
         if (is_verify || is_batch_decode) {
             ps_cur = prof_begin(PC_LM);
             run_hc(final_mixer, d_h, d_h_in, nullptr, T);
-            static int lm_tc_min_t = std::getenv("ZAKO_TC_LM") ? std::atoi(std::getenv("ZAKO_TC_LM")) : 32;
+            static int lm_tc_min_t = std::getenv("ZAKO_TC_LM") ? std::atoi(std::getenv("ZAKO_TC_LM")) : 8;
             static int lm_tc_samp_min_t = std::getenv("ZAKO_TC_LM") ? std::atoi(std::getenv("ZAKO_TC_LM")) : 4;
             if (!apx_force_w4 && need_logits == 0 && T >= lm_tc_min_t) {
                 run_lm_head_argmax_tc(d_h_in, d_out_tok, T);

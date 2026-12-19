@@ -1347,29 +1347,40 @@ inline void launch_decode_batch_slots_kernels(
         launch_rmsnorm(eng.d_h, dl.input_layernorm, eng.d_h_norm, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
 
         // 2) Q, K, V projections (1x weight read across all B slots via gemm_f8_batch_kernel<8>)
+        const bool fuse_fp8_kv = (!is_turbo_kv(eng.kv_format) && eng.use_fp8_kv && dl.head_dim <= 512);
         eng.gemm_f8_dispatch(eng.d_h_norm, dl.q_proj, eng.d_q, B, false);
         eng.gemm_f8_dispatch(eng.d_h_norm, dl.k_proj, eng.d_k, B, true);
         if (dl.v_proj.weight != nullptr) {
             eng.gemm_f8_dispatch(eng.d_h_norm, dl.v_proj, eng.d_v, B, true);
-        } else {
+        } else if (!fuse_fp8_kv) {
             CUDA_CHECK(cudaMemcpyAsync(
                 eng.d_v, eng.d_k, static_cast<size_t>(B) * dl.k_proj.N * sizeof(float),
                 cudaMemcpyDeviceToDevice, eng.stream));
         }
 
-        // 3) Batched per-head Q-norm+RoPE, K-norm+RoPE, V-norm (independent pos[b])
+        // 3) Batched per-head Q-norm+RoPE
         head_rmsnorm_rope_batched_kernel<<<B * n_q_heads, 256, 0, eng.stream>>>(
             eng.d_q, dl.q_norm, ind.d_batch_pos, B, n_q_heads, dl.head_dim, dl.rotary_dim,
             dl.rope_theta, eng.cfg.rms_norm_eps);
-        head_rmsnorm_rope_batched_kernel<<<B * dl.n_kv_heads, 256, 0, eng.stream>>>(
-            eng.d_k, dl.k_norm, ind.d_batch_pos, B, dl.n_kv_heads, dl.head_dim, dl.rotary_dim,
-            dl.rope_theta, eng.cfg.rms_norm_eps);
-        head_rmsnorm_rope_batched_kernel<<<B * dl.n_kv_heads, 256, 0, eng.stream>>>(
-            eng.d_v, nullptr, ind.d_batch_pos, B, dl.n_kv_heads, dl.head_dim, 0,
-            dl.rope_theta, eng.cfg.rms_norm_eps);
 
-        // 4) Batched KV write across B independent (slot_b, pos_b)
-        {
+        // 4) Batched K/V norm+RoPE + KV write across B independent (slot_b, pos_b)
+        if (fuse_fp8_kv) {
+            const float inv_ks = (dl.k_scale > 0.0f) ? (1.0f / dl.k_scale) : 1.0f;
+            const float inv_vs = (dl.v_scale > 0.0f) ? (1.0f / dl.v_scale) : 1.0f;
+            const float* v_src = (dl.v_proj.weight != nullptr) ? eng.d_v : eng.d_k;
+            kv_norm_rope_write_fp8_batched_kernel<<<B * dl.n_kv_heads, 256, 0, eng.stream>>>(
+                eng.d_k, v_src, dl.k_norm, d_k_slots, d_v_slots, ind.d_batch_pos,
+                B, dl.n_kv_heads, dl.head_dim, dl.rotary_dim,
+                dl.rope_theta, eng.cfg.rms_norm_eps,
+                kv0.cache_cap, kv0.is_sliding, inv_ks, inv_vs,
+                d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+        } else {
+            head_rmsnorm_rope_batched_kernel<<<B * dl.n_kv_heads, 256, 0, eng.stream>>>(
+                eng.d_k, dl.k_norm, ind.d_batch_pos, B, dl.n_kv_heads, dl.head_dim, dl.rotary_dim,
+                dl.rope_theta, eng.cfg.rms_norm_eps);
+            head_rmsnorm_rope_batched_kernel<<<B * dl.n_kv_heads, 256, 0, eng.stream>>>(
+                eng.d_v, nullptr, ind.d_batch_pos, B, dl.n_kv_heads, dl.head_dim, 0,
+                dl.rope_theta, eng.cfg.rms_norm_eps);
             if (is_turbo_kv(eng.kv_format)) {
                 const int w_grid = (B * dl.n_kv_heads + 7) / 8;
                 if (dl.head_dim == 256) {
@@ -1595,13 +1606,13 @@ inline void launch_decode_batch_slots_kernels(
         }
     }
 
-    // 10) Final RMSNorm + Batched LM-head (chunked <= 8; supports hidden=2816 and hidden=3840)
+    // 10) Final RMSNorm + Batched LM-head (B<=8 uses <8>, B=9..16 uses <16> for 1x weight read)
     launch_rmsnorm(eng.d_h, eng.d_final_norm, eng.d_h_norm, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
     {
         constexpr int kWarpsPerBlock = 8;
         const int grid = (eng.cfg.vocab_size + kWarpsPerBlock - 1) / kWarpsPerBlock;
-        for (int b0 = 0; b0 < B; b0 += 8) {
-            const int chunk_b = std::min(8, B - b0);
+        for (int b0 = 0; b0 < B; b0 += 16) {
+            const int chunk_b = std::min(16, B - b0);
             const float* h_ptr = eng.d_h_norm + static_cast<int64_t>(b0) * D;
             float*       l_ptr = out_logits + static_cast<int64_t>(b0) * eng.cfg.vocab_size;
             if (chunk_b == 1) {
@@ -1614,13 +1625,23 @@ inline void launch_decode_batch_slots_kernels(
                         h_ptr, eng.d_embed_tokens, l_ptr,
                         eng.cfg.vocab_size, D, eng.cfg.final_logit_softcapping);
                 }
-            } else {
+            } else if (chunk_b <= 8) {
                 if (eng.use_q4_lmhead) {
                     lm_head_q4_softcap_batch_kernel<8><<<grid, kWarpsPerBlock * 32, 0, eng.stream>>>(
                         h_ptr, eng.d_lm_head_q4, eng.d_lm_head_scale, l_ptr,
                         chunk_b, eng.cfg.vocab_size, D, eng.cfg.final_logit_softcapping);
                 } else {
                     lm_head_bf16_softcap_batch_kernel<8><<<grid, kWarpsPerBlock * 32, 0, eng.stream>>>(
+                        h_ptr, eng.d_embed_tokens, l_ptr,
+                        chunk_b, eng.cfg.vocab_size, D, eng.cfg.final_logit_softcapping);
+                }
+            } else {
+                if (eng.use_q4_lmhead) {
+                    lm_head_q4_softcap_batch_kernel<16><<<grid, kWarpsPerBlock * 32, 0, eng.stream>>>(
+                        h_ptr, eng.d_lm_head_q4, eng.d_lm_head_scale, l_ptr,
+                        chunk_b, eng.cfg.vocab_size, D, eng.cfg.final_logit_softcapping);
+                } else {
+                    lm_head_bf16_softcap_batch_kernel<16><<<grid, kWarpsPerBlock * 32, 0, eng.stream>>>(
                         h_ptr, eng.d_embed_tokens, l_ptr,
                         chunk_b, eng.cfg.vocab_size, D, eng.cfg.final_logit_softcapping);
                 }

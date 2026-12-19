@@ -386,6 +386,129 @@ __global__ void write_kv_cache_bf16_kernel(
     v_cache[dst] = __float2bfloat16(v_in[idx]);
 }
 
+
+// Fused Batched K-norm+RoPE + V-norm + FP8 E4M3 KV Cache Write (eliminates 2 launches + K/V global round-trip per layer)
+__global__ void kv_norm_rope_write_fp8_batched_kernel(
+    const float*          __restrict__ k_in,               // [B, n_kv_heads, head_dim]
+    const float*          __restrict__ v_in,               // [B, n_kv_heads, head_dim] (may alias k_in)
+    const __nv_bfloat16*  __restrict__ k_weight,           // [head_dim] or nullptr
+    void* const*          __restrict__ d_batch_k_sliding,  // [B] per-slot k_cache ptr
+    void* const*          __restrict__ d_batch_v_sliding,  // [B] per-slot v_cache ptr
+    const int32_t*        __restrict__ d_batch_pos,        // [B] per-slot write pos
+    int B, int n_kv_heads, int head_dim, int rotary_dim,
+    float rope_theta, float eps,
+    int cache_cap, bool is_sliding,
+    float inv_k_scale, float inv_v_scale,
+    const int32_t* const* __restrict__ d_batch_page_tables = nullptr,
+    void* const*          __restrict__ d_k_page_ptrs = nullptr,
+    void* const*          __restrict__ d_v_page_ptrs = nullptr)
+{
+    int bh = blockIdx.x;
+    int b  = bh / n_kv_heads;
+    int h  = bh % n_kv_heads;
+    if (b >= B) return;
+
+    const int pos = d_batch_pos[b];
+    const int hd  = n_kv_heads * head_dim;
+    const int64_t in_base = (static_cast<int64_t>(b) * n_kv_heads + h) * head_dim;
+    const float* k_vec = k_in + in_base;
+    const float* v_vec = v_in + in_base;
+
+    __shared__ float sk[512];
+    __shared__ float sv[512];
+    __shared__ float smem[32];
+
+    float k_sq = 0.0f;
+    float v_sq = 0.0f;
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+        float kv = k_vec[i];
+        float vv = v_vec[i];
+        sk[i] = kv;
+        sv[i] = vv;
+        k_sq += kv * kv;
+        v_sq += vv * vv;
+    }
+    k_sq = warp_reduce_sum(k_sq);
+    v_sq = warp_reduce_sum(v_sq);
+
+    int lane   = threadIdx.x & 31;
+    int wid    = threadIdx.x >> 5;
+    int nwarps = (blockDim.x + 31) >> 5;
+    if (lane == 0) {
+        smem[wid]      = k_sq;
+        smem[16 + wid] = v_sq;
+    }
+    __syncthreads();
+
+    float k_tot = (threadIdx.x < nwarps) ? smem[threadIdx.x] : 0.0f;
+    float v_tot = (threadIdx.x < nwarps) ? smem[16 + threadIdx.x] : 0.0f;
+    if (wid == 0) {
+        k_tot = warp_reduce_sum(k_tot);
+        v_tot = warp_reduce_sum(v_tot);
+    }
+    if (threadIdx.x == 0) {
+        smem[0] = rsqrtf(k_tot / static_cast<float>(head_dim) + eps);
+        smem[1] = rsqrtf(v_tot / static_cast<float>(head_dim) + eps);
+    }
+    __syncthreads();
+
+    const float inv_rms_k = smem[0];
+    const float inv_rms_v = smem[1];
+    if (k_weight != nullptr) {
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+            sk[i] = sk[i] * inv_rms_k * __bfloat162float(k_weight[i]);
+            sv[i] = sv[i] * inv_rms_v;
+        }
+    } else {
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+            sk[i] = sk[i] * inv_rms_k;
+            sv[i] = sv[i] * inv_rms_v;
+        }
+    }
+    __syncthreads();
+
+    if (rotary_dim > 0) {
+        const int half_rot  = rotary_dim >> 1;
+        const int half_head = head_dim >> 1;
+        const float fpos    = static_cast<float>(pos);
+        const float denom   = static_cast<float>(head_dim);
+        for (int j = threadIdx.x; j < half_rot; j += blockDim.x) {
+            float freq = powf(rope_theta, -2.0f * static_cast<float>(j) / denom);
+            float c, s;
+            __sincosf(fpos * freq, &s, &c);
+            float x0 = sk[j];
+            float x1 = sk[j + half_head];
+            sk[j]             = x0 * c - x1 * s;
+            sk[j + half_head] = x1 * c + x0 * s;
+        }
+        __syncthreads();
+    }
+
+    uint8_t* k_dst = nullptr;
+    uint8_t* v_dst = nullptr;
+    const int32_t* pt = (!is_sliding && d_batch_page_tables != nullptr) ? d_batch_page_tables[b] : nullptr;
+    if (!is_sliding && pt != nullptr && d_k_page_ptrs != nullptr) {
+        if (pos < 0 || (cache_cap > 0 && pos >= cache_cap)) return;
+        int32_t phys_pg = pt[pos >> kGemma4KvPageShift];
+        if (phys_pg < 0) return;
+        int64_t base = static_cast<int64_t>(pos & kGemma4KvPageMask) * hd + static_cast<int64_t>(h) * head_dim;
+        k_dst = static_cast<uint8_t*>(d_k_page_ptrs[phys_pg]) + base;
+        void* v_pg = (d_v_page_ptrs != nullptr) ? d_v_page_ptrs[phys_pg] : d_k_page_ptrs[phys_pg];
+        v_dst = static_cast<uint8_t*>(v_pg) + base;
+    } else {
+        int slot_pos = is_sliding ? (pos % cache_cap) : pos;
+        if (slot_pos < 0 || slot_pos >= cache_cap) return;
+        int64_t base = static_cast<int64_t>(slot_pos) * hd + static_cast<int64_t>(h) * head_dim;
+        k_dst = static_cast<uint8_t*>(d_batch_k_sliding[b]) + base;
+        v_dst = static_cast<uint8_t*>(d_batch_v_sliding[b]) + base;
+    }
+
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+        k_dst[i] = f32_to_fp8_e4m3(sk[i] * inv_k_scale);
+        v_dst[i] = f32_to_fp8_e4m3(sv[i] * inv_v_scale);
+    }
+}
+
 // Batched KV Cache Write (FP8 E4M3) for B independent (slot_b, pos_b) tokens
 __global__ void write_kv_cache_fp8_batched_kernel(
     const float*          __restrict__ k_in,               // [B, n_kv_heads, head_dim]
