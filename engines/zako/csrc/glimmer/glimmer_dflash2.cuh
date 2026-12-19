@@ -694,7 +694,8 @@ struct DFlash2Assistant {
         const uint8_t* target_emb_w, const uint8_t* target_emb_s, float target_emb_s2,
         const uint8_t* target_lm_w,  const uint8_t* target_lm_s,  float target_lm_s2,
         float target_out_mult, float target_softcap, int vocab_size,
-        float* target_d_logits, cublasHandle_t cublas, BlackwellFp4Lt* fp4_lt, cudaStream_t stream)
+        float* target_d_logits, cublasHandle_t cublas, BlackwellFp4Lt* fp4_lt, cudaStream_t stream,
+        const uint8_t* target_lm_s_swiz = nullptr)
     {
         int32_t h_in[kBlockSize];
         h_in[0] = anchor_tok;
@@ -710,9 +711,9 @@ struct DFlash2Assistant {
         int ctx_start = std::max(0, ctx_end - (kRingCap - kBlockSize));
         float attn_scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
 
-        auto draft_lin = [&](const float* X, const DFlash2Nvfp4& w, float* Y, int M) {
+        auto draft_lin = [&](const float* X, const DFlash2Nvfp4& w, float* Y, int M, bool reuse_x = false) {
             int m_pad = (M + 15) & ~15;
-            if (fp4_lt && fp4_lt->gemm(X, w.w_packed, w.w_scale, w.swizzled, Y, M, m_pad, w.N, w.K, w.scale2, stream)) return;
+            if (fp4_lt && fp4_lt->gemm(X, w.w_packed, w.w_scale, w.swizzled, Y, M, m_pad, w.N, w.K, w.scale2, stream, reuse_x)) return;
             launch_glimmer_gemm_nvfp4_m16(X, w.w_packed, w.w_scale, Y, M, w.N, w.K, w.scale2, stream);
         };
         // 2. 5 DFlash-2 layers
@@ -725,10 +726,10 @@ struct DFlash2Assistant {
             launch_dflash2_grouped_dynamic_conv(
                 d_h_ln, d_conv_k, lw.attn_conv_base, d_h_prep, kBlockSize, kD, kConvGroupSize, 0, stream);
 
-            // Q, K, V
-            draft_lin(d_h_prep, lw.q_proj, d_q, kBlockSize);
-            draft_lin(d_h_prep, lw.k_proj, d_k, kBlockSize);
-            draft_lin(d_h_prep, lw.v_proj, d_v, kBlockSize);
+            // Q, K, V (shared FP4 activation quantization)
+            draft_lin(d_h_prep, lw.q_proj, d_q, kBlockSize, false);
+            draft_lin(d_h_prep, lw.k_proj, d_k, kBlockSize, true);
+            draft_lin(d_h_prep, lw.v_proj, d_v, kBlockSize, true);
 
             launch_dflash2_head_rmsnorm_rope(d_q, lw.q_norm, kBlockSize, kQHeads,  kHeadDim, pos_F, 500000.0f, 1e-5f, stream);
             launch_dflash2_head_rmsnorm_rope(d_k, lw.k_norm, kBlockSize, kKVHeads, kHeadDim, pos_F, 500000.0f, 1e-5f, stream);
@@ -749,9 +750,9 @@ struct DFlash2Assistant {
             launch_dflash2_grouped_dynamic_conv(
                 d_h_ln, d_conv_k, lw.mlp_conv_base, d_h_prep, kBlockSize, kD, kConvGroupSize, 0, stream);
 
-            // SwiGLU MLP + mlp_conv.finish + residual
-            draft_lin(d_h_prep, lw.mlp_gate, d_mlp_gate, kBlockSize);
-            draft_lin(d_h_prep, lw.mlp_up, d_mlp_up, kBlockSize);
+            // SwiGLU MLP + mlp_conv.finish + residual (shared FP4 activation quantization)
+            draft_lin(d_h_prep, lw.mlp_gate, d_mlp_gate, kBlockSize, false);
+            draft_lin(d_h_prep, lw.mlp_up, d_mlp_up, kBlockSize, true);
             launch_glimmer_swiglu(d_mlp_gate, d_mlp_up, d_mlp_gate, static_cast<int64_t>(kBlockSize) * kI, stream);
             draft_lin(d_mlp_gate, lw.mlp_down, d_sub_out, kBlockSize);
             launch_dflash2_grouped_dynamic_conv(
@@ -765,7 +766,9 @@ struct DFlash2Assistant {
         launch_dflash2_rmsnorm(h_pred, final_norm, d_h_ln, n_draft, kD, 1e-5f, stream);
 
         // 4. Unary logits via target lm_head + softcap
-        if (!(fp4_lt && fp4_lt->gemm(d_h_ln, target_lm_w, target_lm_s, false, target_d_logits, n_draft, 16, vocab_size, kD, target_lm_s2, stream))) {
+        const uint8_t* lm_sc = target_lm_s_swiz ? target_lm_s_swiz : target_lm_s;
+        bool lm_swiz = (target_lm_s_swiz != nullptr);
+        if (!(fp4_lt && fp4_lt->gemm(d_h_ln, target_lm_w, lm_sc, lm_swiz, target_d_logits, n_draft, 16, vocab_size, kD, target_lm_s2, stream))) {
             launch_glimmer_gemm_nvfp4_m16(d_h_ln, target_lm_w, target_lm_s, target_d_logits, n_draft, vocab_size, kD, target_lm_s2, stream);
         }
         launch_glimmer_logit_softcap(

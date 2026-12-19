@@ -77,12 +77,13 @@ struct GlimmerConfig {
 };
 
 struct Nvfp4Linear {
-    uint8_t* w_packed = nullptr;
-    uint8_t* w_scale  = nullptr;
-    float    scale2   = 1.0f;
-    int      N        = 0;
-    int      K        = 0;
-    bool     swizzled = false;
+    uint8_t* w_packed     = nullptr;
+    uint8_t* w_scale      = nullptr;
+    uint8_t* w_scale_swiz = nullptr;
+    float    scale2       = 1.0f;
+    int      N            = 0;
+    int      K            = 0;
+    bool     swizzled     = false;
 };
 
 struct GlimmerLayerWeights {
@@ -399,6 +400,12 @@ public:
                 swiz(layers[l].gate_proj); swiz(layers[l].o_proj);
                 swiz(layers[l].mlp_gate); swiz(layers[l].mlp_up); swiz(layers[l].mlp_down);
             }
+            if (((lm_head.K >> 4) & 3) == 0) {
+                size_t n_pad = static_cast<size_t>((lm_head.N + 127) & ~127);
+                size_t k_blk = static_cast<size_t>(lm_head.K >> 4);
+                lm_head.w_scale_swiz = gpu_alloc<uint8_t>(n_pad * k_blk);
+                gemma4::launch_swizzle_nvfp4_scales(lm_head.w_scale, lm_head.w_scale_swiz, lm_head.N, lm_head.K >> 4, stream);
+            }
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
         }
         if (!assistant_path.empty()) {
@@ -417,7 +424,7 @@ public:
     }
 
     // Y[M, N] = X[M, K] @ W[N, K]^T
-    void linear_nvfp4(const float* X, const Nvfp4Linear& W, float* Y, int M) {
+    void linear_nvfp4(const float* X, const Nvfp4Linear& W, float* Y, int M, bool reuse_x = false) {
         if (M == 1) {
             gemma4::launch_gemm_nvfp4(
                 X, W.w_packed, W.w_scale, Y, 1, W.N, W.K,
@@ -426,7 +433,9 @@ public:
         }
         int m_pad = (M + 15) & ~15;
         if (M >= 2 && m_pad <= chunk_cap && fp4_lt.ready) {
-            if (fp4_lt.gemm(X, W.w_packed, W.w_scale, W.swizzled, Y, M, m_pad, W.N, W.K, W.scale2, stream)) {
+            const uint8_t* w_sc = W.w_scale_swiz ? W.w_scale_swiz : W.w_scale;
+            bool w_swiz = (W.w_scale_swiz != nullptr) || W.swizzled;
+            if (fp4_lt.gemm(X, W.w_packed, w_sc, w_swiz, Y, M, m_pad, W.N, W.K, W.scale2, stream, reuse_x)) {
                 return;
             }
         }
@@ -497,10 +506,10 @@ public:
 
             launch_glimmer_centered_rmsnorm(d_hidden, lw.input_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
 
-            linear_nvfp4(d_normed, lw.q_proj,    d_q,     B);
-            linear_nvfp4(d_normed, lw.k_proj,    d_k,     B);
-            linear_nvfp4(d_normed, lw.v_proj,    d_v,     B);
-            linear_nvfp4(d_normed, lw.gate_proj, d_agate, B);
+            linear_nvfp4(d_normed, lw.q_proj,    d_q,     B, false);
+            linear_nvfp4(d_normed, lw.k_proj,    d_k,     B, true);
+            linear_nvfp4(d_normed, lw.v_proj,    d_v,     B, true);
+            linear_nvfp4(d_normed, lw.gate_proj, d_agate, B, true);
 
             if (use_fp8_kv) {
                 launch_glimmer_qk_norm_rope_kv_write_fp8(
@@ -529,8 +538,8 @@ public:
                 d_proj_out, lw.post_attn_ln, d_hidden, B, D, cfg.post_norm_eps, stream);
 
             launch_glimmer_centered_rmsnorm(d_hidden, lw.pre_ff_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
-            linear_nvfp4(d_normed, lw.mlp_gate, d_mlp_gate, B);
-            linear_nvfp4(d_normed, lw.mlp_up,   d_mlp_up,   B);
+            linear_nvfp4(d_normed, lw.mlp_gate, d_mlp_gate, B, false);
+            linear_nvfp4(d_normed, lw.mlp_up,   d_mlp_up,   B, true);
             launch_glimmer_swiglu(d_mlp_gate, d_mlp_up, d_mlp_gate, static_cast<int64_t>(B) * I, stream);
             linear_nvfp4(d_mlp_gate, lw.mlp_down, d_proj_out, B);
 
@@ -618,10 +627,10 @@ public:
             int kv_cap = sliding ? cfg.sliding_window : max_seq;
             launch_glimmer_centered_rmsnorm(d_hidden, lw.input_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
 
-            linear_nvfp4(d_normed, lw.q_proj,    d_q,     B);
-            linear_nvfp4(d_normed, lw.k_proj,    d_k,     B);
-            linear_nvfp4(d_normed, lw.v_proj,    d_v,     B);
-            linear_nvfp4(d_normed, lw.gate_proj, d_agate, B);
+            linear_nvfp4(d_normed, lw.q_proj,    d_q,     B, false);
+            linear_nvfp4(d_normed, lw.k_proj,    d_k,     B, true);
+            linear_nvfp4(d_normed, lw.v_proj,    d_v,     B, true);
+            linear_nvfp4(d_normed, lw.gate_proj, d_agate, B, true);
 
             if (use_fp8_kv) {
                 size_t loff = static_cast<size_t>(l) * max_slots;
@@ -657,8 +666,8 @@ public:
                 d_proj_out, lw.post_attn_ln, d_hidden, B, D, cfg.post_norm_eps, stream);
 
             launch_glimmer_centered_rmsnorm(d_hidden, lw.pre_ff_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
-            linear_nvfp4(d_normed, lw.mlp_gate, d_mlp_gate, B);
-            linear_nvfp4(d_normed, lw.mlp_up,   d_mlp_up,   B);
+            linear_nvfp4(d_normed, lw.mlp_gate, d_mlp_gate, B, false);
+            linear_nvfp4(d_normed, lw.mlp_up,   d_mlp_up,   B, true);
             launch_glimmer_swiglu(d_mlp_gate, d_mlp_up, d_mlp_gate, static_cast<int64_t>(B) * I, stream);
             linear_nvfp4(d_mlp_gate, lw.mlp_down, d_proj_out, B);
 
@@ -890,7 +899,7 @@ public:
                 embed_tokens.w_packed, embed_tokens.w_scale, embed_tokens.scale2,
                 lm_head.w_packed, lm_head.w_scale, lm_head.scale2,
                 cfg.output_mult, cfg.logit_softcap, cfg.vocab_size,
-                d_logits, cublas, &fp4_lt, stream);
+                d_logits, cublas, &fp4_lt, stream, lm_head.w_scale_swiz);
 
             // 2. Verify all 16 tokens [anchor, draft_1..15] in parallel with target
             forward_batch(block_ids, DFlash2Assistant::kBlockSize, pos, DFlash2Assistant::kBlockSize, true);
@@ -1326,7 +1335,7 @@ public:
                     embed_tokens.w_packed, embed_tokens.w_scale, embed_tokens.scale2,
                     lm_head.w_packed, lm_head.w_scale, lm_head.scale2,
                     cfg.output_mult, cfg.logit_softcap, cfg.vocab_size,
-                    d_logits, cublas, &fp4_lt, stream);
+                    d_logits, cublas, &fp4_lt, stream, lm_head.w_scale_swiz);
 
                 forward_batch_slot(as.slot_id, block_ids, B, as.pos, B, true);
                 argmax_rows(B, target_argmax);

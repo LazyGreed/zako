@@ -587,7 +587,13 @@ struct BlackwellFp4Lt {
     uint8_t*             d_x_scale_swiz = nullptr; // swizzled activation scales
     uint8_t*             d_w_scale_swiz = nullptr; // scratch for non-inplace swizzle
     void*                d_ws    = nullptr;
-    std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> algo_cache;
+    struct AlgoEntry {
+        cublasLtMatmulAlgo_t   algo{};
+        cublasLtMatrixLayout_t aDesc = nullptr;
+        cublasLtMatrixLayout_t bDesc = nullptr;
+        cublasLtMatrixLayout_t cDesc = nullptr;
+    };
+    std::unordered_map<uint64_t, AlgoEntry> algo_cache;
     bool ready = false;
 
     void init(int max_M, int max_N, int max_K) {
@@ -618,6 +624,12 @@ struct BlackwellFp4Lt {
     }
 
     ~BlackwellFp4Lt() {
+        for (auto& kv : algo_cache) {
+            if (kv.second.aDesc) cublasLtMatrixLayoutDestroy(kv.second.aDesc);
+            if (kv.second.bDesc) cublasLtMatrixLayoutDestroy(kv.second.bDesc);
+            if (kv.second.cDesc) cublasLtMatrixLayoutDestroy(kv.second.cDesc);
+        }
+        algo_cache.clear();
         if (d_x_fp4)        cudaFree(d_x_fp4);
         if (d_x_scale_swiz) cudaFree(d_x_scale_swiz);
         if (d_w_scale_swiz) cudaFree(d_w_scale_swiz);
@@ -639,13 +651,17 @@ struct BlackwellFp4Lt {
 
     // Computes Y[M_pad, N] = X[M_valid, K] @ W[N, K]^T using native FP4xFP4 Tensor Cores!
     // NOTE: Y must have room for M_pad * N floats (M_pad = (M_valid + 15) & ~15).
+    // When reuse_x == true, reuses d_x_fp4 / d_x_scale_swiz from the prior call (bit-identical).
     bool gemm(
         const float* X, const uint8_t* W_packed, const uint8_t* W_scale, bool w_swizzled,
-        float* Y, int M_valid, int M_pad, int N, int K, float scale2, cudaStream_t stream)
+        float* Y, int M_valid, int M_pad, int N, int K, float scale2, cudaStream_t stream,
+        bool reuse_x = false)
     {
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
         if (!ready || M_pad <= 0 || (M_pad & 15) != 0 || (N & 15) != 0 || (K & 63) != 0) return false;
-        gemma4::launch_quantize_to_nvfp4_swiz<float>(X, d_x_fp4, d_x_scale_swiz, M_valid, K, stream);
+        if (!reuse_x) {
+            gemma4::launch_quantize_to_nvfp4_swiz<float>(X, d_x_fp4, d_x_scale_swiz, M_valid, K, stream);
+        }
 
         const uint8_t* a_scale = w_swizzled ? W_scale : d_w_scale_swiz;
         if (!w_swizzled) {
@@ -653,48 +669,42 @@ struct BlackwellFp4Lt {
         }
         cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_scale, sizeof(a_scale));
 
-        cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
-        cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_4F_E2M1, K, N, K);
-        cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_4F_E2M1, K, M_pad, K);
-        cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_32F, N, M_pad, N);
-
         uint64_t key = (static_cast<uint64_t>(N) << 40) | (static_cast<uint64_t>(M_pad) << 20) | static_cast<uint64_t>(K);
         auto it = algo_cache.find(key);
-        cublasLtMatmulAlgo_t algo{};
-        bool have_algo = (it != algo_cache.end());
-        if (have_algo) {
-            algo = it->second;
-        } else {
+        if (it == algo_cache.end()) {
+            AlgoEntry entry{};
+            cublasLtMatrixLayoutCreate(&entry.aDesc, CUDA_R_4F_E2M1, K, N, K);
+            cublasLtMatrixLayoutCreate(&entry.bDesc, CUDA_R_4F_E2M1, K, M_pad, K);
+            cublasLtMatrixLayoutCreate(&entry.cDesc, CUDA_R_32F, N, M_pad, N);
+
             cublasLtMatmulPreference_t pref = nullptr;
             cublasLtMatmulPreferenceCreate(&pref);
             size_t ws = kWsBytes;
             cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
             cublasLtMatmulHeuristicResult_t heur{};
             int ret = 0;
-            if (cublasLtMatmulAlgoGetHeuristic(handle, op_desc, aDesc, bDesc, cDesc, cDesc, pref, 1, &heur, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
-                algo = heur.algo;
-                algo_cache.emplace(key, algo);
-                have_algo = true;
-            }
+            bool ok_h = (cublasLtMatmulAlgoGetHeuristic(handle, op_desc, entry.aDesc, entry.bDesc, entry.cDesc, entry.cDesc, pref, 1, &heur, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0);
             cublasLtMatmulPreferenceDestroy(pref);
+            if (!ok_h) {
+                cublasLtMatrixLayoutDestroy(entry.aDesc);
+                cublasLtMatrixLayoutDestroy(entry.bDesc);
+                cublasLtMatrixLayoutDestroy(entry.cDesc);
+                return false;
+            }
+            entry.algo = heur.algo;
+            it = algo_cache.emplace(key, entry).first;
         }
 
-        bool ok = false;
-        if (have_algo) {
-            float alpha = scale2, beta = 0.0f;
-            ok = (cublasLtMatmul(
-                handle, op_desc, &alpha,
-                W_packed, aDesc, d_x_fp4, bDesc, &beta,
-                Y, cDesc, Y, cDesc,
-                &algo, d_ws, kWsBytes, stream) == CUBLAS_STATUS_SUCCESS);
-        }
-        cublasLtMatrixLayoutDestroy(aDesc);
-        cublasLtMatrixLayoutDestroy(bDesc);
-        cublasLtMatrixLayoutDestroy(cDesc);
-        return ok;
+        const AlgoEntry& e = it->second;
+        float alpha = scale2, beta = 0.0f;
+        return (cublasLtMatmul(
+            handle, op_desc, &alpha,
+            W_packed, e.aDesc, d_x_fp4, e.bDesc, &beta,
+            Y, e.cDesc, Y, e.cDesc,
+            &e.algo, d_ws, kWsBytes, stream) == CUBLAS_STATUS_SUCCESS);
 #else
         (void)X; (void)W_packed; (void)W_scale; (void)w_swizzled;
-        (void)Y; (void)M_valid; (void)M_pad; (void)N; (void)K; (void)scale2; (void)stream;
+        (void)Y; (void)M_valid; (void)M_pad; (void)N; (void)K; (void)scale2; (void)stream; (void)reuse_x;
         return false;
 #endif
     }
