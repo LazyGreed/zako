@@ -700,4 +700,225 @@ struct BlackwellFp4Lt {
     }
 };
 
+
+// ============================================================================
+// 4b. Multi-Slot Batched QK-Norm + RoPE + KV-Write & Gated GQA Decode Attention
+//     Each batch element b in [0, B) has its own pos = d_positions[b] and
+//     its own per-slot KV buffers K_cache_ptrs[b], V_cache_ptrs[b].
+// ============================================================================
+__global__ void glimmer_batched_qk_norm_rope_kv_write_kernel(
+    float*               __restrict__ Q,
+    const float*         __restrict__ K,
+    const float*         __restrict__ V,
+    __nv_bfloat16* const* __restrict__ K_cache_ptrs,
+    __nv_bfloat16* const* __restrict__ V_cache_ptrs,
+    const int*           __restrict__ d_positions,
+    int B, int n_q_heads, int n_kv_heads, int head_dim,
+    int kv_cap, bool is_sliding, float rope_theta, float qk_eps)
+{
+    int h_idx = blockIdx.x;
+    int b     = blockIdx.y;
+    if (b >= B || h_idx >= n_q_heads + n_kv_heads) return;
+
+    int tid = threadIdx.x;
+    int half_d = head_dim >> 1;
+    if (tid >= half_d) return;
+
+    int pos = d_positions[b];
+    bool is_q = (h_idx < n_q_heads);
+
+    float x0, x1;
+    if (is_q) {
+        const float* qh = Q + (static_cast<int64_t>(b) * n_q_heads + h_idx) * head_dim;
+        x0 = qh[tid];
+        x1 = qh[tid + half_d];
+    } else {
+        int kh_idx = h_idx - n_q_heads;
+        const float* kh = K + (static_cast<int64_t>(b) * n_kv_heads + kh_idx) * head_dim;
+        x0 = kh[tid];
+        x1 = kh[tid + half_d];
+    }
+
+    float sq = x0 * x0 + x1 * x1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xffffffffu, sq, off);
+    }
+    __shared__ float s_w[2];
+    int warp_id = tid >> 5;
+    int lane_id = tid & 31;
+    if (lane_id == 0) s_w[warp_id] = sq;
+    __syncthreads();
+    float inv_rms = rsqrtf((s_w[0] + s_w[1]) / static_cast<float>(head_dim) + qk_eps);
+
+    x0 *= inv_rms;
+    x1 *= inv_rms;
+
+    if (is_sliding) {
+        float inv_freq = powf(rope_theta, -static_cast<float>(2 * tid) / static_cast<float>(head_dim));
+        float angle = static_cast<float>(pos) * inv_freq;
+        float c, s;
+        __sincosf(angle, &s, &c);
+        float rx0 = x0 * c - x1 * s;
+        float rx1 = x1 * c + x0 * s;
+        x0 = rx0;
+        x1 = rx1;
+    }
+
+    if (is_q) {
+        float* qh = Q + (static_cast<int64_t>(b) * n_q_heads + h_idx) * head_dim;
+        qh[tid]          = x0;
+        qh[tid + half_d] = x1;
+    } else {
+        int kh_idx = h_idx - n_q_heads;
+        int kv_slot = is_sliding ? (pos % kv_cap) : pos;
+        __nv_bfloat16* kc = K_cache_ptrs[b] + (static_cast<int64_t>(kv_slot) * n_kv_heads + kh_idx) * head_dim;
+        __nv_bfloat16* vc = V_cache_ptrs[b] + (static_cast<int64_t>(kv_slot) * n_kv_heads + kh_idx) * head_dim;
+        const float* vh = V + (static_cast<int64_t>(b) * n_kv_heads + kh_idx) * head_dim;
+        kc[tid]          = __float2bfloat16_rn(x0);
+        kc[tid + half_d] = __float2bfloat16_rn(x1);
+        vc[tid]          = __float2bfloat16_rn(vh[tid]);
+        vc[tid + half_d] = __float2bfloat16_rn(vh[tid + half_d]);
+    }
+}
+
+inline void launch_glimmer_batched_qk_norm_rope_kv_write(
+    float* Q, const float* K, const float* V,
+    __nv_bfloat16* const* K_cache_ptrs, __nv_bfloat16* const* V_cache_ptrs,
+    const int* d_positions,
+    int B, int n_q_heads, int n_kv_heads, int head_dim,
+    int kv_cap, bool is_sliding, float rope_theta, float qk_eps,
+    cudaStream_t stream)
+{
+    dim3 grid(n_q_heads + n_kv_heads, B);
+    dim3 block(head_dim >> 1);
+    glimmer_batched_qk_norm_rope_kv_write_kernel<<<grid, block, 0, stream>>>(
+        Q, K, V, K_cache_ptrs, V_cache_ptrs, d_positions,
+        B, n_q_heads, n_kv_heads, head_dim, kv_cap, is_sliding, rope_theta, qk_eps);
+}
+
+__global__ void glimmer_batched_attention_gated_kernel(
+    const float*                __restrict__ Q,
+    const float*                __restrict__ G,
+    const __nv_bfloat16* const* __restrict__ K_cache_ptrs,
+    const __nv_bfloat16* const* __restrict__ V_cache_ptrs,
+    const int*                  __restrict__ d_positions,
+    float*                      __restrict__ Out,
+    int B, int n_q_heads, int n_kv_heads, int head_dim,
+    int kv_cap, bool is_sliding, int sliding_window, float attn_scale)
+{
+    constexpr int kWarps = 4;
+    int hq = blockIdx.x;
+    int b  = blockIdx.y;
+    if (b >= B || hq >= n_q_heads) return;
+
+    int group_size = n_q_heads / n_kv_heads;
+    int hkv = hq / group_size;
+
+    int warp_id = threadIdx.x >> 5;
+    int lane_id = threadIdx.x & 31;
+
+    int pos = d_positions[b];
+    int t_start = is_sliding ? max(0, pos + 1 - sliding_window) : 0;
+    int t_end   = pos + 1;
+
+    const __nv_bfloat16* K_cache = K_cache_ptrs[b];
+    const __nv_bfloat16* V_cache = V_cache_ptrs[b];
+
+    const float* q_ptr = Q + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim;
+    int d0 = lane_id * 4;
+    float q0 = q_ptr[d0 + 0] * attn_scale;
+    float q1 = q_ptr[d0 + 1] * attn_scale;
+    float q2 = q_ptr[d0 + 2] * attn_scale;
+    float q3 = q_ptr[d0 + 3] * attn_scale;
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    for (int t = t_start + warp_id; t < t_end; t += kWarps) {
+        int slot = is_sliding ? (t % kv_cap) : t;
+        const __nv_bfloat16* k_ptr = K_cache + (static_cast<int64_t>(slot) * n_kv_heads + hkv) * head_dim + d0;
+        const __nv_bfloat16* v_ptr = V_cache + (static_cast<int64_t>(slot) * n_kv_heads + hkv) * head_dim + d0;
+
+        float dot = q0 * __bfloat162float(k_ptr[0]) +
+                    q1 * __bfloat162float(k_ptr[1]) +
+                    q2 * __bfloat162float(k_ptr[2]) +
+                    q3 * __bfloat162float(k_ptr[3]);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        }
+
+        float m_new = fmaxf(m_w, dot);
+        float exp_old = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+        float exp_cur = expf(dot - m_new);
+
+        o0 = o0 * exp_old + exp_cur * __bfloat162float(v_ptr[0]);
+        o1 = o1 * exp_old + exp_cur * __bfloat162float(v_ptr[1]);
+        o2 = o2 * exp_old + exp_cur * __bfloat162float(v_ptr[2]);
+        o3 = o3 * exp_old + exp_cur * __bfloat162float(v_ptr[3]);
+        l_w = l_w * exp_old + exp_cur;
+        m_w = m_new;
+    }
+
+    __shared__ float s_m[kWarps];
+    __shared__ float s_l[kWarps];
+    __shared__ float s_o[kWarps][128];
+
+    if (lane_id == 0) {
+        s_m[warp_id] = m_w;
+        s_l[warp_id] = l_w;
+    }
+    s_o[warp_id][d0 + 0] = o0;
+    s_o[warp_id][d0 + 1] = o1;
+    s_o[warp_id][d0 + 2] = o2;
+    s_o[warp_id][d0 + 3] = o3;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float m_all = -1e30f;
+        #pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            if (s_l[w] > 0.0f) m_all = fmaxf(m_all, s_m[w]);
+        }
+        float l_all = 0.0f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            if (s_l[w] > 0.0f) {
+                float sc = expf(s_m[w] - m_all);
+                l_all += s_l[w] * sc;
+                a0 += s_o[w][d0 + 0] * sc;
+                a1 += s_o[w][d0 + 1] * sc;
+                a2 += s_o[w][d0 + 2] * sc;
+                a3 += s_o[w][d0 + 3] * sc;
+            }
+        }
+        float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        const float* g_ptr = G + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
+        float* o_ptr = Out + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
+        o_ptr[0] = (a0 * inv_l) / (1.0f + expf(-g_ptr[0]));
+        o_ptr[1] = (a1 * inv_l) / (1.0f + expf(-g_ptr[1]));
+        o_ptr[2] = (a2 * inv_l) / (1.0f + expf(-g_ptr[2]));
+        o_ptr[3] = (a3 * inv_l) / (1.0f + expf(-g_ptr[3]));
+    }
+}
+
+inline void launch_glimmer_batched_attention_gated(
+    const float* Q, const float* G,
+    const __nv_bfloat16* const* K_cache_ptrs, const __nv_bfloat16* const* V_cache_ptrs,
+    const int* d_positions,
+    float* Out,
+    int B, int n_q_heads, int n_kv_heads, int head_dim,
+    int kv_cap, bool is_sliding, int sliding_window, float attn_scale,
+    cudaStream_t stream)
+{
+    dim3 grid(n_q_heads, B);
+    dim3 block(128);
+    glimmer_batched_attention_gated_kernel<<<grid, block, 0, stream>>>(
+        Q, G, K_cache_ptrs, V_cache_ptrs, d_positions, Out,
+        B, n_q_heads, n_kv_heads, head_dim, kv_cap, is_sliding, sliding_window, attn_scale);
+}
+
 } // namespace glimmer

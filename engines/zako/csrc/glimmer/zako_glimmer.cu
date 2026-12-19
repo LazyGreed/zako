@@ -27,6 +27,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <deque>
+#include <mutex>
+#include <condition_variable>
+#include <thread>
 
 namespace glimmer {
 
@@ -118,6 +122,7 @@ class GlimmerEngine {
 public:
     GlimmerConfig cfg;
     int max_seq   = 32768;
+    int max_slots = 1;
     int chunk_cap = 256;
 
     cudaStream_t   stream = nullptr;
@@ -129,8 +134,16 @@ public:
     std::vector<GlimmerLayerWeights> layers;
     std::vector<void*> gpu_allocs;
 
-    std::vector<__nv_bfloat16*> k_caches;
+    std::vector<__nv_bfloat16*> k_caches; // alias to slot 0 for CLI compatibility
     std::vector<__nv_bfloat16*> v_caches;
+    std::vector<std::vector<__nv_bfloat16*>> slot_k_caches;
+    std::vector<std::vector<__nv_bfloat16*>> slot_v_caches;
+    std::vector<std::vector<int32_t>>        slot_cached_tokens;
+    __nv_bfloat16** d_batch_k_ptrs_all = nullptr; // [num_layers * max_slots]
+    __nv_bfloat16** d_batch_v_ptrs_all = nullptr; // [num_layers * max_slots]
+    int*            d_batch_positions  = nullptr; // [max_slots]
+    std::vector<__nv_bfloat16*> h_batch_k_ptrs;
+    std::vector<__nv_bfloat16*> h_batch_v_ptrs;
 
     int32_t*       d_tok_ids   = nullptr;
     float*         d_hidden    = nullptr;
@@ -206,8 +219,23 @@ public:
         return lin;
     }
 
-    void load_model(const std::string& path, const std::string& assistant_path, int max_seq_in) {
-        max_seq = max_seq_in;
+    void ensure_slot_kv(int slot) {
+        if (slot < 0 || slot >= max_slots) return;
+        if (!slot_k_caches[slot].empty()) return;
+        const int KVdim = cfg.num_kv_heads * cfg.head_dim;
+        slot_k_caches[slot].resize(cfg.num_layers, nullptr);
+        slot_v_caches[slot].resize(cfg.num_layers, nullptr);
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            int cap = cfg.is_sliding_layer(l) ? cfg.sliding_window : max_seq;
+            size_t elems = static_cast<size_t>(cap) * KVdim;
+            slot_k_caches[slot][l] = gpu_alloc<__nv_bfloat16>(elems);
+            slot_v_caches[slot][l] = gpu_alloc<__nv_bfloat16>(elems);
+        }
+    }
+
+    void load_model(const std::string& path, const std::string& assistant_path, int max_seq_in, int max_slots_in = 1) {
+        max_seq   = max_seq_in;
+        max_slots = std::max(1, std::min(max_slots_in, 64));
         GLIMMER_CUDA_CHECK(cudaStreamCreate(&stream));
         GLIMMER_CUBLAS_CHECK(cublasCreate(&cublas));
         GLIMMER_CUBLAS_CHECK(cublasSetStream(cublas, stream));
@@ -253,16 +281,22 @@ public:
             lw.mlp_down  = load_nvfp4(f, p + "mlp.down_proj", D, I);
         }
 
-        k_caches.resize(cfg.num_layers);
-        v_caches.resize(cfg.num_layers);
+        slot_k_caches.resize(max_slots);
+        slot_v_caches.resize(max_slots);
+        slot_cached_tokens.resize(max_slots);
+        ensure_slot_kv(0);
+        k_caches = slot_k_caches[0];
+        v_caches = slot_v_caches[0];
         size_t total_kv_bytes = 0;
         for (int l = 0; l < cfg.num_layers; ++l) {
             int cap = cfg.is_sliding_layer(l) ? cfg.sliding_window : max_seq;
-            size_t elems = static_cast<size_t>(cap) * KVdim;
-            k_caches[l] = gpu_alloc<__nv_bfloat16>(elems);
-            v_caches[l] = gpu_alloc<__nv_bfloat16>(elems);
-            total_kv_bytes += elems * 2 * sizeof(__nv_bfloat16);
+            total_kv_bytes += static_cast<size_t>(cap) * KVdim * 2 * sizeof(__nv_bfloat16);
         }
+        d_batch_k_ptrs_all = gpu_alloc<__nv_bfloat16*>(static_cast<size_t>(cfg.num_layers) * max_slots);
+        d_batch_v_ptrs_all = gpu_alloc<__nv_bfloat16*>(static_cast<size_t>(cfg.num_layers) * max_slots);
+        d_batch_positions  = gpu_alloc<int>(max_slots);
+        h_batch_k_ptrs.resize(static_cast<size_t>(cfg.num_layers) * max_slots, nullptr);
+        h_batch_v_ptrs.resize(static_cast<size_t>(cfg.num_layers) * max_slots, nullptr);
 
         d_tok_ids  = gpu_alloc<int32_t>(chunk_cap);
         d_hidden   = gpu_alloc<float>(static_cast<size_t>(chunk_cap) * D);
@@ -275,7 +309,7 @@ public:
         d_proj_out = gpu_alloc<float>(static_cast<size_t>(chunk_cap) * D);
         d_mlp_gate = gpu_alloc<float>(static_cast<size_t>(chunk_cap) * I);
         d_mlp_up   = gpu_alloc<float>(static_cast<size_t>(chunk_cap) * I);
-        d_logits   = gpu_alloc<float>(static_cast<size_t>(16) * cfg.vocab_size);
+        d_logits   = gpu_alloc<float>(static_cast<size_t>(std::max(16, max_slots)) * cfg.vocab_size);
 
         d_x_bf16   = gpu_alloc<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * I);
         d_w_bf16   = gpu_alloc<__nv_bfloat16>(static_cast<size_t>(I) * D);
@@ -341,6 +375,12 @@ public:
     }
 
     void forward_batch(const int32_t* h_tokens, int B, int pos_start, int compute_logits_count = 1, bool capture_dflash = false) {
+        forward_batch_slot(0, h_tokens, B, pos_start, compute_logits_count, capture_dflash);
+    }
+
+    void forward_batch_slot(int slot, const int32_t* h_tokens, int B, int pos_start, int compute_logits_count = 1, bool capture_dflash = false) {
+        auto& sk = slot_k_caches[slot];
+        auto& sv = slot_v_caches[slot];
         const int D = cfg.hidden_size;
         const int I = cfg.intermediate_size;
         const float attn_scale = cfg.attn_scale();
@@ -366,12 +406,12 @@ public:
             linear_nvfp4(d_normed, lw.gate_proj, d_agate, B);
 
             launch_glimmer_qk_norm_rope_kv_write(
-                d_q, d_k, d_v, k_caches[l], v_caches[l],
+                d_q, d_k, d_v, sk[l], sv[l],
                 B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
                 pos_start, kv_cap, sliding, cfg.rope_theta, cfg.rms_norm_eps, stream);
 
             launch_glimmer_attention_gated(
-                d_q, d_agate, k_caches[l], v_caches[l], d_attn_out,
+                d_q, d_agate, sk[l], sv[l], d_attn_out,
                 B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
                 pos_start, kv_cap, sliding, cfg.sliding_window, attn_scale, stream);
 
@@ -405,6 +445,113 @@ public:
                 d_logits, static_cast<int64_t>(compute_logits_count) * cfg.vocab_size,
                 cfg.output_mult, cfg.logit_softcap, stream);
         }
+    }
+
+    // Batched decode across B active slots simultaneously in ONE FP4 Tensor Core pass!
+    void forward_batched_decode(const int* slots, const int32_t* h_tokens, const int* h_positions, int B) {
+        const int D = cfg.hidden_size;
+        const int I = cfg.intermediate_size;
+        const float attn_scale = cfg.attn_scale();
+
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            size_t base = static_cast<size_t>(l) * max_slots;
+            for (int b = 0; b < B; ++b) {
+                h_batch_k_ptrs[base + b] = slot_k_caches[slots[b]][l];
+                h_batch_v_ptrs[base + b] = slot_v_caches[slots[b]][l];
+            }
+        }
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            d_tok_ids, h_tokens, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            d_batch_positions, h_positions, B * sizeof(int), cudaMemcpyHostToDevice, stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            d_batch_k_ptrs_all, h_batch_k_ptrs.data(),
+            static_cast<size_t>(cfg.num_layers) * max_slots * sizeof(__nv_bfloat16*),
+            cudaMemcpyHostToDevice, stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            d_batch_v_ptrs_all, h_batch_v_ptrs.data(),
+            static_cast<size_t>(cfg.num_layers) * max_slots * sizeof(__nv_bfloat16*),
+            cudaMemcpyHostToDevice, stream));
+
+        launch_glimmer_embed_nvfp4(
+            d_tok_ids, embed_tokens.w_packed, embed_tokens.w_scale,
+            d_hidden, B, D, cfg.vocab_size, embed_tokens.scale2, stream);
+        launch_glimmer_centered_rmsnorm(d_hidden, nullptr, d_hidden, B, D, cfg.rms_norm_eps, stream, 0.0f);
+
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const auto& lw = layers[l];
+            bool sliding = cfg.is_sliding_layer(l);
+            int kv_cap = sliding ? cfg.sliding_window : max_seq;
+            __nv_bfloat16* const* k_ptrs = d_batch_k_ptrs_all + static_cast<size_t>(l) * max_slots;
+            __nv_bfloat16* const* v_ptrs = d_batch_v_ptrs_all + static_cast<size_t>(l) * max_slots;
+
+            launch_glimmer_centered_rmsnorm(d_hidden, lw.input_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
+
+            linear_nvfp4(d_normed, lw.q_proj,    d_q,     B);
+            linear_nvfp4(d_normed, lw.k_proj,    d_k,     B);
+            linear_nvfp4(d_normed, lw.v_proj,    d_v,     B);
+            linear_nvfp4(d_normed, lw.gate_proj, d_agate, B);
+
+            launch_glimmer_batched_qk_norm_rope_kv_write(
+                d_q, d_k, d_v, k_ptrs, v_ptrs, d_batch_positions,
+                B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
+                kv_cap, sliding, cfg.rope_theta, cfg.rms_norm_eps, stream);
+
+            launch_glimmer_batched_attention_gated(
+                d_q, d_agate, k_ptrs, v_ptrs, d_batch_positions, d_attn_out,
+                B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
+                kv_cap, sliding, cfg.sliding_window, attn_scale, stream);
+
+            linear_nvfp4(d_attn_out, lw.o_proj, d_proj_out, B);
+            launch_glimmer_centered_rmsnorm_residual_add(
+                d_proj_out, lw.post_attn_ln, d_hidden, B, D, cfg.post_norm_eps, stream);
+
+            launch_glimmer_centered_rmsnorm(d_hidden, lw.pre_ff_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
+            linear_nvfp4(d_normed, lw.mlp_gate, d_mlp_gate, B);
+            linear_nvfp4(d_normed, lw.mlp_up,   d_mlp_up,   B);
+            launch_glimmer_swiglu(d_mlp_gate, d_mlp_up, d_mlp_gate, static_cast<int64_t>(B) * I, stream);
+            linear_nvfp4(d_mlp_gate, lw.mlp_down, d_proj_out, B);
+
+            launch_glimmer_centered_rmsnorm_residual_add(
+                d_proj_out, lw.post_ff_ln, d_hidden, B, D, cfg.post_norm_eps, stream);
+        }
+
+        launch_glimmer_centered_rmsnorm(d_hidden, final_norm, d_normed, B, D, cfg.rms_norm_eps, stream, 0.0f);
+        linear_nvfp4(d_normed, lm_head, d_logits, B);
+        launch_glimmer_logit_softcap(
+            d_logits, static_cast<int64_t>(B) * cfg.vocab_size,
+            cfg.output_mult, cfg.logit_softcap, stream);
+    }
+
+    int prefill_slot_with_prefix(int slot, const std::vector<int32_t>& prompt, uint64_t& prefix_hit_ns, bool capture_dflash) {
+        auto t0 = std::chrono::steady_clock::now();
+        auto& hist = slot_cached_tokens[slot];
+        int n = static_cast<int>(prompt.size());
+        int match = 0;
+        int lim = std::min(n - 1, static_cast<int>(hist.size()));
+        while (match < lim && hist[match] == prompt[match]) ++match;
+        if (match > 0) {
+            prefix_hit_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+        } else {
+            prefix_hit_ns = 0;
+        }
+        if (capture_dflash && assistant.loaded) {
+            assistant.reset_context();
+        }
+        int pos = match;
+        while (pos < n) {
+            int B = std::min(chunk_cap, n - pos);
+            int compute_logits = (pos + B == n) ? 1 : 0;
+            forward_batch_slot(slot, prompt.data() + pos, B, pos, compute_logits, capture_dflash && assistant.loaded);
+            if (capture_dflash && assistant.loaded) {
+                assistant.materialize_context(B, pos, stream);
+            }
+            pos += B;
+        }
+        hist = prompt;
+        return match;
     }
 
     int32_t sample_from_row(int row_idx, const SamplingParams& sp, uint64_t& rng, const std::unordered_map<int32_t, int>& counts) {
@@ -691,14 +838,57 @@ public:
         return 0;
     }
 
+    struct PendingAdd {
+        uint64_t req_id = 0;
+        zako_ipc::ZkipAddReq req;
+    };
+
+    struct ActiveSlot {
+        int slot_id = -1;
+        uint64_t req_id = 0;
+        SamplingParams sp;
+        uint64_t rng = 42ULL;
+        std::unordered_map<int32_t, int> counts;
+        zako_think_guard::ThinkLoopGuard think_guard;
+        int pos = 0;
+        int32_t last_tok = 0;
+        uint32_t completion_tokens = 0;
+        uint32_t cached_tokens = 0;
+        float prefill_tps = 0.0f;
+        uint64_t prefix_hit_ns = 0;
+        bool dflash_primed = false;
+        std::chrono::steady_clock::time_point t_dec0;
+    };
+
+    bool is_stop_tok_sp(int32_t tok, const SamplingParams& sp) const {
+        return is_stop_token(tok, sp.stop_ids);
+    }
+
+    int pick_free_slot(const std::vector<bool>& slot_used, const std::vector<int32_t>& prompt) const {
+        int best = -1;
+        int best_match = -1;
+        for (int s = 0; s < max_slots; ++s) {
+            if (slot_used[s]) continue;
+            const auto& hist = slot_cached_tokens[s];
+            int lim = std::min(static_cast<int>(prompt.size()) - 1, static_cast<int>(hist.size()));
+            int m = 0;
+            while (m < lim && hist[m] == prompt[m]) ++m;
+            if (m > best_match) {
+                best_match = m;
+                best = s;
+            }
+        }
+        return best;
+    }
+
     int run_serve_uds(const std::string& sock_path) {
         zako_ipc::ZkipUdsServer server;
         if (!server.listen_path(sock_path)) {
             std::fprintf(stderr, "[zako-glimmer] Failed to listen UDS: %s\n", sock_path.c_str());
             return 1;
         }
-        std::fprintf(stderr, "[zako-glimmer] ZKIP v1 UDS listening: %s (max_slots=1, max_ctx=%d, dflash2=%s)\n",
-                     sock_path.c_str(), max_seq, assistant.loaded ? "ON" : "OFF");
+        std::fprintf(stderr, "[zako-glimmer] ZKIP v1 mux UDS listening: %s (max_slots=%d, max_ctx=%d, dflash2=%s)\n",
+                     sock_path.c_str(), max_slots, max_seq, assistant.loaded ? "ON" : "OFF");
         std::fflush(stderr);
 
         zako_ipc::ZkipUdsClient client;
@@ -706,94 +896,319 @@ public:
             std::fprintf(stderr, "[zako-glimmer] Failed to accept UDS client on %s\n", sock_path.c_str());
             return 1;
         }
-        if (!client.send_ready(0, 1, static_cast<uint32_t>(max_seq), 0)) {
+        if (!client.send_ready(0, static_cast<uint32_t>(max_slots), static_cast<uint32_t>(max_seq), 0)) {
             std::fprintf(stderr, "[zako-glimmer] Failed to send READY\n");
             return 1;
         }
 
-        zako_ipc::ZkipHeader hdr{};
-        std::vector<uint8_t> payload;
-        while (!g_stop_requested.load()) {
-            if (!client.recv_frame(hdr, payload)) break;
-            auto op = static_cast<zako_ipc::Opcode>(hdr.msg_type);
-            if (op == zako_ipc::Opcode::QUIT) break;
-            if (op == zako_ipc::Opcode::PING) {
-                client.send_pong(hdr.req_id, payload.data(), static_cast<uint32_t>(payload.size()));
-                continue;
+        std::mutex q_mu, write_mu;
+        std::condition_variable q_cv;
+        std::deque<PendingAdd> pending_adds;
+        std::vector<uint64_t> pending_cancels;
+        std::atomic<bool> reader_done{false};
+
+        auto safe_send_tok = [&](uint64_t req_id, int32_t tok) -> bool {
+            uint32_t u = static_cast<uint32_t>(tok);
+            std::lock_guard<std::mutex> lk(write_mu);
+            return client.send_tok(req_id, 0, &u, 1);
+        };
+        auto safe_send_done = [&](uint64_t req_id, uint16_t flags, const zako_ipc::ZkipDone& done) -> bool {
+            std::lock_guard<std::mutex> lk(write_mu);
+            return client.send_done(req_id, flags, done);
+        };
+        auto safe_send_err = [&](uint64_t req_id, uint32_t code, const char* msg) -> bool {
+            std::lock_guard<std::mutex> lk(write_mu);
+            return client.send_err(req_id, code, msg);
+        };
+
+        std::thread reader([&]() {
+            zako_ipc::ZkipHeader hdr{};
+            std::vector<uint8_t> payload;
+            while (!g_stop_requested.load()) {
+                if (!zako_ipc::poll_readable(client.fd(), 100)) continue;
+                if (!client.recv_frame(hdr, payload)) break;
+                auto op = static_cast<zako_ipc::Opcode>(hdr.msg_type);
+                if (op == zako_ipc::Opcode::QUIT) {
+                    g_stop_requested.store(true);
+                    break;
+                }
+                if (op == zako_ipc::Opcode::PING) {
+                    std::lock_guard<std::mutex> lk(write_mu);
+                    if (!client.send_pong(hdr.req_id, payload.data(), static_cast<uint32_t>(payload.size()))) break;
+                    continue;
+                }
+                if (op == zako_ipc::Opcode::CANCEL) {
+                    {
+                        std::lock_guard<std::mutex> lk(q_mu);
+                        pending_cancels.push_back(hdr.req_id);
+                    }
+                    q_cv.notify_one();
+                    continue;
+                }
+                if (op == zako_ipc::Opcode::ADD) {
+                    PendingAdd pa;
+                    pa.req_id = hdr.req_id;
+                    if (!zako_ipc::decode_add_payload(payload.data(), payload.size(), pa.req)) {
+                        safe_send_err(hdr.req_id, 400, "Invalid ADD payload");
+                        continue;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(q_mu);
+                        pending_adds.push_back(std::move(pa));
+                    }
+                    q_cv.notify_one();
+                }
             }
-            if (op != zako_ipc::Opcode::ADD) continue;
+            reader_done.store(true);
+            q_cv.notify_all();
+        });
 
-            zako_ipc::ZkipAddReq req{};
-            if (!zako_ipc::decode_add_payload(payload.data(), payload.size(), req)) {
-                client.send_err(hdr.req_id, 400, "Invalid ADD payload");
-                continue;
+        std::vector<bool> slot_used(max_slots, false);
+        std::vector<ActiveSlot> active;
+        std::vector<int> b_slots;
+        std::vector<int32_t> b_toks;
+        std::vector<int> b_pos;
+
+        auto finish_slot = [&](ActiveSlot& as, bool cancelled) {
+            double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - as.t_dec0).count();
+            zako_ipc::ZkipDone done{};
+            done.completion_tokens = as.completion_tokens;
+            done.cached_tokens     = as.cached_tokens;
+            done.prefill_tps       = as.prefill_tps;
+            done.decode_tps        = static_cast<float>(static_cast<double>(as.completion_tokens) / std::max(dec_s, 1e-6));
+            done.prefix_hit_ns     = as.prefix_hit_ns;
+            done.think_loop_cuts   = static_cast<uint32_t>(as.think_guard.loop_cuts);
+            safe_send_done(as.req_id, cancelled ? zako_ipc::FLAG_CANCELLED : 0u, done);
+            slot_used[as.slot_id] = false;
+        };
+
+        while (!g_stop_requested.load() && (!reader_done.load() || !active.empty())) {
+            // 1. Wait if idle
+            if (active.empty()) {
+                std::unique_lock<std::mutex> lk(q_mu);
+                q_cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+                    return !pending_adds.empty() || !pending_cancels.empty() || reader_done.load() || g_stop_requested.load();
+                });
             }
 
-            std::vector<int32_t> prompt;
-            prompt.reserve(req.prompt_ids.size());
-            for (uint32_t id : req.prompt_ids) prompt.push_back(static_cast<int32_t>(id));
-            if (prompt.empty() || static_cast<int>(prompt.size()) >= max_seq) {
-                client.send_err(hdr.req_id, 400, "Prompt empty or exceeds max_seq");
-                continue;
-            }
-
-            SamplingParams sp;
-            sp.temperature        = req.hdr.temperature;
-            sp.top_p              = (req.hdr.top_p > 0.0f) ? req.hdr.top_p : 0.95f;
-            sp.top_k              = (req.hdr.top_k > 0u) ? static_cast<int>(req.hdr.top_k) : 64;
-            sp.repetition_penalty = (req.hdr.repetition_penalty > 0.0f) ? req.hdr.repetition_penalty : 1.0f;
-            sp.seed               = req.hdr.seed ? req.hdr.seed : 42ULL;
-            sp.max_new            = std::min(static_cast<int>(req.hdr.max_new), max_seq - static_cast<int>(prompt.size()));
-            for (uint32_t s : req.stop_ids) sp.stop_ids.push_back(static_cast<int32_t>(s));
-
-            uint64_t prefix_hit_ns = 0;
-            auto t_pf0 = std::chrono::steady_clock::now();
-            int cached = prefill_with_prefix_reuse(prompt, prefix_hit_ns);
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
-            double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
-
-            uint64_t rng = sp.seed;
-            std::unordered_map<int32_t, int> counts;
-            zako_think_guard::ThinkLoopGuard think_guard;
-            think_guard.reset();
-            uint32_t completion_tokens = 0;
-            int df_steps = 0, df_acc = 0;
-            bool cancelled = false;
-            auto t_dec0 = std::chrono::steady_clock::now();
-
-            decode_loop(
-                static_cast<int>(prompt.size()), sp, rng, counts, think_guard,
-                [&](int32_t tok) -> bool {
-                    while (zako_ipc::poll_readable(client.fd(), 0)) {
-                        zako_ipc::ZkipHeader chdr{};
-                        std::vector<uint8_t> cpay;
-                        if (!client.recv_frame(chdr, cpay)) { cancelled = true; return false; }
-                        auto cop = static_cast<zako_ipc::Opcode>(chdr.msg_type);
-                        if (cop == zako_ipc::Opcode::CANCEL && chdr.req_id == hdr.req_id) {
-                            cancelled = true; return false;
-                        } else if (cop == zako_ipc::Opcode::QUIT) {
-                            g_stop_requested.store(true); cancelled = true; return false;
-                        } else if (cop == zako_ipc::Opcode::PING) {
-                            client.send_pong(chdr.req_id, cpay.data(), static_cast<uint32_t>(cpay.size()));
+            // 2. Drain cancels
+            std::vector<uint64_t> cancels;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                cancels.swap(pending_cancels);
+                if (!cancels.empty()) {
+                    for (uint64_t cid : cancels) {
+                        for (auto it = pending_adds.begin(); it != pending_adds.end(); ) {
+                            if (it->req_id == cid) {
+                                zako_ipc::ZkipDone d{};
+                                safe_send_done(cid, zako_ipc::FLAG_CANCELLED, d);
+                                it = pending_adds.erase(it);
+                            } else {
+                                ++it;
+                            }
                         }
                     }
-                    uint32_t u_tok = static_cast<uint32_t>(tok);
-                    if (!client.send_tok(hdr.req_id, 0, &u_tok, 1)) { cancelled = true; return false; }
-                    return true;
-                },
-                completion_tokens, df_steps, df_acc);
+                }
+            }
+            for (uint64_t cid : cancels) {
+                for (auto it = active.begin(); it != active.end(); ) {
+                    if (it->req_id == cid) {
+                        finish_slot(*it, true);
+                        it = active.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
 
-            double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
-            zako_ipc::ZkipDone done{};
-            done.completion_tokens = completion_tokens;
-            done.cached_tokens     = static_cast<uint32_t>(cached);
-            done.prefill_tps       = static_cast<float>(static_cast<double>(prompt.size() - cached) / std::max(pf_s, 1e-6));
-            done.decode_tps        = static_cast<float>(static_cast<double>(completion_tokens) / std::max(dec_s, 1e-6));
-            done.prefix_hit_ns     = prefix_hit_ns;
-            done.think_loop_cuts   = static_cast<uint32_t>(think_guard.loop_cuts);
-            client.send_done(hdr.req_id, cancelled ? zako_ipc::FLAG_CANCELLED : 0u, done);
+            // 3. Admit arriving ADD requests while slots are free
+            while (static_cast<int>(active.size()) < max_slots) {
+                PendingAdd pa;
+                bool more_pending = false;
+                {
+                    std::lock_guard<std::mutex> lk(q_mu);
+                    if (pending_adds.empty()) break;
+                    pa = std::move(pending_adds.front());
+                    pending_adds.pop_front();
+                    more_pending = !pending_adds.empty();
+                }
+
+                std::vector<int32_t> prompt;
+                prompt.reserve(pa.req.prompt_ids.size());
+                for (uint32_t id : pa.req.prompt_ids) prompt.push_back(static_cast<int32_t>(id));
+                if (prompt.empty() || static_cast<int>(prompt.size()) >= max_seq) {
+                    safe_send_err(pa.req_id, 400, "Prompt empty or exceeds max_seq");
+                    continue;
+                }
+
+                int sid = pick_free_slot(slot_used, prompt);
+                if (sid < 0) break;
+                slot_used[sid] = true;
+                ensure_slot_kv(sid);
+
+                ActiveSlot as;
+                as.slot_id = sid;
+                as.req_id  = pa.req_id;
+                as.sp.temperature        = pa.req.hdr.temperature;
+                as.sp.top_p              = (pa.req.hdr.top_p > 0.0f) ? pa.req.hdr.top_p : 0.95f;
+                as.sp.top_k              = (pa.req.hdr.top_k > 0u) ? static_cast<int>(pa.req.hdr.top_k) : 64;
+                as.sp.repetition_penalty = (pa.req.hdr.repetition_penalty > 0.0f) ? pa.req.hdr.repetition_penalty : 1.0f;
+                as.sp.seed               = pa.req.hdr.seed ? pa.req.hdr.seed : 42ULL;
+                as.sp.max_new            = std::min(static_cast<int>(pa.req.hdr.max_new), max_seq - static_cast<int>(prompt.size()));
+                for (uint32_t st : pa.req.stop_ids) as.sp.stop_ids.push_back(static_cast<int32_t>(st));
+                as.rng = as.sp.seed;
+                as.think_guard.reset();
+
+                bool single_dflash = active.empty() && !more_pending && assistant.loaded;
+                auto t_pf0 = std::chrono::steady_clock::now();
+                int cached = prefill_slot_with_prefix(sid, prompt, as.prefix_hit_ns, single_dflash);
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+                double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+                as.cached_tokens = static_cast<uint32_t>(cached);
+                as.prefill_tps   = static_cast<float>(static_cast<double>(prompt.size() - cached) / std::max(pf_s, 1e-6));
+                as.pos           = static_cast<int>(prompt.size());
+                as.t_dec0        = std::chrono::steady_clock::now();
+                as.dflash_primed = single_dflash;
+
+                // Emit first token immediately for lowest TTFT
+                int32_t tok0 = sample_from_row(0, as.sp, as.rng, as.counts);
+                as.counts[tok0]++;
+                as.completion_tokens++;
+                as.last_tok = tok0;
+
+                if (!safe_send_tok(as.req_id, tok0)) {
+                    finish_slot(as, true);
+                    continue;
+                }
+                if (is_stop_tok_sp(tok0, as.sp) || static_cast<int>(as.completion_tokens) >= as.sp.max_new || as.pos >= max_seq) {
+                    finish_slot(as, false);
+                    continue;
+                }
+                if (!active.empty()) {
+                    for (auto& ex : active) ex.dflash_primed = false;
+                }
+                active.push_back(std::move(as));
+            }
+
+            if (active.empty()) continue;
+
+            // 4. Decode step: DFlash-2 fast path when active == 1, else true batched FP4 Tensor Core decode!
+            bool has_pending = false;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                has_pending = !pending_adds.empty();
+            }
+
+            if (active.size() == 1 && !has_pending && assistant.loaded && active[0].dflash_primed &&
+                active[0].sp.temperature <= 1e-6f && active[0].sp.repetition_penalty == 1.0f &&
+                active[0].pos + DFlash2Assistant::kBlockSize <= max_seq &&
+                static_cast<int>(active[0].completion_tokens) < active[0].sp.max_new)
+            {
+                ActiveSlot& as = active[0];
+                constexpr int B = DFlash2Assistant::kBlockSize;
+                int32_t block_ids[B];
+                int32_t target_argmax[B];
+
+                assistant.propose_block(
+                    as.last_tok, as.pos, block_ids,
+                    embed_tokens.w_packed, embed_tokens.w_scale, embed_tokens.scale2,
+                    lm_head.w_packed, lm_head.w_scale, lm_head.scale2,
+                    cfg.output_mult, cfg.logit_softcap, cfg.vocab_size,
+                    d_logits, cublas, &fp4_lt, stream);
+
+                forward_batch_slot(as.slot_id, block_ids, B, as.pos, B, true);
+                argmax_rows(B, target_argmax);
+
+                int accepted_draft = 0;
+                bool done_req = false;
+                bool cancel_req = false;
+                int32_t next_anchor = target_argmax[0];
+
+                for (int i = 0; i < B - 1; ++i) {
+                    int32_t t_tok = target_argmax[i];
+                    next_anchor = t_tok;
+                    if (!safe_send_tok(as.req_id, t_tok)) { cancel_req = true; break; }
+                    as.completion_tokens++;
+                    as.counts[t_tok]++;
+                    if (is_stop_tok_sp(t_tok, as.sp) || as.think_guard.observe_and_detect(t_tok) ||
+                        static_cast<int>(as.completion_tokens) >= as.sp.max_new) {
+                        done_req = true;
+                        break;
+                    }
+                    if (t_tok == block_ids[i + 1]) {
+                        accepted_draft++;
+                    } else {
+                        break;
+                    }
+                }
+
+                int committed = accepted_draft + 1;
+                if (!done_req && !cancel_req && accepted_draft == B - 1) {
+                    int32_t bonus = target_argmax[B - 1];
+                    next_anchor = bonus;
+                    if (!safe_send_tok(as.req_id, bonus)) {
+                        cancel_req = true;
+                    } else {
+                        as.completion_tokens++;
+                        as.counts[bonus]++;
+                        if (is_stop_tok_sp(bonus, as.sp) || as.think_guard.observe_and_detect(bonus) ||
+                            static_cast<int>(as.completion_tokens) >= as.sp.max_new) {
+                            done_req = true;
+                        }
+                    }
+                }
+
+                for (int c = 0; c < committed; ++c) slot_cached_tokens[as.slot_id].push_back(block_ids[c]);
+                assistant.materialize_context(committed, as.pos, stream);
+                as.pos += committed;
+                as.last_tok = next_anchor;
+                if (cancel_req || done_req) {
+                    finish_slot(as, cancel_req);
+                    active.clear();
+                }
+            } else {
+                int B = static_cast<int>(active.size());
+                b_slots.resize(B);
+                b_toks.resize(B);
+                b_pos.resize(B);
+                for (int b = 0; b < B; ++b) {
+                    b_slots[b] = active[b].slot_id;
+                    b_toks[b]  = active[b].last_tok;
+                    b_pos[b]   = active[b].pos;
+                    active[b].dflash_primed = false;
+                }
+                forward_batched_decode(b_slots.data(), b_toks.data(), b_pos.data(), B);
+
+                std::vector<ActiveSlot> next_active;
+                next_active.reserve(B);
+                for (int b = 0; b < B; ++b) {
+                    ActiveSlot& as = active[b];
+                    int32_t tok = sample_from_row(b, as.sp, as.rng, as.counts);
+                    as.pos += 1;
+                    as.counts[tok]++;
+                    as.completion_tokens++;
+                    slot_cached_tokens[as.slot_id].push_back(b_toks[b]);
+                    as.last_tok = tok;
+
+                    if (!safe_send_tok(as.req_id, tok)) {
+                        finish_slot(as, true);
+                        continue;
+                    }
+                    if (is_stop_tok_sp(tok, as.sp) || as.think_guard.observe_and_detect(tok) ||
+                        static_cast<int>(as.completion_tokens) >= as.sp.max_new ||
+                        as.pos >= max_seq) {
+                        finish_slot(as, false);
+                        continue;
+                    }
+                    next_active.push_back(std::move(as));
+                }
+                active.swap(next_active);
+            }
         }
+
+        for (auto& as : active) finish_slot(as, true);
         client.close();
+        if (reader.joinable()) reader.join();
         return 0;
     }
 };
@@ -819,6 +1234,7 @@ int main(int argc, char** argv) {
     std::string serve_uds;
     std::string prompt_csv;
     int max_seq = 32768;
+    int max_slots = 1;
     glimmer::SamplingParams sp;
 
     for (int i = 1; i < argc; ++i) {
@@ -840,7 +1256,8 @@ int main(int argc, char** argv) {
         else if (a == "--top-p")       sp.top_p       = std::stof(next_val());
         else if (a == "--top-k")       sp.top_k       = std::stoi(next_val());
         else if (a == "--seed")        sp.seed        = std::stoull(next_val());
-        else if (a == "--max-slots" || a == "--kv-cache-dtype" || a == "--kv-budget-gib" || a == "--kv" || a == "--mode" || a == "--dflash" || a == "--vision") {
+        else if (a == "--max-slots")    max_slots      = std::stoi(next_val());
+        else if (a == "--kv-cache-dtype" || a == "--kv-budget-gib" || a == "--kv" || a == "--mode" || a == "--dflash" || a == "--vision") {
             (void)next_val();
         } else if (a == "--ipc-batch") {
             // single-slot native engine
@@ -853,7 +1270,7 @@ int main(int argc, char** argv) {
     }
 
     glimmer::GlimmerEngine eng;
-    eng.load_model(model_path, assistant_path, max_seq);
+    eng.load_model(model_path, assistant_path, max_seq, max_slots);
 
     if (!serve_uds.empty()) {
         return eng.run_serve_uds(serve_uds);
