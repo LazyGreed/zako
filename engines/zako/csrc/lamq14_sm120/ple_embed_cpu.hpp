@@ -721,8 +721,16 @@ public:
         struct stat st_buf;
         fstat(idx_fd, &st_buf);
         idx_size = (size_t)st_buf.st_size;
-        idx_mm = mmap(nullptr, idx_size, PROT_READ, MAP_PRIVATE, idx_fd, 0);
+        const bool want_populate = (std::getenv("ZAKO_MMAP_POPULATE") && std::atoi(std::getenv("ZAKO_MMAP_POPULATE")) != 0);
+        int mmap_flags = MAP_PRIVATE;
+#ifdef MAP_POPULATE
+        if (want_populate) mmap_flags |= MAP_POPULATE;
+#endif
+        idx_mm = mmap(nullptr, idx_size, PROT_READ, mmap_flags, idx_fd, 0);
         if (idx_mm == MAP_FAILED) throw std::runtime_error("mmap ple_ngram_index.bin failed");
+#ifdef MADV_RANDOM
+        madvise(idx_mm, idx_size, want_populate ? MADV_WILLNEED : MADV_RANDOM);
+#endif
         bucket_ids = reinterpret_cast<const uint8_t*>(idx_mm);
         block_prefix = reinterpret_cast<const uint32_t*>(bucket_ids + num_rows);
 

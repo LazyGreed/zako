@@ -943,7 +943,7 @@
             }
             if (on_tokens && n_emit > 0) on_tokens(emit_buf, n_emit);
 
-            if (need_sample && !used_lookup) {
+            if (!used_lookup) {
                 float ar_tps = 1000.0f / std::max(1.0f, cost_model.ar_ms);
                 float best_df_tps = 0.0f;
                 for (int wi = 0; wi < cost_model.num_widths; ++wi) {

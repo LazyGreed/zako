@@ -2561,15 +2561,34 @@ __global__ void moe_bucket_tokens_kernel(
     }
     __syncthreads();
 
-    if (threadIdx.x == 0) {
-        int sum = 0;
-        for (int e = 0; e < num_experts; ++e) {
-            s_offsets[e] = sum;
-            exp_offsets[e] = sum;
-            exp_counts[e]  = s_counts[e];
-            sum += s_counts[e];
-            s_counts[e] = 0;
+    __shared__ int32_t s_warp_sums[4];
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    int c_own = 0;
+    int exc_own = 0;
+    if (tid < 128) {
+        c_own = (tid < num_experts) ? s_counts[tid] : 0;
+        int val = c_own;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            int n = __shfl_up_sync(0xffffffffu, val, off);
+            if (lane >= off) val += n;
         }
+        exc_own = val - c_own;
+        if (lane == 31) s_warp_sums[warp_id] = val;
+    }
+    __syncthreads();
+    if (tid < num_experts) {
+        int warp_base = 0;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (w < warp_id) warp_base += s_warp_sums[w];
+        }
+        const int off = warp_base + exc_own;
+        s_offsets[tid]   = off;
+        exp_offsets[tid] = off;
+        exp_counts[tid]  = c_own;
+        s_counts[tid]    = 0;
     }
     __syncthreads();
 

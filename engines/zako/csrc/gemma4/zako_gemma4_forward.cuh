@@ -1116,32 +1116,56 @@ struct BatchDecodeGraphKeyHash {
 
 struct BatchDecodeGraphCache {
     static constexpr int    kMinB       = 2;
-    static constexpr int    kMaxB       = 4;
-    static constexpr size_t kMaxEntries = 16;
+    static constexpr int    kMaxB       = 16;
+    static constexpr size_t kMaxEntries = 32;
 
-    std::unordered_map<BatchDecodeGraphKey, cudaGraphExec_t, BatchDecodeGraphKeyHash> entries;
+    struct Entry {
+        cudaGraphExec_t exec = nullptr;
+        uint64_t        last_used = 0;
+    };
+
+    std::unordered_map<BatchDecodeGraphKey, Entry, BatchDecodeGraphKeyHash> entries;
+    uint64_t lru_clock = 0;
 
     ~BatchDecodeGraphCache() { clear(); }
 
     void clear() {
         for (auto& kv : entries) {
-            if (kv.second != nullptr) {
-                cudaGraphExecDestroy(kv.second);
+            if (kv.second.exec != nullptr) {
+                cudaGraphExecDestroy(kv.second.exec);
             }
         }
         entries.clear();
+        lru_clock = 0;
     }
 
-    cudaGraphExec_t find(const BatchDecodeGraphKey& key) const {
+    cudaGraphExec_t find(const BatchDecodeGraphKey& key) {
         auto it = entries.find(key);
-        return (it != entries.end()) ? it->second : nullptr;
+        if (it == entries.end()) return nullptr;
+        it->second.last_used = ++lru_clock;
+        return it->second.exec;
     }
 
     void insert(const BatchDecodeGraphKey& key, cudaGraphExec_t exec) {
-        if (entries.size() >= kMaxEntries) {
-            clear();
+        auto existing = entries.find(key);
+        if (existing != entries.end()) {
+            if (existing->second.exec != nullptr && existing->second.exec != exec) {
+                cudaGraphExecDestroy(existing->second.exec);
+            }
+            existing->second = Entry{exec, ++lru_clock};
+            return;
         }
-        entries[key] = exec;
+        if (entries.size() >= kMaxEntries) {
+            auto victim = entries.begin();
+            for (auto it = entries.begin(); it != entries.end(); ++it) {
+                if (it->second.last_used < victim->second.last_used) victim = it;
+            }
+            if (victim->second.exec != nullptr) {
+                cudaGraphExecDestroy(victim->second.exec);
+            }
+            entries.erase(victim);
+        }
+        entries[key] = Entry{exec, ++lru_clock};
     }
 };
 

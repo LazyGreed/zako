@@ -1169,7 +1169,8 @@ int main(int argc, char** argv) {
 
                     if (eng.d_kv_page_table != nullptr) {
                         const auto& cand = pending[chosen_idx];
-                        int peak_toks = std::min(max_ctx_limit, (int)cand.prompt.size() + std::min(cand.max_new, kv_admit_headroom) + 1);
+                        const int spec_headroom = allow_batch_dflash ? std::max(0, eng.df_verify_T - 1) : 0;
+                        int peak_toks = std::min(max_ctx_limit, (int)cand.prompt.size() + std::min(cand.max_new, kv_admit_headroom) + 1 + spec_headroom);
                         int res_pg = eng.kv_pages_needed_for(peak_toks);
                         int prompt_pg = eng.kv_pages_needed_for((int)cand.prompt.size() + 2);
                         int total_cap_pg = eng.kv_total_capacity_pages();
@@ -1284,7 +1285,8 @@ int main(int argc, char** argv) {
 
                 // reset_slot (also used by radix restore) clears the previous reservation.
                 if (eng.d_kv_page_table != nullptr) {
-                    int peak_toks = std::min(max_ctx_limit, (int)next_r.prompt.size() + std::min(next_r.max_new, kv_admit_headroom) + 1);
+                    const int spec_headroom = allow_batch_dflash ? std::max(0, eng.df_verify_T - 1) : 0;
+                    int peak_toks = std::min(max_ctx_limit, (int)next_r.prompt.size() + std::min(next_r.max_new, kv_admit_headroom) + 1 + spec_headroom);
                     if (free_sl < (int)eng.slot_kv_reserved_pages.size()) {
                         eng.slot_kv_reserved_pages[free_sl] = eng.kv_pages_needed_for(peak_toks);
                     }
