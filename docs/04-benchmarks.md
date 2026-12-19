@@ -71,9 +71,17 @@ All live cluster measurements below were collected on commit `9df1466` (`v0.1.2`
 - **Cold 4K prefill** (`4,052` tok): `1.409 s` -> **2,876 tok/s**.
 - **Graph warmup**: 2 batch decode graphs pre-captured in `9.0 ms` prior to `READY`.
 
-## 3. Legacy Profile A: RTX 3050 6 GB (`sm_86`)
+## 3. RTX 3050 6 GB Laptop (`sm_86`, Profile A Constrained)
 
-- **`qwen4-35b-a3b` (`zako-core`, Q4_K_M + DFlash2)**: `43.2 tok/s` decode (hybrid spec, avg accept `4.31`), `24.6 tok/s` (nospec), `229.5 tok/s` prefill (`256K` INT4 KV), `4,743 MiB` VRAM + `8,417 MiB` pinned RAM (`8.93 GiB` RSS).
+### `qwen4-35b-a3b` (`zako-core`, Cyber Q4_K_M + DFlash2, 128K INT4 KV-UVA, 4,717–4,720 MiB VRAM + 8,400–8,419 MiB pinned RAM)
+
+| Mode / Concurrency | Decode Agg (tok/s) | Decode / Slot (tok/s) | Notes |
+| --- | ---: | ---: | --- |
+| `B=1` `nospec` (`128t`, `T=0.0`) | 22.9 | 22.9 | `4,720 MiB` VRAM, `8,419 MiB` pinned RAM |
+| `B=1` `hybrid` (`DFlash2`, `128t`, `T=0.0`) | **28.5** | **28.5** | `avg_accept=2.117`, `0-DIFF` vs `nospec` |
+| `B=4` `nospec` (`paged_kv=1`, `128t`) | **32.1** | 8.0 | `step_ms=124.74`, `4,719 MiB` VRAM |
+
+- **Cold 4K prefill** (`4,050` tok, `max_seq=131072`, INT4 KV-UVA): `8.592 s` -> **471.3 tok/s**.
 
 ## Certification Artifacts
 

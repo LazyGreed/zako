@@ -68,14 +68,14 @@
       "memory": "12,876 MiB VRAM (4 slots)"
     },
     {
-      "hardware": "RTX 3050 6 GB (legacy Profile A)",
+      "hardware": "RTX 3050 6 GB Laptop (Profile A)",
       "arch": "sm_86",
       "backend": "zako-core",
       "model": "qwen4-35b-a3b (Q4_K_M + DFlash2)",
       "build": "make -C engines/zako core ARCH=sm_86 -j4",
-      "prefill": "229.5 tok/s (256K INT4 KV)",
-      "decode": "43.2 (hybrid) \u00b7 24.6 (nospec) tok/s",
-      "memory": "4,743 MiB VRAM \u00b7 8.4 GiB RAM"
+      "prefill": "471.3 tok/s (4K, INT4 KV-UVA)",
+      "decode": "28.5 (B=1 hybrid) \u00b7 22.9 (B=1 nospec) \u00b7 32.1 (B=4) agg tok/s",
+      "memory": "4,717 MiB VRAM \u00b7 8,400 MiB pinned RAM"
     }
   ],
   "measurement_note": "All 4 live cluster rows measured on commit 9df1466 via standardized /v1/chat/completions requests (T=0.0, max_tokens=128). Decode reports peak aggregate tok/s across effort=off / high / xhigh; see Benchmarks for full per-effort matrices and 128K B=32 stress results.",

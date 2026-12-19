@@ -26,7 +26,7 @@ All 4 live cluster rows measured on commit 9df1466 via standardized /v1/chat/com
 | **NVIDIA GB10 (121.7 GiB UMA)** (`sm_121a`) | `gemma-4-26b-a4b-it (NVFP4 MoE)` (`zako-gemma4`) | 2,796 tok/s (4K, 19.3x cached) | 75.2 (B=1) · 124.4 (B=8) · 145.0 (B=16) agg tok/s | 48.5 GiB UMA (16 slots) |
 | **RTX 5070 Ti (16 GiB, Profile A)** (`sm_120a`) | `qwen4-35b-a3b (LAMQ14 hybrid)` (`zako-lamq14`) | 2,370 tok/s (4K) | 32.1 (B=1) · 57.1 (B=4) · 75.3 (B=8) agg tok/s | 9,958 MiB VRAM (8 slots) |
 | **RTX 5070 Ti (16 GiB, Profile A)** (`sm_120a`) | `gemma-4-12b-it (NVFP4 dense)` (`zako-gemma4`) | 2,876 tok/s (4K) | 54.8 (B=1) · 60.5 (B=2) · 63.7 (B=4) agg tok/s | 12,876 MiB VRAM (4 slots) |
-| **RTX 3050 6 GB (legacy Profile A)** (`sm_86`) | `qwen4-35b-a3b (Q4_K_M + DFlash2)` (`zako-core`) | 229.5 tok/s (256K INT4 KV) | 43.2 (hybrid) · 24.6 (nospec) tok/s | 4,743 MiB VRAM · 8.4 GiB RAM |
+| **RTX 3050 6 GB Laptop (Profile A)** (`sm_86`) | `qwen4-35b-a3b (Q4_K_M + DFlash2)` (`zako-core`) | 471.3 tok/s (4K, INT4 KV-UVA) | 28.5 (B=1 hybrid) · 22.9 (B=1 nospec) · 32.1 (B=4) agg tok/s | 4,717 MiB VRAM · 8,400 MiB pinned RAM |
 
 Full per-effort (`off` vs `high`/`xhigh`), `19.26×` prefix-cache speedup, and `128K` context @ `B=32` (`32/32 PASS`) matrices: **[docs/04-benchmarks.md](docs/04-benchmarks.md)**.
 
