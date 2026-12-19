@@ -127,6 +127,20 @@ inline void Qwen4IQEngine::init(
         swap_bounce_cap = 8ULL * 2ULL * 1024ULL * 1024ULL; // 16 MiB batched 8-slot pinned bounce pool
         pinned_alloc(&h_swap_bounce, swap_bounce_cap, cudaHostAllocDefault, "h_swap_bounce");
     }
+    if (!ev_cold_backup_done) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_cold_backup_done, cudaEventDisableTiming));
+    }
+    if (!h_cold_backup_pool && h_exp_uva != nullptr) {
+        const size_t backup_mib = bw_contract::expert_backup_mib_from_env();
+        if (backup_mib > 0) {
+            const size_t stride = 2ULL * 1024ULL * 1024ULL;
+            const size_t cap = backup_mib * 1024ULL * 1024ULL;
+            if (cudaHostAlloc(&h_cold_backup_pool, cap, cudaHostAllocDefault) == cudaSuccess) {
+                cold_backup_pool_cap = cap;
+                cold_backup_ring.init(h_cold_backup_pool, cap, stride);
+            }
+        }
+    }
     cpu_cold_threads = std::min(cpu_cold_threads, hw_profile.max_cpu_threads);
     if (const char* e = std::getenv("BW_CPU_THREADS")) { int v = atoi(e); if (v >= 1 && v <= hw_profile.max_cpu_threads) cpu_cold_threads = v; else if (v > hw_profile.max_cpu_threads) cpu_cold_threads = hw_profile.max_cpu_threads; }
     if (const char* e = std::getenv("BW_ADAPTIVE_SPEC")) use_adaptive_spec = (atoi(e) != 0);
@@ -1656,6 +1670,7 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
 
         // Wave 5: Carve Zero-Extra-VRAM Union-KV staging buffer from unused Phase 2b arena tail!
         if (const char* e = std::getenv("ZAKO_KV_STAGE")) use_kv_stage = (atoi(e) != 0);
+        use_kv_prefetch_lookahead = zako_kv::kv_prefetch_lookahead_enabled();
         size_t qsa_tail = (arena_bytes > off) ? (arena_bytes - off) : 0;
         if (use_kv_stage && kv_in_uva && (kv_mode == 2 || kv_mode == 3) && qsa_tail >= (10ULL << 20)) {
             int cap_g = (qsa_tail >= (38ULL << 20)) ? 16384 : ((qsa_tail >= (20ULL << 20)) ? 8192 : 4096);

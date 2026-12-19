@@ -335,6 +335,27 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
     bool do_prof, double& pt0) {
     const auto& lw = layers[l];
     const bool tree_on = (tree_verify_active && is_verify);
+    // Opt-in 1-layer-early async host-KV prefetch for next full-attention layer (exact math unchanged)
+    if (!in_graph_capture && use_kv_prefetch_lookahead && kv_in_uva && kv_pool.host_pages() > 0 &&
+        uva_pf_stream != nullptr && (l + 1) < NUM_LAYERS && ((l + 1) & 3) == 3) {
+        const int next_qi = (l + 1) >> 2;
+        if (next_qi < 10 && d_k_cache[next_qi] != nullptr && d_v_cache[next_qi] != nullptr) {
+            const int cur_seq = (pos_ptr == nullptr) ? (pos_imm + B) : std::min(max_seq, slot_max_seq);
+            const size_t pf_bytes = (size_t)std::min(std::max(cur_seq, 0), 4096) * 256;
+            if (pf_bytes > 0) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+                cudaMemLocation dev_loc{};
+                dev_loc.type = cudaMemLocationTypeDevice;
+                dev_loc.id = 0;
+                cudaMemPrefetchAsync(d_k_cache[next_qi], pf_bytes, dev_loc, 0, uva_pf_stream);
+                cudaMemPrefetchAsync(d_v_cache[next_qi], pf_bytes, dev_loc, 0, uva_pf_stream);
+#else
+                cudaMemPrefetchAsync(d_k_cache[next_qi], pf_bytes, 0, uva_pf_stream);
+                cudaMemPrefetchAsync(d_v_cache[next_qi], pf_bytes, 0, uva_pf_stream);
+#endif
+            }
+        }
+    }
     // Attention Hyper-Connection Input Mix
     run_layer_hc_down_inj(lw.ahc_down_inj, B, exact_path, need_dense_q8);
     if (gpu_sm_major >= 12 && B >= 512 && !need_dense_q8 && lw.ahc_up.is_s8tc && lw.ahc_up.N == HC_DIM && lw.ahc_up.K == 256) {

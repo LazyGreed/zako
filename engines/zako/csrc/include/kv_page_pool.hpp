@@ -147,6 +147,13 @@ inline int32_t dynamic_kv_min_warm_slabs() {
 }
 
 // Idle hysteresis window (seconds) before reclaiming unused dynamic KV slabs (default 60).
+// Opt-in 1-layer-early sparse/tiered KV block prefetch (default off).
+inline bool kv_prefetch_lookahead_enabled() {
+    const char* env = std::getenv("ZAKO_KV_PREFETCH_LOOKAHEAD");
+    if (!env || env[0] == '\0') return false;
+    return env[0] == '1' || env[0] == 't' || env[0] == 'T' || env[0] == 'y' || env[0] == 'Y';
+}
+
 inline int64_t dynamic_kv_shrink_idle_sec() {
     const char* env = std::getenv("ZAKO_KV_SHRINK_IDLE_SEC");
     if (env == nullptr || env[0] == '\0') {
@@ -834,6 +841,53 @@ public:
         return valid_phys_page(phys_page) ? refcount_[static_cast<size_t>(phys_page)] : 0U;
     }
 
+    // Mark a physical page as speculatively prefetched (wrong guesses evict first).
+    void mark_speculative_prefetch(int32_t phys_page) {
+        if (phys_page < 0) return;
+        const size_t idx = static_cast<size_t>(phys_page);
+        if (idx >= speculative_prefetch_.size()) {
+            speculative_prefetch_.resize(idx + 1, 0U);
+        }
+        if (speculative_prefetch_[idx] == 0U) {
+            speculative_prefetch_[idx] = 1U;
+            speculative_prefetch_queue_.push_back(phys_page);
+            ++speculative_prefetch_count_;
+        }
+    }
+
+    // Promote a speculatively prefetched page once attention confirms it is used.
+    void confirm_prefetch_used(int32_t phys_page) noexcept {
+        if (phys_page < 0) return;
+        const size_t idx = static_cast<size_t>(phys_page);
+        if (idx < speculative_prefetch_.size() && speculative_prefetch_[idx] != 0U) {
+            speculative_prefetch_[idx] = 0U;
+            if (speculative_prefetch_count_ > 0) --speculative_prefetch_count_;
+        }
+    }
+
+    bool is_speculative_prefetch(int32_t phys_page) const noexcept {
+        if (phys_page < 0) return false;
+        const size_t idx = static_cast<size_t>(phys_page);
+        return idx < speculative_prefetch_.size() && speculative_prefetch_[idx] != 0U;
+    }
+
+    // Pop an unused speculatively prefetched page first before touching hot LRU pages.
+    int32_t pop_evict_first_speculative_page() noexcept {
+        while (!speculative_prefetch_queue_.empty()) {
+            const int32_t p = speculative_prefetch_queue_.back();
+            speculative_prefetch_queue_.pop_back();
+            if (p >= 0 && static_cast<size_t>(p) < speculative_prefetch_.size() &&
+                speculative_prefetch_[static_cast<size_t>(p)] != 0U) {
+                speculative_prefetch_[static_cast<size_t>(p)] = 0U;
+                if (speculative_prefetch_count_ > 0) --speculative_prefetch_count_;
+                return p;
+            }
+        }
+        return -1;
+    }
+
+    size_t speculative_prefetch_count() const noexcept { return speculative_prefetch_count_; }
+
     bool is_host_page(int32_t phys_page) const noexcept {
         return valid_phys_page(phys_page) && phys_page >= vram_pages_;
     }
@@ -935,6 +989,9 @@ private:
     EvictCallback on_evict_pages_;
     bool vram_evict_exhausted_ = false;
     MemAvailableReader mem_available_reader_;
+    std::vector<uint8_t> speculative_prefetch_;
+    std::vector<int32_t> speculative_prefetch_queue_;
+    size_t speculative_prefetch_count_ = 0;
     MemAvailableGuard mem_guard_;
 };
 

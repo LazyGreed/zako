@@ -173,6 +173,12 @@ inline int Qwen4IQEngine::adapt_hot_experts_ewma(int max_swaps_per_layer, float 
         for (int base_i = 0; base_i < n_swaps; base_i += chunk_limit) {
             int end_i = std::min(n_swaps, base_i + chunk_limit);
             execs.clear();
+            if (cold_backup_inflight && ev_cold_backup_done) {
+                CUDA_CHECK(cudaEventSynchronize(ev_cold_backup_done));
+                cold_backup_ring.mark_all_staged_ready();
+                cold_backup_inflight = false;
+            }
+            bool any_d2h = false;
             for (int i = base_i; i < end_i; ++i) {
                 int l = cands[i].l, he = cands[i].he, ve = cands[i].ve;
                 auto& lw = layers[l];
@@ -180,14 +186,26 @@ inline int Qwen4IQEngine::adapt_hot_experts_ewma(int max_swaps_per_layer, float 
                 uint8_t* vptr = const_cast<uint8_t*>(lw.h_ptrs[ve]);
                 size_t host_off = (size_t)(lw.h_ptrs[he] - d_exp_uva_dev);
                 uint8_t* hptr_host = h_exp_uva + host_off;
-                uint8_t* bounce = h_swap_bounce + (size_t)execs.size() * max_bsz;
                 size_t bsz = exp_blob_bytes(l, he);
-                CUDA_CHECK(cudaMemcpyAsync(bounce, vptr, bsz, cudaMemcpyDeviceToHost, exp_copy_stream));
+                const uint8_t* pre_src = nullptr;
+                size_t pre_sz = 0;
+                uint8_t* bounce = nullptr;
+                if (cold_backup_ring.enabled() && cold_backup_ring.take_backup(l, ve, &pre_src, &pre_sz) && pre_sz == bsz) {
+                    // Zero-stall hit: cold expert already backed up in pinned RAM; skip D2H completely.
+                    bounce = const_cast<uint8_t*>(pre_src);
+                } else {
+                    bounce = h_swap_bounce + (size_t)execs.size() * max_bsz;
+                    CUDA_CHECK(cudaMemcpyAsync(bounce, vptr, bsz, cudaMemcpyDeviceToHost, exp_copy_stream));
+                    any_d2h = true;
+                }
+                cold_backup_ring.invalidate(l, he);
                 execs.push_back({l, he, ve, bsz, host_off, vptr, hptr_host, bounce, lw.h_ptrs_staged[he]});
                 dirty[l] = true;
             }
             if (execs.empty()) continue;
-            CUDA_CHECK(cudaStreamSynchronize(exp_copy_stream));
+            if (any_d2h) {
+                CUDA_CHECK(cudaStreamSynchronize(exp_copy_stream));
+            }
             for (const auto& sw : execs) {
                 CUDA_CHECK(cudaMemcpyAsync(sw.vptr, sw.hptr_host, sw.bsz, cudaMemcpyHostToDevice, exp_copy_stream));
             }
@@ -258,6 +276,7 @@ inline int Qwen4IQEngine::adapt_hot_experts_ewma(int max_swaps_per_layer, float 
         update_stage_decode_cache_incremental();
     }
     rebalance_epoch++;
+    prefetch_cold_expert_backups(16);
     return total_swaps;
 }
 
@@ -406,3 +425,44 @@ inline void Qwen4IQEngine::profile_step_latency() {
     reset_state();
 }
 
+
+inline void Qwen4IQEngine::prefetch_cold_expert_backups(int max_experts) {
+    if (!cold_backup_ring.enabled() || !exp_copy_stream || !ev_cold_backup_done || !h_exp_uva) return;
+    if (cold_backup_inflight) {
+        if (cudaEventQuery(ev_cold_backup_done) != cudaSuccess) return;
+        cold_backup_ring.mark_all_staged_ready();
+        cold_backup_inflight = false;
+    }
+    struct ColdCand { float score; int l, e; size_t bsz; };
+    std::vector<ColdCand> cands;
+    cands.reserve(256);
+    for (int l = 0; l < NUM_LAYERS; ++l) {
+        const auto& lw = layers[l];
+        for (int e = 0; e < NUM_EXPERTS; ++e) {
+            if (!lw.in_vram[e] || cold_backup_ring.is_staged_or_ready(l, e)) continue;
+            size_t bsz = exp_blob_bytes(l, e);
+            if (bsz == 0 || bsz > cold_backup_ring.slot_stride()) continue;
+            float sc = (!h_exp_ewma.empty()) ? h_exp_ewma[(size_t)l * NUM_EXPERTS + e] : 0.0f;
+            cands.push_back({sc, l, e, bsz});
+        }
+    }
+    if (cands.empty()) return;
+    int take = std::min((int)cands.size(), std::max(1, max_experts));
+    std::partial_sort(cands.begin(), cands.begin() + take, cands.end(),
+                      [](const ColdCand& a, const ColdCand& b) { return a.score < b.score; });
+    int staged = 0;
+    for (int i = 0; i < take; ++i) {
+        uint8_t* dst = nullptr;
+        if (!cold_backup_ring.stage_backup(cands[i].l, cands[i].e, cands[i].bsz, &dst)) continue;
+        const uint8_t* vptr = layers[cands[i].l].h_ptrs[cands[i].e];
+        if (cudaMemcpyAsync(dst, vptr, cands[i].bsz, cudaMemcpyDeviceToHost, exp_copy_stream) == cudaSuccess) {
+            staged++;
+        } else {
+            cold_backup_ring.invalidate(cands[i].l, cands[i].e);
+        }
+    }
+    if (staged > 0) {
+        CUDA_CHECK(cudaEventRecord(ev_cold_backup_done, exp_copy_stream));
+        cold_backup_inflight = true;
+    }
+}

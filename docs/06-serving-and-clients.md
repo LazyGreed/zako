@@ -29,6 +29,9 @@ CARGO_BUILD_JOBS=2 cargo build --release -p zako-fe -p zako-worker
 - `ZAKO_GEMMA4_WARMUP_BATCHES=1,4,8,16`: Pre-captures CUDA Graph decode batches before reporting `READY` (`9–52 ms`).
 - `ZAKO_GEMMA4_MOE_TC=0|1|2`: Grouped NVFP4 MoE mode (`0`=scalar `cp.async`, `1`=auto TC at `B >= 32` [default], `2`=force TC).
 - `ZAKO_DYNAMIC_KV=0|1` (default `0`): Opt-in dynamic KV slab allocation & idle reclamation (`cudaMallocAsync` + `cudaMemPoolTrimTo` with `cudaHostAllocMapped` fallback). Recommended on unified-memory / co-hosted nodes (e.g. GB10 UMA); leave `0` (eager) on dedicated discrete GPUs for lowest tail latency.
+- `ZAKO_EXPERT_BACKUP_MIB=1024`: Pinned host backup ring (default `1024 MiB`, `0` = legacy sync bounce) for async idle-PCIe cold-expert backup and zero-stall VRAM eviction in `zako-core`.
+- `ZAKO_DFLASH_PRUNED_VOCAB=40000` & `ZAKO_DFLASH_PROMPT_TOKENS=1024` & `ZAKO_DFLASH_SELECTOR_CACHE_MIB=16`: Opt-in zero-copy pruned LM-head Top-16 table with dynamic active-prompt token injection (`0` = full vocab) in `zako-lamq14` DFlash2.
+- `ZAKO_KV_PREFETCH_LOOKAHEAD=1`: Opt-in 1-layer-early async host-KV prefetch on `uva_pf_stream` for host-tiered full-attention layers (bit-identical attention math, default `0`).
 - `ZAKO_KV_MIN_WARM_SLABS` (default `2`) & `ZAKO_KV_SHRINK_IDLE_SEC` (default `60`): Minimum warm 16-page slabs retained and idle hysteresis window (seconds) before reclaiming unused dynamic KV slabs.
 - `ZAKO_HOST_KV_CAP_MIB` / `ZAKO_HOST_KV_HEADROOM_MIB`: Caps Tier-1 host spill KV slabs while keeping OS memory headroom.
 - `ZAKO_BATCH_INVARIANT=1`: Deterministic debug mode for cross-batch parity audits.

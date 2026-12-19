@@ -1,5 +1,6 @@
 #pragma once
 #include "lamq_alloc_ledger.hpp"
+#include "dflash_active_vocab.hpp"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1511,6 +1512,51 @@ __global__ void df_logits_topk16_stage1_sm120_kernel(
     }
 }
 
+// Stage-1 Top-16 over zero-copy ActiveVocabTable[active_vocab] -> emits ORIGINAL full vocab IDs
+__global__ void df_logits_topk16_pruned_stage1_sm120_kernel(
+    const float* __restrict__ logits,       // [7, full_vocab]
+    const int32_t* __restrict__ active_ids, // [active_vocab]
+    float* __restrict__ part_v,             // [7, DF_TOPK_BLOCKS, 16]
+    int* __restrict__ part_i,               // [7, DF_TOPK_BLOCKS, 16]
+    int full_vocab,
+    int active_vocab
+) {
+    int s = blockIdx.y;
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+    const float* row = logits + (size_t)s * full_vocab;
+
+    float best_v = -1e30f;
+    int best_i = 0;
+    int total_threads = DF_TOPK_BLOCKS * blockDim.x;
+    int start = b * blockDim.x + tid;
+    for (int idx = start; idx < active_vocab; idx += total_threads) {
+        int full_id = active_ids[idx];
+        float v = row[full_id];
+        if (v > best_v) { best_v = v; best_i = full_id; }
+    }
+    __shared__ float sv[128];
+    __shared__ int si[128];
+    sv[tid] = best_v;
+    si[tid] = best_i;
+    __syncthreads();
+    if (tid == 0) {
+        float* ov = part_v + ((size_t)s * DF_TOPK_BLOCKS + b) * 16;
+        int* oi = part_i + ((size_t)s * DF_TOPK_BLOCKS + b) * 16;
+        for (int k = 0; k < 16; ++k) {
+            float mv = -1e30f;
+            int mi = -1;
+            int mj = -1;
+            for (int j = 0; j < 128; ++j) {
+                if (sv[j] > mv) { mv = sv[j]; mi = si[j]; mj = j; }
+            }
+            ov[k] = mv;
+            oi[k] = (mi >= 0) ? mi : 0;
+            if (mj >= 0) sv[mj] = -1e30f;
+        }
+    }
+}
+
 // Stage-2 Top-16 across DF_TOPK_BLOCKS blocks
 // Grid: (7), Block: (128)
 __global__ void df_logits_topk16_stage2_sm120_kernel(
@@ -2109,10 +2155,44 @@ struct DFlash2SM120 {
         }
     }
 
+    bw_contract::ActiveVocabTable active_vocab;
+    int32_t* d_active_vocab_ids = nullptr;
+    int d_active_vocab_cap = 0;
+
+    void init_active_vocab(int full_vocab) {
+        int base_v = bw_contract::dflash_pruned_vocab_from_env();
+        int prompt_v = bw_contract::dflash_prompt_tokens_from_env();
+        if (base_v <= 0 || base_v >= full_vocab) return;
+        active_vocab.init(full_vocab, base_v, prompt_v);
+        int max_cap = base_v + prompt_v;
+        if (!d_active_vocab_ids || d_active_vocab_cap < max_cap) {
+            if (d_active_vocab_ids) cudaFree(d_active_vocab_ids);
+            CUDA_CHECK(cudaMalloc(&d_active_vocab_ids, (size_t)max_cap * sizeof(int32_t)));
+            d_active_vocab_cap = max_cap;
+        }
+        CUDA_CHECK(cudaMemcpy(d_active_vocab_ids, active_vocab.active_ids().data(),
+                              (size_t)active_vocab.active_count() * sizeof(int32_t),
+                              cudaMemcpyHostToDevice));
+    }
+
+    template <typename IntT>
+    void update_active_vocab_from_prompt(const IntT* toks, int n_tok, cudaStream_t stream) {
+        if (!active_vocab.enabled() || !d_active_vocab_ids) return;
+        active_vocab.inject_prompt_tokens(toks, n_tok);
+        CUDA_CHECK(cudaMemcpyAsync(d_active_vocab_ids, active_vocab.active_ids().data(),
+                                   (size_t)active_vocab.active_count() * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+    }
+
     // Finish draft: Top-16 from target logits[7, VOCAB] + hproj + Selector -> d_out_block[8]
     void finish_draft(const float* d_logits_7, int vocab, cudaStream_t stream, int n_draft = 7) {
-        df_logits_topk16_stage1_sm120_kernel<<<dim3(DF_TOPK_BLOCKS, n_draft), 128, 0, stream>>>(
-            d_logits_7, d_part_v, d_part_i, vocab);
+        if (active_vocab.enabled() && d_active_vocab_ids != nullptr && active_vocab.active_count() > 0) {
+            df_logits_topk16_pruned_stage1_sm120_kernel<<<dim3(DF_TOPK_BLOCKS, n_draft), 128, 0, stream>>>(
+                d_logits_7, d_active_vocab_ids, d_part_v, d_part_i, vocab, active_vocab.active_count());
+        } else {
+            df_logits_topk16_stage1_sm120_kernel<<<dim3(DF_TOPK_BLOCKS, n_draft), 128, 0, stream>>>(
+                d_logits_7, d_part_v, d_part_i, vocab);
+        }
         df_logits_topk16_stage2_sm120_kernel<<<n_draft, 128, 0, stream>>>(
             d_part_v, d_part_i, d_top16_v, d_top16_i);
         finish_draft_from_top16(n_draft, stream);

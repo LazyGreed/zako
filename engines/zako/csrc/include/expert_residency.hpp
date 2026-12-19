@@ -1370,4 +1370,186 @@ private:
     double   window_gain_us_            = 0.0;
 };
 
+
+// ---------------------------------------------------------------------------
+// ColdExpertBackupRing: Async idle-PCIe backup ring for zero-stall VRAM swaps.
+// Controlled by ZAKO_EXPERT_BACKUP_MIB (default 1024 MiB, 0 = disabled).
+// When a cold VRAM expert is pre-backed up in pinned host RAM, eviction skips
+// blocking D2H and executes an O(1) host backup handoff + immediate H2D load.
+// ---------------------------------------------------------------------------
+inline size_t expert_backup_mib_from_env() {
+    const char* env = std::getenv("ZAKO_EXPERT_BACKUP_MIB");
+    if (!env || env[0] == '\0') return 1024ULL;
+    long v = std::strtol(env, nullptr, 10);
+    return (v <= 0) ? 0ULL : static_cast<size_t>(v);
+}
+
+class ColdExpertBackupRing {
+public:
+    struct Slot {
+        int layer = -1;
+        int expert = -1;
+        size_t offset = 0;
+        size_t bytes = 0;
+        uint64_t lru_tick = 0;
+        bool staged = false;
+        bool ready = false;
+    };
+
+    struct Stats {
+        uint64_t backups_staged = 0;
+        uint64_t backup_hits = 0;
+        uint64_t backup_misses = 0;
+        uint64_t invalidations = 0;
+        uint64_t bytes_saved_d2h = 0;
+    };
+
+    void init(uint8_t* pinned_base, size_t capacity_bytes, size_t slot_stride_bytes) {
+        reset();
+        if (!pinned_base || capacity_bytes == 0 || slot_stride_bytes == 0) return;
+        size_t n = capacity_bytes / slot_stride_bytes;
+        if (n == 0) return;
+        base_ = pinned_base;
+        slot_stride_ = slot_stride_bytes;
+        slots_.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            slots_[i].offset = i * slot_stride_bytes;
+        }
+        enabled_ = true;
+    }
+
+    void reset() {
+        base_ = nullptr;
+        slot_stride_ = 0;
+        slots_.clear();
+        key_to_slot_.clear();
+        tick_ = 0;
+        enabled_ = false;
+        stats_ = Stats{};
+    }
+
+    bool enabled() const noexcept { return enabled_ && !slots_.empty(); }
+    size_t num_slots() const noexcept { return slots_.size(); }
+    size_t slot_stride() const noexcept { return slot_stride_; }
+    const Stats& stats() const noexcept { return stats_; }
+
+    bool is_backed_up(int layer, int expert) const {
+        auto it = key_to_slot_.find(make_key(layer, expert));
+        if (it == key_to_slot_.end()) return false;
+        const Slot& s = slots_[it->second];
+        return s.ready && s.layer == layer && s.expert == expert;
+    }
+
+    bool is_staged_or_ready(int layer, int expert) const {
+        auto it = key_to_slot_.find(make_key(layer, expert));
+        if (it == key_to_slot_.end()) return false;
+        const Slot& s = slots_[it->second];
+        return (s.staged || s.ready) && s.layer == layer && s.expert == expert;
+    }
+
+    // Reserve a ring slot for an async D2H backup of (layer, expert).
+    // Returns false if disabled, blob exceeds slot_stride, or already staged/ready.
+    bool stage_backup(int layer, int expert, size_t bytes, uint8_t** out_dst) {
+        if (!enabled() || bytes == 0 || bytes > slot_stride_ || !out_dst) return false;
+        const uint64_t k = make_key(layer, expert);
+        if (is_staged_or_ready(layer, expert)) return false;
+
+        // Pick an empty slot first, otherwise LRU slot.
+        size_t victim = 0;
+        uint64_t best_tick = UINT64_MAX;
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (!slots_[i].staged && !slots_[i].ready) {
+                victim = i;
+                break;
+            }
+            if (slots_[i].lru_tick < best_tick) {
+                best_tick = slots_[i].lru_tick;
+                victim = i;
+            }
+        }
+        Slot& s = slots_[victim];
+        if (s.staged || s.ready) {
+            key_to_slot_.erase(make_key(s.layer, s.expert));
+        }
+        s.layer = layer;
+        s.expert = expert;
+        s.bytes = bytes;
+        s.lru_tick = ++tick_;
+        s.staged = true;
+        s.ready = false;
+        key_to_slot_[k] = victim;
+        *out_dst = base_ + s.offset;
+        stats_.backups_staged++;
+        return true;
+    }
+
+    // Mark all currently staged backups as ready (call after async D2H event completes).
+    void mark_all_staged_ready() {
+        for (auto& s : slots_) {
+            if (s.staged) {
+                s.staged = false;
+                s.ready = true;
+            }
+        }
+    }
+
+    // Consume a ready backup for (layer, expert) during eviction.
+    // On hit: returns host pointer + bytes so caller skips D2H completely.
+    bool take_backup(int layer, int expert, const uint8_t** out_src, size_t* out_bytes) {
+        if (!enabled() || !out_src || !out_bytes) {
+            stats_.backup_misses++;
+            return false;
+        }
+        const uint64_t k = make_key(layer, expert);
+        auto it = key_to_slot_.find(k);
+        if (it == key_to_slot_.end()) {
+            stats_.backup_misses++;
+            return false;
+        }
+        Slot& s = slots_[it->second];
+        if (!s.ready || s.layer != layer || s.expert != expert) {
+            stats_.backup_misses++;
+            return false;
+        }
+        *out_src = base_ + s.offset;
+        *out_bytes = s.bytes;
+        stats_.backup_hits++;
+        stats_.bytes_saved_d2h += s.bytes;
+        key_to_slot_.erase(it);
+        s.layer = -1;
+        s.expert = -1;
+        s.bytes = 0;
+        s.staged = false;
+        s.ready = false;
+        return true;
+    }
+
+    void invalidate(int layer, int expert) {
+        auto it = key_to_slot_.find(make_key(layer, expert));
+        if (it == key_to_slot_.end()) return;
+        Slot& s = slots_[it->second];
+        s.layer = -1;
+        s.expert = -1;
+        s.bytes = 0;
+        s.staged = false;
+        s.ready = false;
+        key_to_slot_.erase(it);
+        stats_.invalidations++;
+    }
+
+private:
+    static uint64_t make_key(int layer, int expert) noexcept {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(layer)) << 32) |
+               static_cast<uint64_t>(static_cast<uint32_t>(expert));
+    }
+
+    uint8_t* base_ = nullptr;
+    size_t slot_stride_ = 0;
+    std::vector<Slot> slots_;
+    std::unordered_map<uint64_t, size_t> key_to_slot_;
+    uint64_t tick_ = 0;
+    bool enabled_ = false;
+    Stats stats_{};
+};
+
 } // namespace bw_contract

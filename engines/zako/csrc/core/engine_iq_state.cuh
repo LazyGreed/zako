@@ -490,6 +490,12 @@ struct Qwen4IQEngine {
     size_t   stage_rr = 0;
     uint8_t* h_swap_bounce = nullptr;
     size_t   swap_bounce_cap = 0;
+    // Async cold-expert backup ring (ZAKO_EXPERT_BACKUP_MIB, default 1024 MiB)
+    uint8_t* h_cold_backup_pool = nullptr;
+    size_t   cold_backup_pool_cap = 0;
+    bw_contract::ColdExpertBackupRing cold_backup_ring;
+    cudaEvent_t ev_cold_backup_done = nullptr;
+    bool     cold_backup_inflight = false;
     std::vector<uint32_t> h_exp_short = std::vector<uint32_t>(NUM_LAYERS * NUM_EXPERTS, 0);
     uint64_t rebalance_epoch = 0;
     std::vector<std::pair<int, int>> expert_init_order;
@@ -968,6 +974,7 @@ struct Qwen4IQEngine {
     int*    d_qsa_topk   = nullptr; // [pf_chunk, 512]
     // Wave 5: Zero-Extra-VRAM Union-KV Staging for UVA INT4 KV (carved from Phase 2b arena tail)
     bool     use_kv_stage      = true;
+    bool     use_kv_prefetch_lookahead = false;
     int      kv_stage_max_groups = 0;
     int      kv_stage_max_qt   = 0;
     uint8_t* d_kv_stage_k      = nullptr;
@@ -1498,6 +1505,7 @@ struct Qwen4IQEngine {
     int adapt_hot_experts_ewma(int max_swaps_per_layer = 12, float ewma_decay = 0.25f,
                                float swap_margin = 1.10f, uint32_t min_cold_count = 1);
     int rebalance_experts(int max_swaps_per_layer = 6);
+    void prefetch_cold_expert_backups(int max_experts = 8);
     void dump_expert_profile(const std::string& path);
     void profile_step_latency();
 
