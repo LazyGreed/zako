@@ -75,6 +75,76 @@ pub fn normalize_reasoning_effort(raw: Option<&str>) -> Option<&'static str> {
     }
 }
 
+fn extract_tool_call_parts(tc: &Value) -> (&str, Option<Value>) {
+    let (name, raw_args) = if let Some(func) = tc.get("function").and_then(|v| v.as_object()) {
+        (
+            func.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+            func.get("arguments"),
+        )
+    } else {
+        (
+            tc.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+            tc.get("arguments"),
+        )
+    };
+    let parsed_args = match raw_args {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                serde_json::from_str::<Value>(trimmed)
+                    .ok()
+                    .or_else(|| Some(Value::String(s.clone())))
+            }
+        }
+        Some(Value::Null) | None => None,
+        Some(other) => Some(other.clone()),
+    };
+    (name, parsed_args)
+}
+
+fn render_qwen4_tool_calls(out: &mut String, tool_calls: &[Value]) {
+    for tc in tool_calls {
+        let (name, args) = extract_tool_call_parts(tc);
+        out.push_str("<tool_call>\n<function=");
+        out.push_str(name);
+        out.push_str(">\n");
+        if let Some(Value::Object(map)) = args {
+            for (k, v) in map {
+                out.push_str("<parameter=");
+                out.push_str(&k);
+                out.push_str(">\n");
+                match v {
+                    Value::String(s) => out.push_str(&s),
+                    other => {
+                        if let Ok(j) = serde_json::to_string(&other) {
+                            out.push_str(&j);
+                        }
+                    }
+                }
+                out.push_str("\n</parameter>\n");
+            }
+        }
+        out.push_str("</function>\n</tool_call>");
+    }
+}
+
+fn render_gemma_tool_calls(out: &mut String, tool_calls: &[Value]) {
+    for tc in tool_calls {
+        let (name, args) = extract_tool_call_parts(tc);
+        let obj = serde_json::json!({
+            "name": name,
+            "arguments": args.unwrap_or_else(|| serde_json::json!({})),
+        });
+        out.push_str("<tool_call>");
+        if let Ok(j) = serde_json::to_string(&obj) {
+            out.push_str(&j);
+        }
+        out.push_str("</tool_call>");
+    }
+}
+
 /// Format OpenAI-style chat messages using Gemma 4 (`<|turn>...<turn|>`) or Qwen4/ChatML (`<|im_start|>...<|im_end|>`)
 /// turn markers with `reasoning_effort` and `tools` support.
 ///
@@ -134,6 +204,13 @@ pub fn apply_chat_template_with_options(
             out.push_str(role);
             out.push('\n');
             out.push_str(msg.content_text().trim());
+            if role == "model" {
+                if let Some(ref tcs) = msg.tool_calls {
+                    if !tcs.is_empty() {
+                        render_gemma_tool_calls(&mut out, tcs);
+                    }
+                }
+            }
             out.push_str("<turn|>\n");
         }
 
@@ -164,14 +241,23 @@ pub fn apply_chat_template_with_options(
     out.push_str(qwen_effort);
     out.push('.');
     if let Some(tool_list) = tools.filter(|t| !t.is_empty()) {
-        out.push_str("\n\n# Tools\nYou may call one or more functions by outputting <tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>.\n<tools>\n");
+        out.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
         for t in tool_list {
-            if let Ok(j) = serde_json::to_string(t) {
+            let normalized = if t.get("type").and_then(|v| v.as_str()) == Some("function")
+                && t.get("function").is_some()
+            {
+                t.clone()
+            } else if let Some(func) = t.get("function") {
+                serde_json::json!({ "type": "function", "function": func })
+            } else {
+                serde_json::json!({ "type": "function", "function": t })
+            };
+            if let Ok(j) = serde_json::to_string(&normalized) {
                 out.push_str(&j);
                 out.push('\n');
             }
         }
-        out.push_str("</tools>");
+        out.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
     }
     out.push_str("<|im_end|>\n");
 
@@ -185,16 +271,25 @@ pub fn apply_chat_template_with_options(
         out.push_str(role);
         out.push('\n');
         if role == "assistant" {
+            out.push_str("<think>");
             if let Some(ref r) = msg.reasoning_content {
-                out.push_str("<think>");
-                out.push_str(r);
-                out.push_str("</think>");
-            } else if qwen_effort == "off" {
-                out.push_str("<think></think>");
+                out.push_str(r.trim());
             }
+            out.push_str("</think>");
+            out.push_str(msg.content_text().trim());
+            if let Some(ref tcs) = msg.tool_calls {
+                if !tcs.is_empty() {
+                    render_qwen4_tool_calls(&mut out, tcs);
+                }
+            }
+            out.push_str("<|im_end|>\n");
+        } else if role == "tool" {
+            out.push_str(&msg.content_text());
+            out.push_str("\n<|im_end|>\n");
+        } else {
+            out.push_str(&msg.content_text());
+            out.push_str("<|im_end|>\n");
         }
-        out.push_str(&msg.content_text());
-        out.push_str("<|im_end|>\n");
     }
 
     let starts_in_think = if add_generation_prompt {

@@ -472,6 +472,87 @@ fn chat_templates_gemma_and_qwen() {
     assert!(!q_off_starts);
 }
 
+#[test]
+fn chat_template_qwen4_xml_tools_and_history_parity() {
+    let tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run shell command",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
+        }
+    })];
+    let asst_from_alias: ChatMessage = serde_json::from_value(serde_json::json!({
+        "role": "assistant",
+        "content": "Checking files.",
+        "reasoning": "Need to inspect directory first.",
+        "tool_calls": [{
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "arguments": "{\"command\":\"ls -la\",\"timeout\":10}"
+            }
+        }]
+    }))
+    .expect("deserialize reasoning alias");
+    assert_eq!(
+        asst_from_alias.reasoning_content.as_deref(),
+        Some("Need to inspect directory first.")
+    );
+
+    let msgs = vec![
+        ChatMessage {
+            role: "user".to_string(),
+            content: serde_json::Value::String("list files".to_string()),
+            reasoning_content: None,
+            tool_calls: None,
+        },
+        asst_from_alias,
+        ChatMessage {
+            role: "tool".to_string(),
+            content: serde_json::Value::String("README.md".to_string()),
+            reasoning_content: None,
+            tool_calls: None,
+        },
+        ChatMessage {
+            role: "assistant".to_string(),
+            content: serde_json::Value::String("Done.".to_string()),
+            reasoning_content: None,
+            tool_calls: None,
+        },
+    ];
+
+    let (prompt, starts) = apply_chat_template_with_options(
+        "qwen4-35b-a3b",
+        &msgs,
+        Some(&tools),
+        Some("high"),
+        None,
+        true,
+    );
+    assert!(starts);
+    assert!(prompt.contains("If you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"));
+    assert!(!prompt.contains("by outputting <tool_call>{\"name\""));
+    assert!(prompt.contains("<|im_start|>assistant\n<think>Need to inspect directory first.</think>Checking files.<tool_call>\n<function=bash>\n"));
+    assert!(prompt.contains("<parameter=command>\nls -la\n</parameter>\n"));
+    assert!(prompt.contains("<parameter=timeout>\n10\n</parameter>\n"));
+    assert!(prompt.contains("</function>\n</tool_call><|im_end|>\n"));
+    assert!(prompt.contains("<|im_start|>tool\nREADME.md\n<|im_end|>\n"));
+    assert!(prompt.contains("<|im_start|>assistant\n<think></think>Done.<|im_end|>\n"));
+
+    let (gemma_prompt, _) = apply_chat_template_with_options(
+        "gemma-4-26b-a4b-it",
+        &msgs,
+        Some(&tools),
+        Some("high"),
+        None,
+        true,
+    );
+    assert!(gemma_prompt.contains("<tool_call>{"));
+    assert!(gemma_prompt.contains("\"name\":\"bash\""));
+}
+
 #[tokio::test]
 async fn zkip_uds_roundtrip_and_park_resume() {
     let (path, _jh) = spawn_mock_zkip_server("roundtrip", vec![1, 2, 4], None);
