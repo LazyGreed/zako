@@ -481,3 +481,186 @@ a {color:var(--cobalt-deep);text-underline-offset:3px;}
 .message-attachments {display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px;}
 .message-thumb {max-width:240px;max-height:180px;object-fit:contain;border:1px solid var(--rules);border-radius:0;background:var(--paper-alt);display:block;}
 .message-audio-chip {display:inline-flex;align-items:center;padding:4px 8px;border:1px solid var(--rules);border-radius:0;background:var(--paper-alt);color:var(--ink);font:500 12px/1.2 var(--mono);}
+
+
+/* === LIVING NOTEBOOK DESIGN SYSTEM (design.md) === */
+:root {
+  color-scheme: light;
+  --paper: #F7F7F2;
+  --paper-alt: #EFEFE8;
+  --surface: #F7F7F2;
+  --ink: #17191B;
+  --cobalt: #485BFF;
+  --cobalt-deep: #3548D5;
+  --graphite: #656A67;
+  --rules: #DCDDD5;
+  --scrim: rgb(23 25 27 / 35%);
+  --selection: rgb(72 91 255 / 15%);
+  --diagram-rule: rgb(220 221 213 / 45%);
+  --ok: #1E7A46;
+  --warn: #9A5B06;
+  --danger: #B8292F;
+  --danger-ink: #F7F7F2;
+  --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: "Instrument Serif", Georgia, "Times New Roman", serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --text-xs: 0.875rem;
+  --text-sm: 1rem;
+  --text-base: 1.0625rem;
+  --radius: 0px;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --motion-fast: 150ms;
+  --motion-normal: 200ms;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #17191B;
+  --paper-alt: #202326;
+  --surface: #17191B;
+  --ink: #F1F1EB;
+  --cobalt: #8896FF;
+  --cobalt-deep: #A6B0FF;
+  --graphite: #A9AEAA;
+  --rules: #373C3B;
+  --scrim: rgb(0 0 0 / 65%);
+  --selection: rgb(136 150 255 / 22%);
+  --diagram-rule: rgb(55 60 59 / 45%);
+  --ok: #4ADE80;
+  --warn: #FBBF24;
+  --danger: #F87171;
+  --danger-ink: #17191B;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]),
+  :root[data-theme="system"] {
+    color-scheme: dark;
+    --paper: #17191B;
+    --paper-alt: #202326;
+    --surface: #17191B;
+    --ink: #F1F1EB;
+    --cobalt: #8896FF;
+    --cobalt-deep: #A6B0FF;
+    --graphite: #A9AEAA;
+    --rules: #373C3B;
+    --scrim: rgb(0 0 0 / 65%);
+    --selection: rgb(136 150 255 / 22%);
+    --diagram-rule: rgb(55 60 59 / 45%);
+    --ok: #4ADE80;
+    --warn: #FBBF24;
+    --danger: #F87171;
+    --danger-ink: #17191B;
+  }
+}
+
+::selection { background: var(--selection); color: var(--ink); }
+:focus-visible { outline: 2px solid var(--cobalt) !important; outline-offset: 2px; }
+
+/* Flat square-edged Living Notebook geometry: no drop shadows, glassmorphism, or rounded card walls */
+button, input, textarea, select, dialog,
+.card, .panel, .stat-card, .kpi-card, .metric-card, .modal, .modal-card, .modal-panel,
+.dropdown, .dropdown-menu, .popover, .menu, .badge, .pill, .tag, .chip, .toast,
+.btn, .btn-primary, .btn-secondary, .btn-danger, .tab, .nav-item, .nav-link,
+.composer, .composer-box, .message, .msg-bubble, .code-block, .table-wrap, pre {
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+
+/* Editorial uppercase mono indices & tabular numbers */
+.index-label, .section-kicker, .workspace-kicker, .eyebrow, .kicker {
+  font-family: var(--font-mono) !important;
+  font-size: 0.75rem !important;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--graphite);
+}
+
+table {
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+thead th {
+  background: var(--paper-alt) !important;
+  border-top: 1px solid var(--rules);
+  border-bottom: 1px solid var(--rules);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--graphite);
+}
+
+tbody td {
+  border-bottom: 1px solid var(--rules);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Strong boundaries on inputs & dialogs (design.md Section 5) */
+input[type="text"], input[type="password"], input[type="email"], input[type="number"],
+input[type="search"], input[type="url"], textarea, select {
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--ink);
+}
+
+dialog, .modal-card, .modal-panel, .modal-dialog {
+  background: var(--paper) !important;
+  color: var(--ink) !important;
+  border: 1px solid var(--ink) !important;
+}
+
+dialog::backdrop, .modal-backdrop, .modal-overlay {
+  background: var(--scrim) !important;
+}
+
+/* Left cobalt emphasis rule for metrics & callouts */
+.kpi-card, .stat-card, .metric-card, .callout, .notice, .banner {
+  background: var(--paper-alt);
+  border: 1px solid var(--rules);
+  border-left: 2px solid var(--cobalt) !important;
+}
+
+.kpi-value, .stat-value, .metric-value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+/* Primary & Secondary square buttons */
+.btn-primary, button[data-variant="primary"] {
+  background: var(--ink) !important;
+  color: var(--paper) !important;
+  border: 1px solid var(--ink) !important;
+}
+.btn-primary:hover, button[data-variant="primary"]:hover {
+  background: var(--cobalt) !important;
+  border-color: var(--cobalt) !important;
+  color: var(--paper) !important;
+}
+.btn-secondary, button[data-variant="secondary"] {
+  background: var(--paper) !important;
+  color: var(--ink) !important;
+  border: 1px solid var(--ink) !important;
+}
+.btn-secondary:hover, button[data-variant="secondary"]:hover {
+  background: var(--paper-alt) !important;
+}
+
+/* Monospace logs & telemetry */
+pre, code, .log-output, .telemetry, .mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Reduced motion (design.md Section 8) */
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto !important; }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

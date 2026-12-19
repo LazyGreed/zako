@@ -2,14 +2,12 @@
   "title": "zako",
   "pages": [
     "index",
+    "architecture",
+    "benchmarks",
     "models-and-formats",
     "serving-and-clients",
     "administrator",
     "api-reference",
-    "benchmarks",
-    "performance-roadmap",
-    "production-tuning",
-    "architecture",
     "research-note",
     "provenance"
   ]

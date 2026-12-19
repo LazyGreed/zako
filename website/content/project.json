@@ -1,134 +1,136 @@
 {
   "name": "zako",
   "version": "0.1.2",
-  "description": "Native C++/CUDA inference and distributed serving for Qwen4 and Gemma 4.",
-  "tagline": "Local inference. Independent GPU workers. One gateway.",
-  "port": 8989,
+  "commit": "9df1466",
+  "description": "Native C++/CUDA inference engine and distributed Rust serving stack for Qwen 4 and Gemma 4.",
+  "tagline": "Native CUDA kernels. Independent GPU workers. One OpenAI-compatible gateway.",
+  "port": 8990,
+  "worker_port": 8989,
   "repo": "https://github.com/LazyGreed/zako",
   "website": "https://zako.kosal.dev",
   "requirements": [
-    "Linux (x86_64 or aarch64); NVIDIA GPU with a compatible driver and CUDA Toolkit (nvcc, cuBLAS). Blackwell requires a toolkit supporting sm_120a / sm_121a.",
-    "C++17 compiler (g++), GNU Make, Rust toolchain (rustc, cargo), Git and uv. Python 3.11–3.14 is managed through uv.",
-    "Local model weights, tokenizer files and optional drafter matching the chosen backend. No model weights are bundled."
+    "Linux (x86_64 or aarch64), NVIDIA GPU, CUDA Toolkit (`nvcc`, `cuBLAS`; Blackwell requires `sm_120a` / `sm_121a`).",
+    "`g++` (C++17), GNU Make, Rust (`rustc`, `cargo`), Git, and `uv` (Python 3.11\u20133.14).",
+    "Local model weights and tokenizers matching the selected backend (no weights bundled)."
   ],
+  "features": [
+    "**Native C++/CUDA backends** (`zako-core`, `zako-lamq14`, `zako-gemma4`) with zero PyTorch or Python runtime overhead on the hot path.",
+    "**Paged INT8/FP8/INT4 KV cache + GD-Size radix prefix cache** \u2014 up to `19.26\u00d7` Turn-2 prefill speedup and `128K` context @ `B=32` (`32/32 PASS`) on unified-memory Blackwell.",
+    "**Hybrid VRAM/RAM expert streaming (`zako-lamq14`)** \u2014 runs 35B MoE (`qwen4-35b-a3b`) inside `<= 10 GiB` VRAM on consumer GPUs (RTX 5070 Ti / RTX 3050 6 GB) with `0` cross-slot stutters.",
+    "**DFlash2 + adaptive speculative decoding** with sync-free pinned host staging and CUDA Graph batch decode caches (`B <= 16`\u2013`32`).",
+    "**Rust serving plane (`zako-fe` + `zako-worker`)** \u2014 OpenAI-compatible `/v1/chat/completions`, SSE streaming, tool calls, `response_format` grammar constraints, warm-prefix KV routing, RBAC, and built-in `/chat`, `/accounts`, `/admin`, `/docs` web apps."
+  ],
+  "benchmark_config": {
+    "release": "v0.1.2 (9df1466)",
+    "methodology": "Standardized live HTTP /v1/chat/completions sweep across all 4 deployed models: T=0.0, max_tokens=128, reasoning off vs xhigh/high, plus ~4,050-token cold prefill.",
+    "context": "128K\u2013256K supported",
+    "max_tokens": "128 (fair sweep) \u00b7 32K (128K stress)"
+  },
   "profiles": [
     {
-      "hardware": "RTX 3050 6 GB",
-      "arch": "sm_86",
-      "backend": "zako-core",
-      "model": "Qwen4-35B-A3B · Cyber Q4_K_M + DFlash2",
-      "build": "make -C engines/zako core ARCH=sm_86 -j$(nproc)",
-      "prefill": "229.5 (256K ctx, INT4 KV)",
-      "decode": "43.2 (hybrid, acc 4.31) · 24.6 (nospec)",
-      "memory": "4,743 MiB VRAM · 8,417 MiB pinned RAM (8.93 GiB RSS)"
-    },
-    {
-      "hardware": "RTX 5070 Ti 16 GB",
-      "arch": "sm_120a",
-      "backend": "zako-lamq14",
-      "model": "Qwen4-35B-A3B · LAMQ 14.7 GB + DFlash2",
-      "build": "make -C engines/zako lamq14 ARCH=sm_120a -j$(nproc)",
-      "prefill": "695.9 (256K ctx, FP8 KV)",
-      "decode": "112.7 (hybrid, acc 4.38) · 79.2 (nospec)",
-      "memory": "9,597 MiB tracked / 11,064 MiB CUDA VRAM · 9,068 MiB RSS"
-    },
-    {
-      "hardware": "DGX Spark GB10",
+      "hardware": "NVIDIA GB10 (121.7 GiB UMA)",
       "arch": "sm_121a",
       "backend": "zako-core",
-      "model": "Qwen4-35B-A3B · Swift Q4_K_XL + DFlash2",
-      "build": "make -C engines/zako core ARCH=sm_121a -j8",
-      "prefill": "3,495.5 (256K ctx, INT8 KV)",
-      "decode": "96.1 (hybrid, acc 3.05) · 54.8 (nospec)",
-      "memory": "26,591 MiB VRAM · 1,246 MiB pinned RAM (27,837 MiB ledger)"
+      "model": "qwen4-35b-a3b (Q4_K_M + DFlash2)",
+      "build": "make -C engines/zako core ARCH=sm_121a -j4",
+      "prefill": "4,078 tok/s (4K)",
+      "decode": "77.2 (B=1) \u00b7 242.5 (B=8) \u00b7 376.4 (B=32) agg tok/s",
+      "memory": "51.8 GiB UMA (32 slots)"
     },
     {
-      "hardware": "DGX Spark GB10",
+      "hardware": "NVIDIA GB10 (121.7 GiB UMA)",
       "arch": "sm_121a",
       "backend": "zako-gemma4",
-      "model": "Gemma 4 26B-A4B IT · NVFP4 + APX",
-      "build": "make -C engines/zako zako-gemma4 ARCH=sm_121a -j8",
-      "prefill": "1,990.0 (cold) · 2,526.0 (warm) · 2,626.3 (APX 2K)",
-      "decode": "83.3 (auto MTP, acc 2.99) · 65.8 (nospec)",
-      "memory": "14.68 GiB weights + 802 MiB assistant + 2.09 GiB FP8 KV"
+      "model": "gemma-4-26b-a4b-it (NVFP4 MoE)",
+      "build": "make -C engines/zako gemma4 ARCH=sm_121a -j4",
+      "prefill": "2,796 tok/s (4K, 19.3x cached)",
+      "decode": "75.2 (B=1) \u00b7 124.4 (B=8) \u00b7 145.0 (B=16) agg tok/s",
+      "memory": "48.5 GiB UMA (16 slots)"
+    },
+    {
+      "hardware": "RTX 5070 Ti (16 GiB, Profile A)",
+      "arch": "sm_120a",
+      "backend": "zako-lamq14",
+      "model": "qwen4-35b-a3b (LAMQ14 hybrid)",
+      "build": "make -C engines/zako lamq14 ARCH=sm_120a -j4",
+      "prefill": "2,370 tok/s (4K)",
+      "decode": "32.1 (B=1) \u00b7 57.1 (B=4) \u00b7 75.3 (B=8) agg tok/s",
+      "memory": "9,958 MiB VRAM (8 slots)"
+    },
+    {
+      "hardware": "RTX 5070 Ti (16 GiB, Profile A)",
+      "arch": "sm_120a",
+      "backend": "zako-gemma4",
+      "model": "gemma-4-12b-it (NVFP4 dense)",
+      "build": "make -C engines/zako gemma4 ARCH=sm_120a -j4",
+      "prefill": "2,876 tok/s (4K)",
+      "decode": "54.8 (B=1) \u00b7 60.5 (B=2) \u00b7 63.7 (B=4) agg tok/s",
+      "memory": "12,876 MiB VRAM (4 slots)"
+    },
+    {
+      "hardware": "RTX 3050 6 GB (legacy Profile A)",
+      "arch": "sm_86",
+      "backend": "zako-core",
+      "model": "qwen4-35b-a3b (Q4_K_M + DFlash2)",
+      "build": "make -C engines/zako core ARCH=sm_86 -j4",
+      "prefill": "229.5 tok/s (256K INT4 KV)",
+      "decode": "43.2 (hybrid) \u00b7 24.6 (nospec) tok/s",
+      "memory": "4,743 MiB VRAM \u00b7 8.4 GiB RAM"
     }
   ],
-  "measurement_note": "Historical v0.1.1 cross-host matrix: configured 262,144-token context and 32,768-token output budget; architecture/coding prompt (1,588 Qwen / 1,649 Gemma tokens), natural EOS. Not a full-context or 32K-output run. Memory is backend-specific allocation accounting; see benchmarks for separate full-length tests and receipts.",
-  "features": [
-    "Native CUDA backends for Ampere, Blackwell and GB10; model-specific quantization and memory budgets.",
-    "Qwen DFlash2 and Gemma MTP speculation, prefix caching, continuous batching and constrained decoding on supported paths.",
-    "OpenAI-compatible streaming API and browser chat; lazy model loading and server telemetry.",
-    "Distributed gateway with dynamic registration, heartbeats, capacity-aware routing, worker authentication and rolling drain.",
-    "Centralized accounts and API keys; SQLite WAL usage counters flushed every 5 seconds by default. Worker KV and chat state are not persisted by the gateway."
-  ],
-  "setup": "git clone https://github.com/LazyGreed/zako.git\ncd zako\nuv sync --locked --no-dev",
-  "serve": "cargo run --manifest-path services/Cargo.toml --release -p zako-worker -- --host 127.0.0.1 --port 8989",
-  "dual": "TRACK=dgx-dual ./scripts/launch.sh",
+  "measurement_note": "All 4 live cluster rows measured on commit 9df1466 via standardized /v1/chat/completions requests (T=0.0, max_tokens=128). Decode reports peak aggregate tok/s across effort=off / high / xhigh; see Benchmarks for full per-effort matrices and 128K B=32 stress results.",
+  "quickstart": "git clone https://github.com/LazyGreed/zako.git && cd zako\nmake -C engines/zako core gemma4 ARCH=sm_121a -j4\ncargo build --release -p zako-fe -p zako-worker",
+  "serve": "./target/release/zako-worker --pool-config pool.json --bind 0.0.0.0:8989\n./target/release/zako-fe --bind 0.0.0.0:8990 --workers http://127.0.0.1:8989",
+  "dual": "curl http://127.0.0.1:8990/v1/chat/completions \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"Ping\"}],\"max_tokens\":64}'",
   "docs": [
     {
-      "slug": "models-and-formats",
-      "path": "docs/05-models-and-formats.md",
-      "title": "Models & weights",
-      "description": "Supported checkpoints, packing and directory layout."
-    },
-    {
-      "slug": "serving-and-clients",
-      "path": "docs/06-serving-and-clients.md",
-      "title": "Serving and deployment",
-      "description": "Standalone, gateway, workers, accounts, storage and operations."
-    },
-    {
-      "slug": "administrator",
-      "path": "docs/07-administrator.md",
-      "title": "Administrator handbook",
-      "description": "Control plane, access, routing, audit, recovery and operating procedures."
-    },
-    {
-      "slug": "api-reference",
-      "path": "docs/08-api-reference.md",
-      "title": "HTTP API payloads",
-      "description": "Authentication, administration, cluster and inference request semantics."
+      "slug": "architecture",
+      "title": "Architecture & Kernels",
+      "path": "docs/01-architecture.md",
+      "description": "CUDA kernels, paged KV & GD-Size radix cache, DFlash2 speculative decoding, and open engineering tracks."
     },
     {
       "slug": "benchmarks",
+      "title": "Benchmarks & Certification",
       "path": "docs/04-benchmarks.md",
-      "title": "Benchmarks",
-      "description": "Recorded measurements, reproduction commands and release gates."
+      "description": "Fair live throughput, prefill, prefix-cache, and 128K concurrency benchmarks across all deployed models."
     },
     {
-      "slug": "performance-roadmap",
-      "path": "docs/10-performance-roadmap.md",
-      "title": "Performance roadmap",
-      "description": "Workloads and quality gates for throughput, latency and concurrency experiments."
+      "slug": "models-and-formats",
+      "title": "Models & Formats",
+      "path": "docs/05-models-and-formats.md",
+      "description": "Supported Qwen 4 and Gemma 4 weights, .q4iq/NVFP4 quantization, context caps, and memory footprints."
     },
     {
-      "slug": "production-tuning",
-      "path": "docs/11-production-tuning.md",
-      "title": "Production tuning",
-      "description": "Worker profiles, Qwen idle timeout, rolling checks and rollback."
+      "slug": "serving-and-clients",
+      "title": "Serving, Tuning & Clients",
+      "path": "docs/06-serving-and-clients.md",
+      "description": "Gateway + worker topology, production profiles, idle-timeout tuning, rollback, and OpenAI SDK / Pi clients."
     },
     {
-      "slug": "architecture",
-      "path": "docs/01-architecture.md",
-      "title": "Architecture",
-      "description": "Request lifecycle, native kernels, cache and resource contracts."
+      "slug": "administrator",
+      "title": "Administrator Handbook",
+      "path": "docs/07-administrator.md",
+      "description": "Cluster lifecycle, systemd units, RBAC, API keys, quotas, and incident recovery."
+    },
+    {
+      "slug": "api-reference",
+      "title": "HTTP API Reference",
+      "path": "docs/08-api-reference.md",
+      "description": "OpenAI-compatible /v1 inference endpoints, SSE streaming, tool calls, response_format, and health probes."
     },
     {
       "slug": "research-note",
+      "title": "Inference Under Constraint",
       "path": "docs/09-inference-under-constraint.md",
-      "title": "Inference under constraint",
-      "description": "Research notebook and methodological context."
+      "description": "Hybrid VRAM/RAM expert streaming and quantization design notes."
     },
     {
       "slug": "provenance",
+      "title": "Provenance & License Audit",
       "path": "docs/provenance_audit.md",
-      "title": "Source provenance",
-      "description": "Third-party code audit and source attribution."
+      "description": "Upstream model weight provenance, licenses, and attribution."
     }
   ],
-  "benchmark_config": {
-    "release": "v0.1.1",
-    "context": "256K (262,144)",
-    "max_tokens": "32K (32,768)"
-  }
+  "setup": "git clone https://github.com/LazyGreed/zako.git && cd zako\ncargo build --release -p zako-fe -p zako-worker"
 }
