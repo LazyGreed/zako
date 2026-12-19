@@ -1,6 +1,6 @@
 #pragma once
 #include "lamq_alloc_ledger.hpp"
-#include "dflash_active_vocab.hpp"
+#include "../include/dflash_active_vocab.hpp"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
