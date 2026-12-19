@@ -211,6 +211,34 @@ static void test_multimodal_cache_isolation() {
     assert(cache.begin_request(false)->compute_reuse_len(ids) == 0);
 }
 
+static void test_idle_retention_gd_size_eviction() {
+    gemma4::IdleKvRetention ret;
+    ret.init(2, 2, 0);
+    std::vector<gemma4::Gemma4PrefixCache> caches(2, gemma4::Gemma4PrefixCache(1024, 4096));
+
+    // Slot 0: long, reused warm prefix (2048 tokens, hit -> high GD-Size priority)
+    auto p0 = make_seq(2048, 100);
+    caches[0].commit_prefill(p0.data(), 0, static_cast<int>(p0.size()));
+    assert(ret.mark_active(0));
+    assert(ret.mark_idle_warm(0, 1000, caches[0].valid_len, true));
+
+    // Slot 1: short, newer single-use warm prefix (64 tokens, no hit -> lower GD-Size priority despite newer timestamp)
+    auto p1 = make_seq(64, 50000);
+    caches[1].commit_prefill(p1.data(), 0, static_cast<int>(p1.size()));
+    assert(ret.mark_active(1));
+    assert(ret.mark_idle_warm(1, 2000, caches[1].valid_len, false));
+
+    // Unrelated prompt must evict slot 1 (short, low priority) and preserve slot 0 (long, high priority)
+    auto p_new = make_seq(128, 90000);
+    auto m = gemma4::PrefixSlotMatcher::select_idle_slot(ret, caches, p_new, static_cast<int>(p_new.size()));
+    assert(m.slot_id == 1);
+    assert(m.reuse_len == 0);
+
+    // pick_lru_warm_victim also selects lower GD-Size priority slot 1
+    int v = ret.pick_lru_warm_victim(-1, [](int) { return true; });
+    assert(v == 1);
+}
+
 int main() {
     test_multimodal_cache_isolation();
     test_empty_and_reset();
@@ -219,6 +247,7 @@ int main() {
     test_single_token_divergence();
     test_sliding_window_overwrite_safety();
     test_speculative_verify_and_env_toggle();
-    std::printf("[PASS] test_gemma4_prefix_cache: all 7 test suites passed\n");
+    test_idle_retention_gd_size_eviction();
+    std::printf("[PASS] test_gemma4_prefix_cache: all 8 test suites passed\n");
     return 0;
 }

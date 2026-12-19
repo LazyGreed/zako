@@ -3024,6 +3024,316 @@ __global__ void moe_nvfp4_grouped_down_kernel(
     }
 }
 
+
+// Wave 3: SM80+/SM121 BF16 Tensor Core (mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32)
+// Grouped NVFP4 MoE Gate+Up+GeGLU and Down kernels.
+// Maps M=16 output channels x N=8 tokens x K=16 (exact 1:1 NVFP4 block alignment).
+// 4 warps/CTA = 64 output channels/CTA, 4 KiB SMEM (s_x[8][128] bf162), zero warp reductions.
+__device__ __forceinline__ uint32_t g4_pack_bf162_u32(float a, float b) {
+    __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+__global__ void moe_nvfp4_grouped_gate_up_geglu_tc_kernel(
+    const float*          __restrict__ X,           // [B, K]
+    const int32_t*        __restrict__ exp_counts,  // [num_experts]
+    const int32_t*        __restrict__ exp_offsets, // [num_experts]
+    const int32_t*        __restrict__ exp_slots,   // [B * top_k]
+    const uint8_t* const* __restrict__ exp_gate_p,
+    const uint8_t* const* __restrict__ exp_gate_s,
+    const float*          __restrict__ exp_gate_igs,
+    const uint8_t* const* __restrict__ exp_up_p,
+    const uint8_t* const* __restrict__ exp_up_s,
+    const float*          __restrict__ exp_up_igs,
+    float*                __restrict__ act_out,     // [B * top_k, exp_inter]
+    int top_k, int exp_inter, int K)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const int eid = blockIdx.y;
+    const int cnt = exp_counts[eid];
+    if (cnt <= 0) return;
+    const int start = exp_offsets[eid];
+
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int groupID      = lane >> 2; // 0..7
+    const int tid_in_group = lane & 3;  // 0..3
+    const int m_base = (blockIdx.x * (blockDim.x >> 5) + wid) * 16;
+    const int m0 = m_base + groupID;
+    const int m1 = m0 + 8;
+    const bool v0 = (m0 < exp_inter);
+    const bool v1 = (m1 < exp_inter);
+
+    const int n_blocks16 = K >> 4;
+    const int64_t row_p_stride = static_cast<int64_t>(K >> 1);
+    const uint2* gp0 = v0 ? reinterpret_cast<const uint2*>(exp_gate_p[eid] + static_cast<int64_t>(m0) * row_p_stride) : nullptr;
+    const uint2* gp1 = v1 ? reinterpret_cast<const uint2*>(exp_gate_p[eid] + static_cast<int64_t>(m1) * row_p_stride) : nullptr;
+    const uint8_t* gs0 = v0 ? (exp_gate_s[eid] + static_cast<int64_t>(m0) * n_blocks16) : nullptr;
+    const uint8_t* gs1 = v1 ? (exp_gate_s[eid] + static_cast<int64_t>(m1) * n_blocks16) : nullptr;
+
+    const uint2* up0 = v0 ? reinterpret_cast<const uint2*>(exp_up_p[eid] + static_cast<int64_t>(m0) * row_p_stride) : nullptr;
+    const uint2* up1 = v1 ? reinterpret_cast<const uint2*>(exp_up_p[eid] + static_cast<int64_t>(m1) * row_p_stride) : nullptr;
+    const uint8_t* us0 = v0 ? (exp_up_s[eid] + static_cast<int64_t>(m0) * n_blocks16) : nullptr;
+    const uint8_t* us1 = v1 ? (exp_up_s[eid] + static_cast<int64_t>(m1) * n_blocks16) : nullptr;
+
+    const float g_igs = exp_gate_igs[eid];
+    const float u_igs = exp_up_igs[eid];
+    const int sh = tid_in_group * 8;
+
+    constexpr int TILE_T = 8;
+    constexpr int TILE_BLKS = 16; // 16 * 16 = 256 K elements
+    __shared__ __align__(16) __nv_bfloat162 s_x[TILE_T][TILE_BLKS * 8];
+
+    for (int t0 = 0; t0 < cnt; t0 += TILE_T) {
+        const int t_len = min(TILE_T, cnt - t0);
+        int slots[TILE_T];
+        int b_rows[TILE_T];
+        for (int t = 0; t < t_len; ++t) {
+            int sl = exp_slots[start + t0 + t];
+            slots[t] = sl;
+            b_rows[t] = sl / top_k;
+        }
+
+        float acc_g0 = 0.0f, acc_g1 = 0.0f, acc_g2 = 0.0f, acc_g3 = 0.0f;
+        float acc_u0 = 0.0f, acc_u1 = 0.0f, acc_u2 = 0.0f, acc_u3 = 0.0f;
+
+        for (int blk_base = 0; blk_base < n_blocks16; blk_base += TILE_BLKS) {
+            const int valid_blks = min(TILE_BLKS, n_blocks16 - blk_base);
+            const int valid_f4 = valid_blks * 4;
+            const int total_f4 = t_len * valid_f4;
+            for (int idx = threadIdx.x; idx < total_f4; idx += blockDim.x) {
+                int t = idx / valid_f4;
+                int f4 = idx - t * valid_f4;
+                float4 xf = *reinterpret_cast<const float4*>(
+                    X + static_cast<int64_t>(b_rows[t]) * K + (blk_base * 16 + f4 * 4));
+                s_x[t][f4 * 2 + 0] = __floats2bfloat162_rn(xf.x, xf.y);
+                s_x[t][f4 * 2 + 1] = __floats2bfloat162_rn(xf.z, xf.w);
+            }
+            __syncthreads();
+
+            if (v0 || v1) {
+                for (int bk = 0; bk < valid_blks; ++bk) {
+                    const int blk = blk_base + bk;
+                    uint32_t b0 = 0u, b1 = 0u;
+                    if (groupID < t_len) {
+                        b0 = *reinterpret_cast<const uint32_t*>(&s_x[groupID][bk * 8 + tid_in_group]);
+                        b1 = *reinterpret_cast<const uint32_t*>(&s_x[groupID][bk * 8 + tid_in_group + 4]);
+                    }
+
+                    uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+                    if (v0) {
+                        uint2 p = gp0[blk];
+                        float s = fp8_e4m3_to_f32(gs0[blk]);
+                        uint32_t blo = (p.x >> sh) & 0xffu;
+                        uint32_t bhi = (p.y >> sh) & 0xffu;
+                        a0 = g4_pack_bf162_u32(e2m1_nibble_to_f32(blo & 0xfu) * s,
+                                               e2m1_nibble_to_f32(blo >> 4) * s);
+                        a2 = g4_pack_bf162_u32(e2m1_nibble_to_f32(bhi & 0xfu) * s,
+                                               e2m1_nibble_to_f32(bhi >> 4) * s);
+                    }
+                    if (v1) {
+                        uint2 p = gp1[blk];
+                        float s = fp8_e4m3_to_f32(gs1[blk]);
+                        uint32_t blo = (p.x >> sh) & 0xffu;
+                        uint32_t bhi = (p.y >> sh) & 0xffu;
+                        a1 = g4_pack_bf162_u32(e2m1_nibble_to_f32(blo & 0xfu) * s,
+                                               e2m1_nibble_to_f32(blo >> 4) * s);
+                        a3 = g4_pack_bf162_u32(e2m1_nibble_to_f32(bhi & 0xfu) * s,
+                                               e2m1_nibble_to_f32(bhi >> 4) * s);
+                    }
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(acc_g0), "+f"(acc_g1), "+f"(acc_g2), "+f"(acc_g3)
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+
+                    a0 = a1 = a2 = a3 = 0u;
+                    if (v0) {
+                        uint2 p = up0[blk];
+                        float s = fp8_e4m3_to_f32(us0[blk]);
+                        uint32_t blo = (p.x >> sh) & 0xffu;
+                        uint32_t bhi = (p.y >> sh) & 0xffu;
+                        a0 = g4_pack_bf162_u32(e2m1_nibble_to_f32(blo & 0xfu) * s,
+                                               e2m1_nibble_to_f32(blo >> 4) * s);
+                        a2 = g4_pack_bf162_u32(e2m1_nibble_to_f32(bhi & 0xfu) * s,
+                                               e2m1_nibble_to_f32(bhi >> 4) * s);
+                    }
+                    if (v1) {
+                        uint2 p = up1[blk];
+                        float s = fp8_e4m3_to_f32(us1[blk]);
+                        uint32_t blo = (p.x >> sh) & 0xffu;
+                        uint32_t bhi = (p.y >> sh) & 0xffu;
+                        a1 = g4_pack_bf162_u32(e2m1_nibble_to_f32(blo & 0xfu) * s,
+                                               e2m1_nibble_to_f32(blo >> 4) * s);
+                        a3 = g4_pack_bf162_u32(e2m1_nibble_to_f32(bhi & 0xfu) * s,
+                                               e2m1_nibble_to_f32(bhi >> 4) * s);
+                    }
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(acc_u0), "+f"(acc_u1), "+f"(acc_u2), "+f"(acc_u3)
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                }
+            }
+            __syncthreads();
+        }
+
+        const int col0 = 2 * tid_in_group;
+        const int col1 = col0 + 1;
+        if (v0) {
+            if (col0 < t_len) {
+                act_out[static_cast<int64_t>(slots[col0]) * exp_inter + m0] =
+                    gelu_pytorch_tanh(acc_g0 * g_igs) * (acc_u0 * u_igs);
+            }
+            if (col1 < t_len) {
+                act_out[static_cast<int64_t>(slots[col1]) * exp_inter + m0] =
+                    gelu_pytorch_tanh(acc_g1 * g_igs) * (acc_u1 * u_igs);
+            }
+        }
+        if (v1) {
+            if (col0 < t_len) {
+                act_out[static_cast<int64_t>(slots[col0]) * exp_inter + m1] =
+                    gelu_pytorch_tanh(acc_g2 * g_igs) * (acc_u2 * u_igs);
+            }
+            if (col1 < t_len) {
+                act_out[static_cast<int64_t>(slots[col1]) * exp_inter + m1] =
+                    gelu_pytorch_tanh(acc_g3 * g_igs) * (acc_u3 * u_igs);
+            }
+        }
+    }
+#endif
+}
+
+__global__ void moe_nvfp4_grouped_down_tc_kernel(
+    const float*          __restrict__ act_in,       // [B * top_k, exp_inter]
+    const float*          __restrict__ topk_weights, // [B * top_k]
+    const int32_t*        __restrict__ exp_counts,
+    const int32_t*        __restrict__ exp_offsets,
+    const int32_t*        __restrict__ exp_slots,
+    const uint8_t* const* __restrict__ exp_down_p,
+    const uint8_t* const* __restrict__ exp_down_s,
+    const float*          __restrict__ exp_down_igs,
+    float*                __restrict__ down_out,     // [B * top_k, D]
+    int D, int exp_inter)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const int eid = blockIdx.y;
+    const int cnt = exp_counts[eid];
+    if (cnt <= 0) return;
+    const int start = exp_offsets[eid];
+
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int groupID      = lane >> 2;
+    const int tid_in_group = lane & 3;
+    const int d_base = (blockIdx.x * (blockDim.x >> 5) + wid) * 16;
+    const int d0 = d_base + groupID;
+    const int d1 = d0 + 8;
+    const bool v0 = (d0 < D);
+    const bool v1 = (d1 < D);
+
+    const int n_blocks16 = exp_inter >> 4;
+    const int64_t row_p_stride = static_cast<int64_t>(exp_inter >> 1);
+    const uint2* dp0 = v0 ? reinterpret_cast<const uint2*>(exp_down_p[eid] + static_cast<int64_t>(d0) * row_p_stride) : nullptr;
+    const uint2* dp1 = v1 ? reinterpret_cast<const uint2*>(exp_down_p[eid] + static_cast<int64_t>(d1) * row_p_stride) : nullptr;
+    const uint8_t* ds0 = v0 ? (exp_down_s[eid] + static_cast<int64_t>(d0) * n_blocks16) : nullptr;
+    const uint8_t* ds1 = v1 ? (exp_down_s[eid] + static_cast<int64_t>(d1) * n_blocks16) : nullptr;
+
+    const float d_igs = exp_down_igs[eid];
+    const int sh = tid_in_group * 8;
+
+    constexpr int TILE_T = 8;
+    constexpr int TILE_BLKS = 16;
+    __shared__ __align__(16) __nv_bfloat162 s_a[TILE_T][TILE_BLKS * 8];
+
+    for (int t0 = 0; t0 < cnt; t0 += TILE_T) {
+        const int t_len = min(TILE_T, cnt - t0);
+        int slots[TILE_T];
+        for (int t = 0; t < t_len; ++t) {
+            slots[t] = exp_slots[start + t0 + t];
+        }
+
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+        for (int blk_base = 0; blk_base < n_blocks16; blk_base += TILE_BLKS) {
+            const int valid_blks = min(TILE_BLKS, n_blocks16 - blk_base);
+            const int valid_f4 = valid_blks * 4;
+            const int total_f4 = t_len * valid_f4;
+            for (int idx = threadIdx.x; idx < total_f4; idx += blockDim.x) {
+                int t = idx / valid_f4;
+                int f4 = idx - t * valid_f4;
+                float4 af = *reinterpret_cast<const float4*>(
+                    act_in + static_cast<int64_t>(slots[t]) * exp_inter + (blk_base * 16 + f4 * 4));
+                s_a[t][f4 * 2 + 0] = __floats2bfloat162_rn(af.x, af.y);
+                s_a[t][f4 * 2 + 1] = __floats2bfloat162_rn(af.z, af.w);
+            }
+            __syncthreads();
+
+            if (v0 || v1) {
+                for (int bk = 0; bk < valid_blks; ++bk) {
+                    const int blk = blk_base + bk;
+                    uint32_t b0 = 0u, b1 = 0u;
+                    if (groupID < t_len) {
+                        b0 = *reinterpret_cast<const uint32_t*>(&s_a[groupID][bk * 8 + tid_in_group]);
+                        b1 = *reinterpret_cast<const uint32_t*>(&s_a[groupID][bk * 8 + tid_in_group + 4]);
+                    }
+                    uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+                    if (v0) {
+                        uint2 p = dp0[blk];
+                        float s = fp8_e4m3_to_f32(ds0[blk]);
+                        uint32_t blo = (p.x >> sh) & 0xffu;
+                        uint32_t bhi = (p.y >> sh) & 0xffu;
+                        a0 = g4_pack_bf162_u32(e2m1_nibble_to_f32(blo & 0xfu) * s,
+                                               e2m1_nibble_to_f32(blo >> 4) * s);
+                        a2 = g4_pack_bf162_u32(e2m1_nibble_to_f32(bhi & 0xfu) * s,
+                                               e2m1_nibble_to_f32(bhi >> 4) * s);
+                    }
+                    if (v1) {
+                        uint2 p = dp1[blk];
+                        float s = fp8_e4m3_to_f32(ds1[blk]);
+                        uint32_t blo = (p.x >> sh) & 0xffu;
+                        uint32_t bhi = (p.y >> sh) & 0xffu;
+                        a1 = g4_pack_bf162_u32(e2m1_nibble_to_f32(blo & 0xfu) * s,
+                                               e2m1_nibble_to_f32(blo >> 4) * s);
+                        a3 = g4_pack_bf162_u32(e2m1_nibble_to_f32(bhi & 0xfu) * s,
+                                               e2m1_nibble_to_f32(bhi >> 4) * s);
+                    }
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(acc0), "+f"(acc1), "+f"(acc2), "+f"(acc3)
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                }
+            }
+            __syncthreads();
+        }
+
+        const int col0 = 2 * tid_in_group;
+        const int col1 = col0 + 1;
+        if (v0) {
+            if (col0 < t_len) {
+                int sl = slots[col0];
+                down_out[static_cast<int64_t>(sl) * D + d0] = acc0 * d_igs * topk_weights[sl];
+            }
+            if (col1 < t_len) {
+                int sl = slots[col1];
+                down_out[static_cast<int64_t>(sl) * D + d0] = acc1 * d_igs * topk_weights[sl];
+            }
+        }
+        if (v1) {
+            if (col0 < t_len) {
+                int sl = slots[col0];
+                down_out[static_cast<int64_t>(sl) * D + d1] = acc2 * d_igs * topk_weights[sl];
+            }
+            if (col1 < t_len) {
+                int sl = slots[col1];
+                down_out[static_cast<int64_t>(sl) * D + d1] = acc3 * d_igs * topk_weights[sl];
+            }
+        }
+    }
+#endif
+}
+
 __global__ void moe_reduce_topk_kernel(
     const float* __restrict__ down_out, // [B * top_k, D]
     float*       __restrict__ moe_out,  // [B, D]

@@ -181,9 +181,13 @@ public:
         states_.assign(static_cast<size_t>(total_slots_), SlotRetentionState::IDLE_COLD);
         last_done_ns_.assign(static_cast<size_t>(total_slots_), 0);
         done_seq_.assign(static_cast<size_t>(total_slots_), 0ULL);
+        gd_priority_.assign(static_cast<size_t>(total_slots_), 0.0);
+        hit_count_.assign(static_cast<size_t>(total_slots_), 0U);
+        cached_len_.assign(static_cast<size_t>(total_slots_), 0);
         active_count_ = 0;
         parked_count_ = 0;
         seq_counter_  = 0ULL;
+        gd_L_         = 0.0;
     }
 
     int total_slots() const noexcept { return total_slots_; }
@@ -225,6 +229,26 @@ public:
         return done_seq_[a] > done_seq_[b];
     }
 
+    // GreedyDual-Size priority comparison (lower priority evicted first; LRU tie-break).
+    bool is_lower_gd_priority(int lhs, int rhs) const noexcept {
+        const size_t a = static_cast<size_t>(lhs);
+        const size_t b = static_cast<size_t>(rhs);
+        if (gd_priority_[a] != gd_priority_[b]) {
+            return gd_priority_[a] < gd_priority_[b];
+        }
+        return is_older_lru(lhs, rhs);
+    }
+
+    double gd_priority(int sid) const noexcept {
+        return valid_slot(sid) ? gd_priority_[static_cast<size_t>(sid)] : 0.0;
+    }
+
+    void record_gd_eviction(int victim_sid) noexcept {
+        if (!valid_slot(victim_sid)) return;
+        const double p = gd_priority_[static_cast<size_t>(victim_sid)];
+        if (p > gd_L_) gd_L_ = p;
+    }
+
     // Transitions IDLE_COLD or IDLE_WARM -> ACTIVE. O(1).
     bool mark_active(int sid) noexcept {
         if (!valid_slot(sid) || active_count_ >= max_active_ || !is_idle(sid)) {
@@ -235,8 +259,9 @@ public:
         return true;
     }
 
-    // Transitions ACTIVE or PARKED -> IDLE_WARM, retaining KV with LRU timestamp. O(1).
-    bool mark_idle_warm(int sid, int64_t done_ns) noexcept {
+    // Transitions ACTIVE or PARKED -> IDLE_WARM, retaining KV with GD-Size + LRU metadata. O(1).
+    // When cached_tokens == 0, cost defaults to 1.0 (degrades cleanly to monotonic LRU).
+    bool mark_idle_warm(int sid, int64_t done_ns, int cached_tokens = 0, bool was_hit = false) noexcept {
         if (!valid_slot(sid)) return false;
         const size_t idx = static_cast<size_t>(sid);
         const SlotRetentionState prev = states_[idx];
@@ -250,15 +275,22 @@ public:
         states_[idx]       = SlotRetentionState::IDLE_WARM;
         last_done_ns_[idx] = done_ns;
         done_seq_[idx]     = ++seq_counter_;
+        hit_count_[idx]    = was_hit ? std::min<uint32_t>(hit_count_[idx] + 1U, 64U) : 1U;
+        cached_len_[idx]   = std::max(0, cached_tokens);
+        const double cost  = std::max(1.0, static_cast<double>(cached_len_[idx]))
+                           * static_cast<double>(hit_count_[idx]);
+        gd_priority_[idx]  = gd_L_ + cost;
         return true;
     }
 
-    // Transitions any state -> IDLE_COLD, clearing LRU metadata. O(1).
+    // Transitions any state -> IDLE_COLD, advancing GD-Size inflation clock if evicting warm KV. O(1).
     bool mark_idle_cold(int sid) noexcept {
         if (!valid_slot(sid)) return false;
         const size_t idx = static_cast<size_t>(sid);
         const SlotRetentionState prev = states_[idx];
-        if (prev == SlotRetentionState::ACTIVE) {
+        if (prev == SlotRetentionState::IDLE_WARM && gd_priority_[idx] > gd_L_) {
+            gd_L_ = gd_priority_[idx];
+        } else if (prev == SlotRetentionState::ACTIVE) {
             --active_count_;
         } else if (prev == SlotRetentionState::PARKED) {
             --parked_count_;
@@ -266,6 +298,9 @@ public:
         states_[idx]       = SlotRetentionState::IDLE_COLD;
         last_done_ns_[idx] = 0;
         done_seq_[idx]     = 0ULL;
+        gd_priority_[idx]  = 0.0;
+        hit_count_[idx]    = 0U;
+        cached_len_[idx]   = 0;
         return true;
     }
 
@@ -300,7 +335,7 @@ public:
             if (sid == exclude_sid) continue;
             if (states_[static_cast<size_t>(sid)] != SlotRetentionState::IDLE_WARM) continue;
             if (!eligible_fn(sid)) continue;
-            if (victim < 0 || is_older_lru(sid, victim)) {
+            if (victim < 0 || is_lower_gd_priority(sid, victim)) {
                 victim = sid;
             }
         }
@@ -319,8 +354,12 @@ private:
     int                             parked_count_ = 0;
     uint64_t                        seq_counter_  = 0ULL;
     std::vector<SlotRetentionState> states_;
+    double                          gd_L_         = 0.0;
     std::vector<int64_t>            last_done_ns_;
     std::vector<uint64_t>           done_seq_;
+    std::vector<double>             gd_priority_;
+    std::vector<uint32_t>           hit_count_;
+    std::vector<int>                cached_len_;
 };
 
 // Stateless domain matcher selecting the optimal idle slot for an incoming prompt.
@@ -365,7 +404,7 @@ struct PrefixSlotMatcher {
             if (st != SlotRetentionState::IDLE_WARM) {
                 continue;
             }
-            if (lru_warm_sid < 0 || retention.is_older_lru(sid, lru_warm_sid)) {
+            if (lru_warm_sid < 0 || retention.is_lower_gd_priority(sid, lru_warm_sid)) {
                 lru_warm_sid = sid;
             }
             if (sid < n_caches) {

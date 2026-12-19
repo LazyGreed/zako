@@ -1,5 +1,22 @@
 #pragma once
 
+inline bool gemma4_batch_invariant_enabled() {
+    static const bool enabled = []() {
+        const char* e = std::getenv("ZAKO_BATCH_INVARIANT");
+        return e && std::string(e) == "1";
+    }();
+    return enabled;
+}
+
+inline bool gemma4_moe_tc_enabled() {
+    static const bool enabled = []() {
+        const char* e = std::getenv("ZAKO_GEMMA4_MOE_TC");
+        return !(e && std::string(e) == "0");
+    }();
+    return enabled;
+}
+
+
 #include "zako_gemma4_types.cuh"
 #include <array>
 #include <cstdint>
@@ -732,22 +749,37 @@ inline void Gemma4Engine::forward_device(
                 moe_scatter_reduce_topk_kernel<<<(B * D + 255) / 256, 256, 0, stream>>>(
                     d_exp_down_out, d_exp_inv_slots, d_topk_weights, d_moe_out,
                     B, cfg.top_k_experts, D);
-            } else if (B >= 8 && cfg.num_experts <= 128) {
+            } else if (B >= 8 && cfg.num_experts <= 128 && !gemma4_batch_invariant_enabled()) {
                 const int total_pairs = B * cfg.top_k_experts;
                 moe_bucket_tokens_kernel<<<1, 256, 0, stream>>>(
                     d_topk_ids, d_exp_counts, d_exp_offsets, d_exp_slots, d_exp_inv_slots,
                     total_pairs, cfg.num_experts);
-                dim3 g_gu((cfg.moe_intermediate_size + kWarpsPerBlock - 1) / kWarpsPerBlock, cfg.num_experts);
-                moe_nvfp4_grouped_gate_up_geglu_kernel<<<g_gu, kWarpsPerBlock * 32, 0, stream>>>(
-                    d_h_norm, d_exp_counts, d_exp_offsets, d_exp_slots,
-                    dl.d_exp_gate_p, dl.d_exp_gate_s, dl.d_exp_gate_igs,
-                    dl.d_exp_up_p, dl.d_exp_up_s, dl.d_exp_up_igs,
-                    d_exp_act, cfg.top_k_experts, cfg.moe_intermediate_size, D);
-                dim3 g_dn((D + kWarpsPerBlock - 1) / kWarpsPerBlock, cfg.num_experts);
-                moe_nvfp4_grouped_down_kernel<<<g_dn, kWarpsPerBlock * 32, 0, stream>>>(
-                    d_exp_act, d_topk_weights, d_exp_counts, d_exp_offsets, d_exp_slots,
-                    dl.d_exp_down_p, dl.d_exp_down_s, dl.d_exp_down_igs,
-                    d_exp_down_out, D, cfg.moe_intermediate_size);
+                if (gemma4_moe_tc_enabled() && (cfg.moe_intermediate_size % 16 == 0) && (D % 16 == 0)) {
+                    constexpr int kTcWarps = 4;
+                    dim3 g_gu((cfg.moe_intermediate_size + kTcWarps * 16 - 1) / (kTcWarps * 16), cfg.num_experts);
+                    moe_nvfp4_grouped_gate_up_geglu_tc_kernel<<<g_gu, kTcWarps * 32, 0, stream>>>(
+                        d_h_norm, d_exp_counts, d_exp_offsets, d_exp_slots,
+                        dl.d_exp_gate_p, dl.d_exp_gate_s, dl.d_exp_gate_igs,
+                        dl.d_exp_up_p, dl.d_exp_up_s, dl.d_exp_up_igs,
+                        d_exp_act, cfg.top_k_experts, cfg.moe_intermediate_size, D);
+                    dim3 g_dn((D + kTcWarps * 16 - 1) / (kTcWarps * 16), cfg.num_experts);
+                    moe_nvfp4_grouped_down_tc_kernel<<<g_dn, kTcWarps * 32, 0, stream>>>(
+                        d_exp_act, d_topk_weights, d_exp_counts, d_exp_offsets, d_exp_slots,
+                        dl.d_exp_down_p, dl.d_exp_down_s, dl.d_exp_down_igs,
+                        d_exp_down_out, D, cfg.moe_intermediate_size);
+                } else {
+                    dim3 g_gu((cfg.moe_intermediate_size + kWarpsPerBlock - 1) / kWarpsPerBlock, cfg.num_experts);
+                    moe_nvfp4_grouped_gate_up_geglu_kernel<<<g_gu, kWarpsPerBlock * 32, 0, stream>>>(
+                        d_h_norm, d_exp_counts, d_exp_offsets, d_exp_slots,
+                        dl.d_exp_gate_p, dl.d_exp_gate_s, dl.d_exp_gate_igs,
+                        dl.d_exp_up_p, dl.d_exp_up_s, dl.d_exp_up_igs,
+                        d_exp_act, cfg.top_k_experts, cfg.moe_intermediate_size, D);
+                    dim3 g_dn((D + kWarpsPerBlock - 1) / kWarpsPerBlock, cfg.num_experts);
+                    moe_nvfp4_grouped_down_kernel<<<g_dn, kWarpsPerBlock * 32, 0, stream>>>(
+                        d_exp_act, d_topk_weights, d_exp_counts, d_exp_offsets, d_exp_slots,
+                        dl.d_exp_down_p, dl.d_exp_down_s, dl.d_exp_down_igs,
+                        d_exp_down_out, D, cfg.moe_intermediate_size);
+                }
                 moe_reduce_topk_kernel<<<(B * D + 255) / 256, 256, 0, stream>>>(
                     d_exp_down_out, d_moe_out, B, cfg.top_k_experts, D);
             } else {
@@ -1557,22 +1589,37 @@ inline void launch_decode_batch_slots_kernels(
             launch_rmsnorm(eng.d_h, dl.pre_ff_layernorm_2, eng.d_h_norm, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
 
             constexpr int kWarpsPerBlock = 8;
-            if (eng.cfg.num_experts <= 128) {
+            if (eng.cfg.num_experts <= 128 && !gemma4_batch_invariant_enabled()) {
                 const int total_pairs = B * eng.cfg.top_k_experts;
                 moe_bucket_tokens_kernel<<<1, 256, 0, eng.stream>>>(
                     eng.d_topk_ids, eng.d_exp_counts, eng.d_exp_offsets, eng.d_exp_slots, eng.d_exp_inv_slots,
                     total_pairs, eng.cfg.num_experts);
-                dim3 g_gu((eng.cfg.moe_intermediate_size + kWarpsPerBlock - 1) / kWarpsPerBlock, eng.cfg.num_experts);
-                moe_nvfp4_grouped_gate_up_geglu_kernel<<<g_gu, kWarpsPerBlock * 32, 0, eng.stream>>>(
-                    eng.d_h_norm, eng.d_exp_counts, eng.d_exp_offsets, eng.d_exp_slots,
-                    dl.d_exp_gate_p, dl.d_exp_gate_s, dl.d_exp_gate_igs,
-                    dl.d_exp_up_p, dl.d_exp_up_s, dl.d_exp_up_igs,
-                    eng.d_exp_act, eng.cfg.top_k_experts, eng.cfg.moe_intermediate_size, D);
-                dim3 g_dn((D + kWarpsPerBlock - 1) / kWarpsPerBlock, eng.cfg.num_experts);
-                moe_nvfp4_grouped_down_kernel<<<g_dn, kWarpsPerBlock * 32, 0, eng.stream>>>(
-                    eng.d_exp_act, eng.d_topk_weights, eng.d_exp_counts, eng.d_exp_offsets, eng.d_exp_slots,
-                    dl.d_exp_down_p, dl.d_exp_down_s, dl.d_exp_down_igs,
-                    eng.d_exp_down_out, D, eng.cfg.moe_intermediate_size);
+                if (gemma4_moe_tc_enabled() && (eng.cfg.moe_intermediate_size % 16 == 0) && (D % 16 == 0)) {
+                    constexpr int kTcWarps = 4;
+                    dim3 g_gu((eng.cfg.moe_intermediate_size + kTcWarps * 16 - 1) / (kTcWarps * 16), eng.cfg.num_experts);
+                    moe_nvfp4_grouped_gate_up_geglu_tc_kernel<<<g_gu, kTcWarps * 32, 0, eng.stream>>>(
+                        eng.d_h_norm, eng.d_exp_counts, eng.d_exp_offsets, eng.d_exp_slots,
+                        dl.d_exp_gate_p, dl.d_exp_gate_s, dl.d_exp_gate_igs,
+                        dl.d_exp_up_p, dl.d_exp_up_s, dl.d_exp_up_igs,
+                        eng.d_exp_act, eng.cfg.top_k_experts, eng.cfg.moe_intermediate_size, D);
+                    dim3 g_dn((D + kTcWarps * 16 - 1) / (kTcWarps * 16), eng.cfg.num_experts);
+                    moe_nvfp4_grouped_down_tc_kernel<<<g_dn, kTcWarps * 32, 0, eng.stream>>>(
+                        eng.d_exp_act, eng.d_topk_weights, eng.d_exp_counts, eng.d_exp_offsets, eng.d_exp_slots,
+                        dl.d_exp_down_p, dl.d_exp_down_s, dl.d_exp_down_igs,
+                        eng.d_exp_down_out, D, eng.cfg.moe_intermediate_size);
+                } else {
+                    dim3 g_gu((eng.cfg.moe_intermediate_size + kWarpsPerBlock - 1) / kWarpsPerBlock, eng.cfg.num_experts);
+                    moe_nvfp4_grouped_gate_up_geglu_kernel<<<g_gu, kWarpsPerBlock * 32, 0, eng.stream>>>(
+                        eng.d_h_norm, eng.d_exp_counts, eng.d_exp_offsets, eng.d_exp_slots,
+                        dl.d_exp_gate_p, dl.d_exp_gate_s, dl.d_exp_gate_igs,
+                        dl.d_exp_up_p, dl.d_exp_up_s, dl.d_exp_up_igs,
+                        eng.d_exp_act, eng.cfg.top_k_experts, eng.cfg.moe_intermediate_size, D);
+                    dim3 g_dn((D + kWarpsPerBlock - 1) / kWarpsPerBlock, eng.cfg.num_experts);
+                    moe_nvfp4_grouped_down_kernel<<<g_dn, kWarpsPerBlock * 32, 0, eng.stream>>>(
+                        eng.d_exp_act, eng.d_topk_weights, eng.d_exp_counts, eng.d_exp_offsets, eng.d_exp_slots,
+                        dl.d_exp_down_p, dl.d_exp_down_s, dl.d_exp_down_igs,
+                        eng.d_exp_down_out, D, eng.cfg.moe_intermediate_size);
+                }
                 moe_reduce_topk_kernel<<<(B * D + 255) / 256, 256, 0, eng.stream>>>(
                     eng.d_exp_down_out, eng.d_moe_out, B, eng.cfg.top_k_experts, D);
             } else {

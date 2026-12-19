@@ -1558,7 +1558,11 @@ int main(int argc, char** argv) {
             } else if (allow_batch_dflash && active.size() >= 2 && active.size() <= (size_t)eng.max_slots) {
                 const int B_df = (int)active.size();
                 bool hs_allow_df = true;
-                if (eng.use_hybridspec_adaptive) {
+                static const bool batch_invariant = []() {
+                    const char* e = std::getenv("ZAKO_BATCH_INVARIANT");
+                    return e && std::string(e) == "1";
+                }();
+                if (eng.use_hybridspec_adaptive && !batch_invariant) {
                     int ak = eng.adaptive_spec_ctrl.recommended_draft_k(B_df);
                     const auto verify_T_override =
                         zako::explicit_verify_T(eng.df_verify_T_explicit, eng.df_verify_T);

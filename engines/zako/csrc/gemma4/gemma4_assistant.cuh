@@ -372,8 +372,11 @@ public:
     float*   d_proj_state  = nullptr; // [2816]
     float*   d_logits      = nullptr; // [262144]
     float*   d_argmax_vals = nullptr; // [256]
+    static constexpr int kMaxDraftGamma = 16;
     int32_t* d_argmax_idxs    = nullptr; // [256]
     int32_t* d_argmax_out     = nullptr; // [1]
+    int32_t* d_draft_out      = nullptr; // [kMaxDraftGamma]
+    int32_t* h_draft_out      = nullptr; // pinned [kMaxDraftGamma]
     float*   d_attn_split_m   = nullptr;
     float*   d_attn_split_l   = nullptr;
     float*   d_attn_split_out = nullptr;
@@ -388,6 +391,11 @@ public:
             if (p) cudaFree(p);
         }
         gpu_allocs.clear();
+        if (h_draft_out) {
+            cudaFreeHost(h_draft_out);
+            h_draft_out = nullptr;
+        }
+        d_draft_out = nullptr;
         d_weight_slab     = nullptr;
         weight_slab_bytes = 0;
         d_embed_tokens    = nullptr;
@@ -564,6 +572,8 @@ public:
         d_argmax_vals    = alloc_gpu<float>(256);
         d_argmax_idxs    = alloc_gpu<int32_t>(256);
         d_argmax_out     = alloc_gpu<int32_t>(1);
+        d_draft_out      = alloc_gpu<int32_t>(kMaxDraftGamma);
+        GEMMA4_ASST_CUDA_CHECK(cudaHostAlloc(&h_draft_out, kMaxDraftGamma * sizeof(int32_t), cudaHostAllocDefault));
         d_attn_split_m   = alloc_gpu<float>(cfg.num_attention_heads * 16);
         d_attn_split_l   = alloc_gpu<float>(cfg.num_attention_heads * 16);
         d_attn_split_out = alloc_gpu<float>(static_cast<size_t>(cfg.num_attention_heads) * 16 * cfg.global_head_dim);
@@ -803,23 +813,35 @@ public:
         const float embed_scale = std::sqrt(static_cast<float>(D_bb));
         const int   q_pos       = kv_len;
 
-        for (int k = 0; k < gamma; ++k) {
-            const float*   h_src     = (k == 0) ? d_backbone_hidden_2816 : d_proj_state;
-            const int32_t* d_tok_src = (k == 0) ? nullptr : d_argmax_out;
-            int32_t        h_tok_id  = (k == 0) ? last_token_id : 0;
+        // Wave 3: sync-free frozen-KV multi-step draft loop (eliminates gamma-1 host syncs per round)
+        for (int base = 0; base < gamma; base += kMaxDraftGamma) {
+            const int chunk = std::min(kMaxDraftGamma, gamma - base);
+            for (int c = 0; c < chunk; ++c) {
+                const int k = base + c;
+                const float*   h_src     = (k == 0) ? d_backbone_hidden_2816 : d_proj_state;
+                const int32_t* d_tok_src = (k == 0) ? nullptr
+                                         : (c == 0 ? d_argmax_out : (d_draft_out + c - 1));
+                int32_t        h_tok_id  = (k == 0) ? last_token_id : 0;
 
-            assistant_concat_embed_hidden_kernel<<<(D_bb + 255) / 256, 256, 0, stream>>>(
-                d_backbone_embed_table, h_tok_id, d_tok_src, h_src, d_concat_in,
-                D_bb, cfg.vocab_size, embed_scale);
+                assistant_concat_embed_hidden_kernel<<<(D_bb + 255) / 256, 256, 0, stream>>>(
+                    d_backbone_embed_table, h_tok_id, d_tok_src, h_src, d_concat_in,
+                    D_bb, cfg.vocab_size, embed_scale);
 
-            forward_concat_step(d_concat_in, sliding_kv, global_kv, kv_len, q_pos,
-                                d_proj_state, d_argmax_out, stream);
-
-            int32_t tok = 0;
-            GEMMA4_ASST_CUDA_CHECK(cudaMemcpyAsync(&tok, d_argmax_out, sizeof(int32_t),
-                                                   cudaMemcpyDeviceToHost, stream));
+                forward_concat_step(d_concat_in, sliding_kv, global_kv, kv_len, q_pos,
+                                    d_proj_state, d_draft_out + c, stream);
+            }
+            if (base + chunk < gamma) {
+                GEMMA4_ASST_CUDA_CHECK(cudaMemcpyAsync(
+                    d_argmax_out, d_draft_out + chunk - 1, sizeof(int32_t),
+                    cudaMemcpyDeviceToDevice, stream));
+            }
+            GEMMA4_ASST_CUDA_CHECK(cudaMemcpyAsync(
+                h_draft_out, d_draft_out, static_cast<size_t>(chunk) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, stream));
             GEMMA4_ASST_CUDA_CHECK(cudaStreamSynchronize(stream));
-            drafted.push_back(tok);
+            for (int c = 0; c < chunk; ++c) {
+                drafted.push_back(h_draft_out[c]);
+            }
         }
         return drafted;
     }

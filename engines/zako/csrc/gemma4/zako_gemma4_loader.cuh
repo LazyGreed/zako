@@ -994,6 +994,12 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
     d_pen_ids          = alloc_gpu<int32_t>(static_cast<size_t>(pen_cap));
     d_pen_cnts         = alloc_gpu<int32_t>(static_cast<size_t>(pen_cap));
     d_draft_ids        = alloc_gpu<int32_t>(static_cast<size_t>(logits_batch_cap));
+    CUDA_CHECK(cudaHostAlloc(&h_pen_ids_pinned,   static_cast<size_t>(pen_cap) * sizeof(int32_t), cudaHostAllocDefault));
+    host_pinned_allocs.push_back(h_pen_ids_pinned);
+    CUDA_CHECK(cudaHostAlloc(&h_pen_cnts_pinned,  static_cast<size_t>(pen_cap) * sizeof(int32_t), cudaHostAllocDefault));
+    host_pinned_allocs.push_back(h_pen_cnts_pinned);
+    CUDA_CHECK(cudaHostAlloc(&h_draft_ids_pinned, static_cast<size_t>(logits_batch_cap) * sizeof(int32_t), cudaHostAllocDefault));
+    host_pinned_allocs.push_back(h_draft_ids_pinned);
     if (const char* env_cpu_topk = std::getenv("ZAKO_GEMMA4_TOPK_CPU")) {
         if (std::string(env_cpu_topk) == "1") apx_gpu_topk = false;
     }

@@ -242,33 +242,38 @@ inline void Gemma4Engine::apply_gpu_penalties_and_suppress(
     int n_pen = 0;
     const bool apply_pen = sp.has_penalties();
     if (apply_pen && !counts.empty() && pen_cap > 0) {
-        h_pen_ids.clear();
-        h_pen_cnts.clear();
-        h_pen_ids.reserve(std::min<size_t>(counts.size(), static_cast<size_t>(pen_cap)));
-        h_pen_cnts.reserve(std::min<size_t>(counts.size(), static_cast<size_t>(pen_cap)));
-        for (const auto& kv : counts) {
-            if (kv.second <= 0 || kv.first < 0 || kv.first >= cfg.vocab_size) continue;
-            if (static_cast<int>(h_pen_ids.size()) >= pen_cap) break;
-            h_pen_ids.push_back(kv.first);
-            h_pen_cnts.push_back(kv.second);
-        }
-        n_pen = static_cast<int>(h_pen_ids.size());
-        if (n_pen > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(
-                d_pen_ids, h_pen_ids.data(),
-                static_cast<size_t>(n_pen) * sizeof(int32_t),
-                cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(
-                d_pen_cnts, h_pen_cnts.data(),
-                static_cast<size_t>(n_pen) * sizeof(int32_t),
-                cudaMemcpyHostToDevice, stream));
+        int32_t* dst_ids  = h_pen_ids_pinned;
+        int32_t* dst_cnts = h_pen_cnts_pinned;
+        if (dst_ids && dst_cnts) {
+            for (const auto& kv : counts) {
+                if (kv.second <= 0 || kv.first < 0 || kv.first >= cfg.vocab_size) continue;
+                if (n_pen >= pen_cap) break;
+                dst_ids[n_pen]  = kv.first;
+                dst_cnts[n_pen] = kv.second;
+                ++n_pen;
+            }
+            if (n_pen > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    d_pen_ids, dst_ids,
+                    static_cast<size_t>(n_pen) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(
+                    d_pen_cnts, dst_cnts,
+                    static_cast<size_t>(n_pen) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, stream));
+            }
         }
     }
     const int32_t* draft_dev = nullptr;
     if (apply_pen && h_draft_ids != nullptr && B > 1 && d_draft_ids != nullptr) {
         const int d_len = std::min(B - 1, logits_batch_cap);
+        const int32_t* src_draft = h_draft_ids;
+        if (h_draft_ids_pinned) {
+            std::memcpy(h_draft_ids_pinned, h_draft_ids, static_cast<size_t>(d_len) * sizeof(int32_t));
+            src_draft = h_draft_ids_pinned;
+        }
         CUDA_CHECK(cudaMemcpyAsync(
-            d_draft_ids, h_draft_ids,
+            d_draft_ids, src_draft,
             static_cast<size_t>(d_len) * sizeof(int32_t),
             cudaMemcpyHostToDevice, stream));
         draft_dev = d_draft_ids;

@@ -540,6 +540,9 @@ public:
     int            pen_cap            = 0;
     std::vector<int32_t> h_pen_ids;
     std::vector<int32_t> h_pen_cnts;
+    int32_t*       h_pen_ids_pinned   = nullptr; // pinned [pen_cap]
+    int32_t*       h_pen_cnts_pinned  = nullptr; // pinned [pen_cap]
+    int32_t*       h_draft_ids_pinned = nullptr; // pinned [logits_batch_cap]
     bool           apx_gpu_topk       = true;
     float*         d_attn_split_m   = nullptr; // [16 * 16 * 16]
     float*         d_attn_split_l   = nullptr; // [16 * 16 * 16]

@@ -369,7 +369,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
         if (retain_kv && pcache.enabled && pcache.valid_len > 0) {
             const int64_t done_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
-            slot_retention.mark_idle_warm(sid, done_ns);
+            slot_retention.mark_idle_warm(sid, done_ns, pcache.valid_len, false);
         } else {
             pcache.reset();
             release_global_kv_pages(sid);
