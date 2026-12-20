@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot, Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use zako_ipc::{
     AddRequest, DoneStats, ReadyInfo, ZkipClient, ZkipFrame, ZkipMessage, ZkipReader, ZkipWriter,
     FLAG_HAS_VIS_SHM,
@@ -147,6 +147,8 @@ enum PendingReq {
     Stream {
         tx: mpsc::Sender<Result<ZkipFrame, String>>,
         overflowed: Arc<AtomicBool>,
+        terminal_seen: Arc<AtomicBool>,
+        overflow_notify: Arc<Notify>,
     },
     Control(oneshot::Sender<WorkerResult<ZkipFrame>>),
 }
@@ -210,6 +212,8 @@ impl EngineInner {
         req_id: u64,
         tx: mpsc::Sender<Result<ZkipFrame, String>>,
         overflowed: Arc<AtomicBool>,
+        terminal_seen: Arc<AtomicBool>,
+        overflow_notify: Arc<Notify>,
     ) -> Result<(), String> {
         let mut table = self
             .pending
@@ -218,7 +222,15 @@ impl EngineInner {
         if let Some(err) = &table.closed_error {
             return Err(err.clone());
         }
-        table.map.insert(req_id, PendingReq::Stream { tx, overflowed });
+        table.map.insert(
+            req_id,
+            PendingReq::Stream {
+                tx,
+                overflowed,
+                terminal_seen,
+                overflow_notify,
+            },
+        );
         Ok(())
     }
 
@@ -286,13 +298,22 @@ fn spawn_reader_task(
                         };
                         if is_terminal {
                             match table.map.remove(&req_id) {
-                                Some(PendingReq::Stream { tx, overflowed }) => {
-                                    if matches!(
-                                        tx.try_send(Ok(frame)),
-                                        Err(mpsc::error::TrySendError::Full(_))
-                                    ) {
+                                Some(PendingReq::Stream {
+                                    tx,
+                                    overflowed,
+                                    terminal_seen,
+                                    overflow_notify,
+                                }) => {
+                                    terminal_seen.store(true, Ordering::Release);
+                                    if !overflowed.load(Ordering::Acquire)
+                                        && matches!(
+                                            tx.try_send(Ok(frame)),
+                                            Err(mpsc::error::TrySendError::Full(_))
+                                        )
+                                    {
                                         overflowed.store(true, Ordering::Release);
                                     }
+                                    overflow_notify.notify_waiters();
                                     None
                                 }
                                 Some(PendingReq::Control(tx)) => Some((tx, frame)),
@@ -300,15 +321,26 @@ fn spawn_reader_task(
                             }
                         } else {
                             match table.map.get(&req_id) {
-                                Some(PendingReq::Stream { tx, overflowed }) => {
-                                    match tx.try_send(Ok(frame)) {
-                                        Ok(()) => {}
-                                        Err(mpsc::error::TrySendError::Full(_)) => {
-                                            overflowed.store(true, Ordering::Release);
-                                            table.map.remove(&req_id);
-                                        }
-                                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                                            table.map.remove(&req_id);
+                                Some(PendingReq::Stream {
+                                    tx,
+                                    overflowed,
+                                    overflow_notify,
+                                    ..
+                                }) => {
+                                    if overflowed.load(Ordering::Acquire) {
+                                        // Keep the entry alive until the terminal frame arrives so
+                                        // the consumer can drain or cancel cleanly without dropping
+                                        // engine slot synchronization.
+                                    } else {
+                                        match tx.try_send(Ok(frame)) {
+                                            Ok(()) => {}
+                                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                                overflowed.store(true, Ordering::Release);
+                                                overflow_notify.notify_waiters();
+                                            }
+                                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                table.map.remove(&req_id);
+                                            }
                                         }
                                     }
                                     None
@@ -620,13 +652,16 @@ impl EngineHandle {
         self.inner.restart_count.load(Ordering::Acquire)
     }
 
-    async fn send_control_frame(&self, frame: ZkipFrame) -> WorkerResult<ZkipFrame> {
-        let _control_guard = self.inner.control_inflight.read().await;
+    async fn send_control_frame_on(
+        inner: &EngineInner,
+        frame: ZkipFrame,
+    ) -> WorkerResult<ZkipFrame> {
+        let _control_guard = inner.control_inflight.read().await;
         // On single-slot connections, serialize control frames behind any active
         // generation or cancel-drain so Cancel reaches the engine before Ping.
-        let _slot_permit = if self.inner.conn_slots == 1 {
+        let _slot_permit = if inner.conn_slots == 1 {
             Some(
-                Arc::clone(&self.inner.slots)
+                Arc::clone(&inner.slots)
                     .acquire_owned()
                     .await
                     .map_err(|_| WorkerError::Internal("engine process is not alive".to_string()))?,
@@ -636,14 +671,14 @@ impl EngineHandle {
         };
         let req_id = frame.req_id;
         let (tx, rx) = oneshot::channel();
-        self.inner.register_control(req_id, tx)?;
+        inner.register_control(req_id, tx)?;
         let write_res = {
-            let mut writer = self.inner.writer.lock().await;
+            let mut writer = inner.writer.lock().await;
             writer.write_frame(&frame).await
         };
         if let Err(e) = write_res {
-            self.inner.remove_pending(req_id);
-            self.inner.mark_dead_with_error(e.to_string());
+            inner.remove_pending(req_id);
+            inner.mark_dead_with_error(e.to_string());
             return Err(WorkerError::Ipc(e));
         }
         match tokio::time::timeout(Duration::from_secs(10), rx).await {
@@ -652,11 +687,27 @@ impl EngineHandle {
                 "engine UDS stream closed before control reply".to_string(),
             )),
             Err(_) => {
-                self.inner.remove_pending(req_id);
+                inner.remove_pending(req_id);
                 Err(WorkerError::Internal(
                     "engine control frame timed out after 10s".to_string(),
                 ))
             }
+        }
+    }
+
+    async fn send_control_frame(&self, frame: ZkipFrame) -> WorkerResult<ZkipFrame> {
+        if let Some(other) = &self.replica {
+            let replica_req_id = other.next_req_id.fetch_add(1, Ordering::Relaxed);
+            let replica_frame =
+                ZkipFrame::new(replica_req_id, frame.flags, frame.message.clone());
+            let (primary_res, replica_res) = tokio::join!(
+                Self::send_control_frame_on(&self.inner, frame),
+                Self::send_control_frame_on(other, replica_frame),
+            );
+            replica_res?;
+            primary_res
+        } else {
+            Self::send_control_frame_on(&self.inner, frame).await
         }
     }
 
@@ -745,7 +796,15 @@ impl EngineHandle {
 
             let (frame_tx, mut frame_rx) = mpsc::channel(STREAM_FRAME_CHAN_CAP);
             let overflowed = Arc::new(AtomicBool::new(false));
-            if let Err(msg) = inner.register_stream(req_id, frame_tx, Arc::clone(&overflowed)) {
+            let terminal_seen = Arc::new(AtomicBool::new(false));
+            let overflow_notify = Arc::new(Notify::new());
+            if let Err(msg) = inner.register_stream(
+                req_id,
+                frame_tx,
+                Arc::clone(&overflowed),
+                Arc::clone(&terminal_seen),
+                Arc::clone(&overflow_notify),
+            ) {
                 let _ = tx
                     .send(EngineEvent::Error {
                         code: 500,
@@ -773,10 +832,18 @@ impl EngineHandle {
             }
 
             let mut first_token = true;
+            let mut consumer_overflow = false;
             loop {
                 let response = tokio::select! {
                     biased;
                     _ = tx.closed() => break,
+                    _ = overflow_notify.notified() => {
+                        if overflowed.load(Ordering::Acquire) {
+                            consumer_overflow = true;
+                            break;
+                        }
+                        continue;
+                    }
                     response = frame_rx.recv() => response,
                 };
                 let frame = match response {
@@ -793,29 +860,8 @@ impl EngineHandle {
                     }
                     None => {
                         if overflowed.load(Ordering::Acquire) {
-                            let cancel_res = tokio::time::timeout(Duration::from_secs(2), async {
-                                let mut writer = inner.writer.lock().await;
-                                writer.send_cancel(req_id).await
-                            })
-                            .await;
-                            match cancel_res {
-                                Ok(Ok(())) => {
-                                    // Cancel frame delivered cleanly; let engine finish draining this req_id without killing the process.
-                                    eprintln!("[engine] slow consumer overflow for req_id={req_id}; cancel sent cleanly");
-                                }
-                                Ok(Err(e)) => inner.mark_dead_with_error(e.to_string()),
-                                Err(_) => inner.mark_dead_with_error(
-                                    "slow consumer cancel timed out".into(),
-                                ),
-                            }
-                            recorder.publish();
-                            let _ = tx
-                                .send(EngineEvent::Error {
-                                    code: 503,
-                                    message: "slow consumer: stream buffer overflow".into(),
-                                })
-                                .await;
-                            return;
+                            consumer_overflow = true;
+                            break;
                         }
                         let msg = "engine UDS stream closed".to_string();
                         inner.mark_dead_with_error(msg.clone());
@@ -858,11 +904,24 @@ impl EngineHandle {
                 }
             }
 
-            // Receiver dropped: keep the slot permit through the matching terminal frame.
+            // Receiver dropped or stream buffer overflowed: keep the slot permit
+            // until the matching terminal frame arrives (or terminate the stuck engine).
+            if terminal_seen.load(Ordering::Acquire) {
+                inner.remove_pending(req_id);
+                recorder.publish();
+                if consumer_overflow && !tx.is_closed() {
+                    let _ = tx
+                        .send(EngineEvent::Error {
+                            code: 503,
+                            message: "slow consumer: stream buffer overflow".into(),
+                        })
+                        .await;
+                }
+                return;
+            }
             enum DrainErr {
                 Write(WorkerError),
                 Transport(String),
-                Overflowed,
             }
             let cancel_at = Instant::now();
             let drain = tokio::time::timeout(Duration::from_secs(5), async {
@@ -873,27 +932,56 @@ impl EngineHandle {
                         .await
                         .map_err(|e| DrainErr::Write(WorkerError::Ipc(e)))?;
                 }
+                if terminal_seen.load(Ordering::Acquire) {
+                    return Ok::<_, DrainErr>(());
+                }
                 if overflowed.load(Ordering::Acquire) {
-                    return Err(DrainErr::Overflowed);
+                    loop {
+                        if terminal_seen.load(Ordering::Acquire) {
+                            return Ok::<_, DrainErr>(());
+                        }
+                        if !inner.alive.load(Ordering::Acquire) {
+                            return Err(DrainErr::Transport(
+                                "engine UDS stream closed during overflow drain".into(),
+                            ));
+                        }
+                        tokio::select! {
+                            _ = overflow_notify.notified() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                        }
+                    }
                 }
                 loop {
-                    match frame_rx.recv().await {
-                        Some(Ok(frame)) => {
-                            if matches!(
-                                frame.message,
-                                ZkipMessage::Done(_) | ZkipMessage::Err { .. }
-                            ) {
+                    tokio::select! {
+                        biased;
+                        _ = overflow_notify.notified() => {
+                            if terminal_seen.load(Ordering::Acquire) {
                                 return Ok::<_, DrainErr>(());
                             }
-                        }
-                        Some(Err(msg)) => return Err(DrainErr::Transport(msg)),
-                        None => {
                             if overflowed.load(Ordering::Acquire) {
-                                return Err(DrainErr::Overflowed);
+                                continue;
                             }
-                            return Err(DrainErr::Transport(
-                                "engine UDS stream closed during cancel drain".into(),
-                            ));
+                        }
+                        msg = frame_rx.recv() => {
+                            match msg {
+                                Some(Ok(frame)) => {
+                                    if matches!(
+                                        frame.message,
+                                        ZkipMessage::Done(_) | ZkipMessage::Err { .. }
+                                    ) {
+                                        return Ok::<_, DrainErr>(());
+                                    }
+                                }
+                                Some(Err(msg)) => return Err(DrainErr::Transport(msg)),
+                                None => {
+                                    if terminal_seen.load(Ordering::Acquire) {
+                                        return Ok::<_, DrainErr>(());
+                                    }
+                                    return Err(DrainErr::Transport(
+                                        "engine UDS stream closed during cancel drain".into(),
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -904,7 +992,7 @@ impl EngineHandle {
             // cannot be taken while the engine slot is still reserved.
             recorder.publish();
             match drain {
-                Ok(Ok(())) | Ok(Err(DrainErr::Overflowed)) => {
+                Ok(Ok(())) => {
                     inner.remove_pending(req_id);
                 }
                 Ok(Err(DrainErr::Write(e))) => {
@@ -916,10 +1004,28 @@ impl EngineHandle {
                     inner.mark_dead_with_error(msg);
                 }
                 Err(_elapsed) => {
-                    // Timeout drops only this req_id; late frames are ignored via next_req_id monotonicity.
+                    // Quarantine and kill the stuck engine so a single-slot connection
+                    // cannot interleave a new Add with an orphan generation.
                     inner.remove_pending(req_id);
-                    eprintln!("[engine] cancel drain timed out for req_id={req_id}; dropped pending entry without killing engine");
+                    let reason = format!(
+                        "cancel drain timed out after 5s for req_id={req_id}; terminating stuck engine"
+                    );
+                    eprintln!("[engine] {reason}");
+                    handle.mark_dead();
+                    inner.mark_dead_with_error(reason);
+                    Self::kill_child_async(&inner);
+                    if !Arc::ptr_eq(&inner, &handle.inner) {
+                        Self::kill_child_async(&handle.inner);
+                    }
                 }
+            }
+            if consumer_overflow && !tx.is_closed() {
+                let _ = tx
+                    .send(EngineEvent::Error {
+                        code: 503,
+                        message: "slow consumer: stream buffer overflow".into(),
+                    })
+                    .await;
             }
         });
 
@@ -953,6 +1059,26 @@ impl EngineHandle {
                 "expected Resumed, got {:?}",
                 other.opcode()
             ))),
+        }
+    }
+
+    fn kill_child_async(inner: &Arc<EngineInner>) {
+        if let Ok(mut child_guard) = inner.child.try_lock() {
+            if let Some(mut child) = child_guard.take() {
+                let _ = child.start_kill();
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
+            }
+        } else {
+            let inner_cl = Arc::clone(inner);
+            tokio::spawn(async move {
+                let mut child_guard = inner_cl.child.lock().await;
+                if let Some(mut child) = child_guard.take() {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+            });
         }
     }
 

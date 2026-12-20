@@ -164,6 +164,101 @@ fn error_response(err: WorkerError) -> Response {
     (status, Json(err.to_error_response())).into_response()
 }
 
+fn sse_error_payload(message: &str, error_type: &str, code: u16) -> serde_json::Value {
+    let status_code = if code >= 100 { code } else { 500 };
+    serde_json::json!({
+        "error": {
+            "message": message,
+            "type": error_type,
+            "param": serde_json::Value::Null,
+            "code": status_code.to_string(),
+        }
+    })
+}
+
+/// Resolve OpenAI `tool_choice` ("none" | "auto" | "required" | {"type":"function","function":{"name":...}}).
+/// NOTE: `"required"` and named-function choices currently use system-prompt steering
+/// (no grammar engine constraint is wired yet).
+fn resolve_tool_choice(
+    tool_choice: Option<&serde_json::Value>,
+    tools: Option<&[serde_json::Value]>,
+) -> WorkerResult<(Option<Vec<serde_json::Value>>, Option<String>)> {
+    let mut effective_tools: Option<Vec<serde_json::Value>> = tools.map(|t| t.to_vec());
+    let mut forced_tool_hint: Option<String> = None;
+
+    if let Some(tc) = tool_choice {
+        if let Some(s) = tc.as_str() {
+            match s {
+                "none" => {
+                    effective_tools = None;
+                }
+                "auto" => {}
+                "required" => {
+                    if effective_tools.as_ref().is_none_or(|t| t.is_empty()) {
+                        return Err(WorkerError::BadRequest(
+                            "tool_choice=\"required\" requires non-empty tools".into(),
+                        ));
+                    }
+                    forced_tool_hint = Some(
+                        "You MUST call one of the provided tools in this response.".into(),
+                    );
+                }
+                other => {
+                    return Err(WorkerError::BadRequest(format!(
+                        "unsupported tool_choice value: {other}"
+                    )));
+                }
+            }
+        } else if let Some(obj) = tc.as_object() {
+            if let Some(ty) = obj.get("type") {
+                if ty.as_str() != Some("function") {
+                    return Err(WorkerError::BadRequest(format!(
+                        "unsupported tool_choice.type: {ty}"
+                    )));
+                }
+            }
+            let fn_name = obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| obj.get("name").and_then(serde_json::Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(name) = fn_name else {
+                return Err(WorkerError::BadRequest(
+                    "tool_choice object requires a non-empty function.name".into(),
+                ));
+            };
+            let filtered: Vec<serde_json::Value> = effective_tools
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| {
+                    t.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| t.get("name").and_then(serde_json::Value::as_str))
+                        == Some(name)
+                })
+                .collect();
+            if filtered.is_empty() {
+                return Err(WorkerError::BadRequest(format!(
+                    "tool_choice references unknown function `{name}`"
+                )));
+            }
+            effective_tools = Some(filtered);
+            forced_tool_hint = Some(format!(
+                "You MUST call the `{name}` tool in this response."
+            ));
+        } else {
+            return Err(WorkerError::BadRequest(
+                "invalid tool_choice: expected string or object".into(),
+            ));
+        }
+    }
+
+    Ok((effective_tools, forced_tool_hint))
+}
+
 async fn auth_middleware(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1432,66 +1527,15 @@ async fn handle_chat_completions(
     }
 
     let mut prompt_messages = prune_historical_reasoning(&mm.messages, req.preserve_thinking);
-    // Resolve OpenAI `tool_choice` ("none" | "auto" | "required" | {"type":"function","function":{"name":...}})
-    let mut effective_tools: Option<Vec<serde_json::Value>> = req.tools.clone();
-    let mut forced_tool_hint: Option<String> = None;
-    if let Some(tc) = req.tool_choice.as_ref() {
-        if let Some(s) = tc.as_str() {
-            match s {
-                "none" => {
-                    effective_tools = None;
-                }
-                "auto" => {}
-                "required" => {
-                    if effective_tools.as_ref().is_none_or(|t| t.is_empty()) {
-                        lease.release().await;
-                        state.failed_requests.fetch_add(1, Ordering::Relaxed);
-                        return Err(WorkerError::BadRequest(
-                            "tool_choice=\"required\" requires non-empty tools".into(),
-                        ));
-                    }
-                    forced_tool_hint = Some("You MUST call one of the provided tools in this response.".into());
-                }
-                other => {
-                    lease.release().await;
-                    state.failed_requests.fetch_add(1, Ordering::Relaxed);
-                    return Err(WorkerError::BadRequest(format!(
-                        "unsupported tool_choice value: {other}"
-                    )));
-                }
+    let (effective_tools, forced_tool_hint) =
+        match resolve_tool_choice(req.tool_choice.as_ref(), req.tools.as_deref()) {
+            Ok(res) => res,
+            Err(e) => {
+                lease.release().await;
+                state.failed_requests.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
             }
-        } else if let Some(obj) = tc.as_object() {
-            let fn_name = obj
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| obj.get("name").and_then(serde_json::Value::as_str));
-            if let Some(name) = fn_name {
-                let filtered: Vec<serde_json::Value> = effective_tools
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|t| {
-                        t.get("function")
-                            .and_then(|f| f.get("name"))
-                            .and_then(serde_json::Value::as_str)
-                            .or_else(|| t.get("name").and_then(serde_json::Value::as_str))
-                            == Some(name)
-                    })
-                    .collect();
-                if filtered.is_empty() {
-                    lease.release().await;
-                    state.failed_requests.fetch_add(1, Ordering::Relaxed);
-                    return Err(WorkerError::BadRequest(format!(
-                        "tool_choice references unknown function `{name}`"
-                    )));
-                }
-                effective_tools = Some(filtered);
-                forced_tool_hint = Some(format!(
-                    "You MUST call the `{name}` tool in this response."
-                ));
-            }
-        }
-    }
+        };
     if let Some(hint) = forced_tool_hint {
         if let Some(first_sys) = prompt_messages.iter_mut().find(|m| m.role == "system") {
             let cur = first_sys.content_text();
@@ -1507,20 +1551,36 @@ async fn handle_chat_completions(
             });
         }
     }
-    let (mut prompt_ids, starts_in_think) = match crate::tokenizer::encode_chat_prompt_safe(
-        &tok,
-        &canonical,
-        &prompt_messages,
-        effective_tools.as_deref(),
-        eff_reasoning_effort,
-        eff_enable_thinking,
-        true,
-    ) {
-        Ok(res) => res,
-        Err(e) => {
+    let tok_cl = tok.clone();
+    let canonical_tok = canonical.clone();
+    let prompt_messages_tok = prompt_messages.clone();
+    let effective_tools_tok = effective_tools.clone();
+    let eff_reasoning_effort_tok = eff_reasoning_effort.map(str::to_owned);
+    let (mut prompt_ids, starts_in_think) = match tokio::task::spawn_blocking(move || {
+        crate::tokenizer::encode_chat_prompt_safe(
+            &tok_cl,
+            &canonical_tok,
+            &prompt_messages_tok,
+            effective_tools_tok.as_deref(),
+            eff_reasoning_effort_tok.as_deref(),
+            eff_enable_thinking,
+            true,
+        )
+    })
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => {
             lease.release().await;
             state.failed_requests.fetch_add(1, Ordering::Relaxed);
             return Err(e);
+        }
+        Err(e) => {
+            lease.release().await;
+            state.failed_requests.fetch_add(1, Ordering::Relaxed);
+            return Err(WorkerError::Internal(format!(
+                "prompt tokenization join error: {e}"
+            )));
         }
     };
     if !mm.vis_soft_counts.is_empty() {
@@ -1739,13 +1799,11 @@ async fn handle_chat_completions(
                     maybe_ev = rx.recv() => {
                         let Some(ev) = maybe_ev else {
                             if !saw_terminal {
-                                let err_payload = serde_json::json!({
-                                    "error": {
-                                        "message": "engine stream terminated prematurely before completion",
-                                        "type": "server_error",
-                                        "code": 502,
-                                    }
-                                });
+                                let err_payload = sse_error_payload(
+                                    "engine stream terminated prematurely before completion",
+                                    "server_error",
+                                    502,
+                                );
                                 if let Ok(j) = serde_json::to_string(&err_payload) {
                                     let _ = sse_tx.send(Ok(Event::default().data(j))).await;
                                 }
@@ -1963,13 +2021,8 @@ async fn handle_chat_completions(
                                 break;
                             }
                             EngineEvent::Error { code, message } => {
-                                let err_payload = serde_json::json!({
-                                    "error": {
-                                        "message": message,
-                                        "type": "server_error",
-                                        "code": code,
-                                    }
-                                });
+                                let err_payload =
+                                    sse_error_payload(&message, "server_error", code);
                                 if let Ok(j) = serde_json::to_string(&err_payload) {
                                     let _ = sse_tx.send(Ok(Event::default().data(j))).await;
                                 }
@@ -2157,6 +2210,7 @@ async fn drive_completion_stream(
     prompt_tokens: u32,
     max_tokens: u32,
     max_seq: u32,
+    include_usage: bool,
     request_started: Instant,
     completed_requests: Arc<AtomicU64>,
     failed_requests: Arc<AtomicU64>,
@@ -2185,13 +2239,11 @@ async fn drive_completion_stream(
             maybe_ev = rx.recv() => {
                 let Some(ev) = maybe_ev else {
                     if !saw_terminal {
-                        let err_payload = serde_json::json!({
-                            "error": {
-                                "message": "engine stream terminated prematurely before completion",
-                                "type": "server_error",
-                                "code": 502,
-                            }
-                        });
+                        let err_payload = sse_error_payload(
+                            "engine stream terminated prematurely before completion",
+                            "server_error",
+                            502,
+                        );
                         if let Ok(j) = serde_json::to_string(&err_payload) {
                             let _ = sse_tx.send(Ok(Event::default().data(j))).await;
                         }
@@ -2222,6 +2274,7 @@ async fn drive_completion_stream(
                                 text: decoded,
                                 finish_reason: None,
                             }],
+                            usage: None,
                         };
                         if let Ok(j) = serde_json::to_string(&chunk) {
                             if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
@@ -2251,6 +2304,7 @@ async fn drive_completion_stream(
                                         text: decoded,
                                         finish_reason: None,
                                     }],
+                                    usage: None,
                                 };
                                 if let Ok(j) = serde_json::to_string(&chunk) {
                                     let _ = sse_tx.send(Ok(Event::default().data(j))).await;
@@ -2276,20 +2330,32 @@ async fn drive_completion_stream(
                                 text: String::new(),
                                 finish_reason: Some(finish_reason),
                             }],
+                            usage: None,
                         };
                         if let Ok(j) = serde_json::to_string(&stop) {
                             let _ = sse_tx.send(Ok(Event::default().data(j))).await;
                         }
+                        if include_usage {
+                            let usage_chunk = CompletionChunk {
+                                id: req_id.clone(),
+                                object: "text_completion",
+                                created,
+                                model: model.clone(),
+                                choices: Vec::new(),
+                                usage: Some(UsageStats::new(
+                                    prompt_tokens,
+                                    comp_count,
+                                    stats.cached_tokens,
+                                )),
+                            };
+                            if let Ok(j) = serde_json::to_string(&usage_chunk) {
+                                let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                            }
+                        }
                         break;
                     }
                     EngineEvent::Error { code, message } => {
-                        let err_payload = serde_json::json!({
-                            "error": {
-                                "message": message,
-                                "type": "server_error",
-                                "code": code,
-                            }
-                        });
+                        let err_payload = sse_error_payload(&message, "server_error", code);
                         if let Ok(j) = serde_json::to_string(&err_payload) {
                             let _ = sse_tx.send(Ok(Event::default().data(j))).await;
                         }
@@ -2395,6 +2461,10 @@ async fn handle_completions(
     let created = unix_now();
 
     if req.stream {
+        let include_usage = req
+            .stream_options
+            .as_ref()
+            .is_some_and(|o| o.include_usage);
         let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
         let state_cl = state.clone();
         let max_tokens = req.max_tokens;
@@ -2409,7 +2479,8 @@ async fn handle_completions(
                 prompt_tokens,
                 max_tokens,
                 comp_context_window,
-                    request_started,
+                include_usage,
+                request_started,
                 state_cl.completed_requests.clone(),
                 state_cl.failed_requests.clone(),
                 state_cl.total_completion_tokens.clone(),
@@ -2662,6 +2733,7 @@ mod tests {
             8,
             64,
             4096,
+            false,
             Instant::now(),
             completed.clone(),
             failed.clone(),
@@ -2676,8 +2748,12 @@ mod tests {
         let body = String::from_utf8(bytes.to_vec()).expect("utf8 sse body");
 
         assert!(
-            body.contains("\"code\":502"),
-            "expected 502 SSE error frame, got: {body}"
+            body.contains("\"code\":\"502\""),
+            "expected string \"502\" SSE error code, got: {body}"
+        );
+        assert!(
+            body.contains("\"param\":null"),
+            "expected null param in SSE error frame, got: {body}"
         );
         assert!(
             !body.contains("[DONE]"),
@@ -2908,7 +2984,8 @@ mod tests {
 
 #[cfg(test)]
 mod finish_reason_tests {
-    use super::compute_finish_reason;
+    use super::{compute_finish_reason, resolve_tool_choice, sse_error_payload};
+    use crate::domain::{CompletionChunk, CompletionRequest, UsageStats, WorkerError};
 
     #[test]
     fn finish_reason_reports_length_on_max_seq_truncation() {
@@ -2921,5 +2998,80 @@ mod finish_reason_tests {
         assert_eq!(compute_finish_reason(false, 1_000, 500, 32_768, 27_376), "stop");
         // Tool calls take precedence
         assert_eq!(compute_finish_reason(true, 18_270, 9_106, 32_768, 27_376), "tool_calls");
+    }
+
+    #[test]
+    fn resolve_tool_choice_rejects_malformed_inputs_with_bad_request() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": { "name": "get_weather" }
+        })];
+
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"type": "function"}),
+            serde_json::json!({"type": "function", "function": {}}),
+            serde_json::json!({"type": "function", "function": {"name": "   "}}),
+            serde_json::json!({"type": "other", "function": {"name": "get_weather"}}),
+            serde_json::json!(42),
+            serde_json::json!(true),
+            serde_json::json!(["auto"]),
+            serde_json::json!("unknown_mode"),
+        ] {
+            let err = resolve_tool_choice(Some(&bad), Some(&tools))
+                .expect_err(&format!("expected 400 for {bad}"));
+            assert!(
+                matches!(err, WorkerError::BadRequest(_)),
+                "expected BadRequest for {bad}, got {err:?}"
+            );
+            assert_eq!(err.http_status(), 400);
+        }
+
+        let (filtered, hint) = resolve_tool_choice(
+            Some(&serde_json::json!({"type": "function", "function": {"name": "get_weather"}})),
+            Some(&tools),
+        )
+        .expect("valid named tool_choice");
+        assert_eq!(filtered.unwrap().len(), 1);
+        assert!(hint.unwrap().contains("get_weather"));
+    }
+
+    #[test]
+    fn sse_error_payload_uses_string_code_and_null_param() {
+        let p502 = sse_error_payload("premature eof", "server_error", 502);
+        assert_eq!(p502["error"]["message"], "premature eof");
+        assert_eq!(p502["error"]["type"], "server_error");
+        assert_eq!(p502["error"]["code"], "502");
+        assert!(p502["error"]["code"].is_string());
+        assert!(p502["error"]["param"].is_null());
+
+        let p0 = sse_error_payload("internal boom", "server_error", 0);
+        assert_eq!(p0["error"]["code"], "500");
+        assert!(p0["error"]["param"].is_null());
+    }
+
+    #[test]
+    fn completion_request_and_chunk_support_stream_options_usage() {
+        let req: CompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "qwen4-35b-a3b",
+            "prompt": "hi",
+            "stream": true,
+            "stream_options": { "include_usage": true }
+        }))
+        .expect("deserialize CompletionRequest with stream_options");
+        assert!(req.stream_options.unwrap().include_usage);
+
+        let chunk = CompletionChunk {
+            id: "cmpl-1".into(),
+            object: "text_completion",
+            created: 1,
+            model: "qwen4-35b-a3b".into(),
+            choices: Vec::new(),
+            usage: Some(UsageStats::new(10, 5, 4)),
+        };
+        let v = serde_json::to_value(&chunk).unwrap();
+        assert_eq!(v["usage"]["prompt_tokens"], 10);
+        assert_eq!(v["usage"]["completion_tokens"], 5);
+        assert_eq!(v["usage"]["total_tokens"], 15);
     }
 }

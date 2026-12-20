@@ -348,7 +348,7 @@ Every active execution slot allocates its own full **128K (`131,072` token)** pa
 | --- | --- |
 | **Per-slot context** | Full `131,072` tokens for `qwen4-35b-a3b` (`65,536` for `gemma-4-26b-a4b-it`) |
 | **Parallel execution** | Scales automatically with `--max-memory-gib` (`8` slots on DGX GB10 @ `80 GiB` + `1` slot on RTX 5070 Ti @ `14 GiB` VRAM) |
-| **Subagent bursts (>10)** | Excess turns queue cleanly (`max_queue=16` per worker) while tool-calling agents interleave across active slots |
+| **Subagent bursts (>10)** | Excess turns wait for a free slot or spill across healthy workers while tool-calling agents interleave across active slots |
 """,
     ),
     "admin": (
@@ -373,8 +373,7 @@ Multi-model workers load `~/.config/zako/worker-pool.json` via `--pool-config` i
 
 | Layer | Where configured | Live check | Overload behavior |
 | --- | --- | --- | --- |
-| Physical slots | `--max-slots` / `worker-pool.json` `max_slots` (RTX 5070 Ti defaults to `1` slot; DGX GB10 scales within `max_memory_gib`) | Worker `/health` (`active_requests` / `max_concurrent`) | Extra requests queue on worker |
-| Worker queue | `--max-queue` / `worker-pool.json` `max_queue` (default `16`) | Worker `/health` (`queued_requests` / `max_queue`) | Worker returns `429` (`Server overloaded`) |
+| Physical slots | `worker-pool.json` `max_slots` (RTX 5070 Ti defaults to `1` slot; DGX GB10 scales within `max_memory_gib`) | Worker `/health` (`active_requests` / `max_slots`) | Excess requests wait for a free worker slot or spill to another node |
 | Gateway ceilings | Global `global_max_concurrent`, user `max_concurrent`, node `concurrency_cap` | `/admin` Overview, `GET /v1/models` (`available_slots`) | Spills to another node or returns `429` / `503` |
 
 Default model budgets are `131072` ctx / `32768` `max_tokens` for Qwen 4 and `65536` ctx / `8192` `max_tokens` for Gemma 4, with DGX GB10 concurrency scaled to `max_memory_gib` and RTX 5070 Ti defaulting to `1` slot. Model catalog entries (`/admin/api/models`) are planning estimates, not deployment controllers. If live worker `GET /health` or gateway `GET /v1/models` disagrees with the catalog or `worker-pool.json`, check whether `zako-worker.service` was restarted after editing `worker.env` or whether a saved node policy cap is active.
@@ -420,7 +419,7 @@ systemctl --user restart zako-worker.service
 journalctl --user -u zako-worker.service -n 80 --no-pager
 ```
 
-3. Verify `GET /health` (`ready: true`, expected `engine_state`, `max_concurrent`, `max_queue`) and cluster registration before releasing the hold (`hold: false`).
+3. Verify `GET /health` (`ready: true`, expected `engine_state`, `max_slots`, `free_slots`) and cluster registration before releasing the hold (`hold: false`).
 
 ## Systemd recovery, `UMask=0077` and host isolation
 

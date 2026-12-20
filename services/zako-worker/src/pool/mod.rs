@@ -19,14 +19,34 @@ pub trait EngineFactory: Send + Sync {
 }
 
 /// Default production factory spawning engine subprocesses with `--ipc-uds <path>`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SubprocessEngineFactory {
     ready_timeout: Duration,
+    shm_dir: std::path::PathBuf,
+}
+
+impl Default for SubprocessEngineFactory {
+    fn default() -> Self {
+        Self {
+            ready_timeout: Duration::ZERO,
+            shm_dir: std::path::PathBuf::from("/dev/shm"),
+        }
+    }
 }
 
 impl SubprocessEngineFactory {
     pub fn new(ready_timeout: Duration) -> Self {
-        Self { ready_timeout }
+        Self {
+            ready_timeout,
+            shm_dir: std::path::PathBuf::from("/dev/shm"),
+        }
+    }
+
+    pub fn with_shm_dir(mut self, shm_dir: std::path::PathBuf) -> Self {
+        if !shm_dir.as_os_str().is_empty() {
+            self.shm_dir = shm_dir;
+        }
+        self
     }
 }
 
@@ -37,15 +57,16 @@ impl EngineFactory for SubprocessEngineFactory {
         } else {
             self.ready_timeout
         };
+        let shm_dir = self.shm_dir.clone();
         Box::pin(async move {
             use std::sync::atomic::{AtomicU64, Ordering};
             static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
-            let uds_path = format!(
-                "/dev/shm/zako_ipc_{}_{}_{}.sock",
+            let uds_path = shm_dir.join(format!(
+                "zako_ipc_{}_{}_{}.sock",
                 std::process::id(),
                 NEXT_SOCKET.fetch_add(1, Ordering::Relaxed),
                 entry.model_id.replace('/', "_")
-            );
+            ));
             EngineHandle::spawn_subprocess(entry, uds_path, timeout).await
         })
     }
@@ -466,15 +487,22 @@ impl ModelPool {
     }
 
     // Already owned by a detached task; callers await it only for ordering.
+    // Stop all handles concurrently so draining N engines takes max(stop_time).
     async fn complete_evictions(&self, handles: Vec<(String, EngineHandle)>) {
+        let mut join_set = tokio::task::JoinSet::new();
         for (id, handle) in handles {
-            handle.shutdown().await;
-            let mut guard = self.inner.lock().await;
-            let slot = guard.slots.get_mut(&id).unwrap();
-            slot.state = SlotState::Unloaded;
-            slot.unload_count = slot.unload_count.saturating_add(1);
-            slot.load_notify.notify_waiters();
+            let pool = self.clone();
+            join_set.spawn(async move {
+                handle.shutdown().await;
+                let mut guard = pool.inner.lock().await;
+                if let Some(slot) = guard.slots.get_mut(&id) {
+                    slot.state = SlotState::Unloaded;
+                    slot.unload_count = slot.unload_count.saturating_add(1);
+                    slot.load_notify.notify_waiters();
+                }
+            });
         }
+        while join_set.join_next().await.is_some() {}
     }
 
     pub async fn unload(&self, model_id: &str) -> WorkerResult<()> {

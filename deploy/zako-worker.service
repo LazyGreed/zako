@@ -8,6 +8,16 @@
 #       --sha256 "$(sha256sum services/target/release/zako-worker | cut -d' ' -f1)"
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now zako-worker.service
+#
+# Notes:
+#   - WorkingDirectory defaults to %h/zako. If your checkout lives elsewhere,
+#     override it in a user drop-in (~/.config/systemd/user/zako-worker.service.d/).
+#   - Optional MemoryMax=: consider setting MemoryMax= (e.g. 96G–110G via drop-in)
+#     especially on unified-memory (UMA) hosts such as DGX GB10 to reduce host OOM risk.
+#   - Ubuntu user-unit caveat: some kernels/systemd user managers log
+#     "Failed to drop capabilities: Operation not permitted" with strict sandboxing.
+#     Keep the hardening directives below in the template; if your host hits that
+#     error, relax only the failing directive(s) in a local drop-in override.
 
 [Unit]
 StartLimitIntervalSec=120
@@ -37,7 +47,9 @@ Environment=ZAKO_WORKER_EXTRA_ARGS=
 EnvironmentFile=-%h/.config/zako/worker.env
 EnvironmentFile=-%h/.local/share/zako-cluster-release/worker.env
 
-ExecStart=/bin/sh -c 'bin="${ZAKO_DEPLOY_ROOT}/current/zako-worker"; [ -x "$bin" ] || bin="$PWD/services/target/release/zako-worker"; exec "$bin" --host "${ZAKO_HOST}" --port "${ZAKO_PORT}" --gateway-url "${ZAKO_GATEWAY_URL}" --node-tier "${ZAKO_NODE_TIER}" --heartbeat-interval "${ZAKO_HEARTBEAT_INTERVAL}" ${ZAKO_WORKER_EXTRA_ARGS}'
+# Set ZAKO_WORKER_SECRET in ~/.config/zako/worker.env (required unless --allow-unauthenticated).
+# $$ defers expansion to /bin/sh so fixed args stay quoted and only ZAKO_WORKER_EXTRA_ARGS splits (with globbing disabled).
+ExecStart=/bin/sh -c 'bin="$${ZAKO_DEPLOY_ROOT}/current/zako-worker"; [ -x "$$bin" ] || bin="$$PWD/services/target/release/zako-worker"; set -- "$$bin" --host "$${ZAKO_HOST}" --port "$${ZAKO_PORT}" --gateway-url "$${ZAKO_GATEWAY_URL}" --node-tier "$${ZAKO_NODE_TIER}" --heartbeat-interval "$${ZAKO_HEARTBEAT_INTERVAL}"; if [ -n "$${ZAKO_WORKER_EXTRA_ARGS:-}" ]; then set -f; exec "$$@" $${ZAKO_WORKER_EXTRA_ARGS}; fi; exec "$$@"'
 
 NoNewPrivileges=yes
 PrivateTmp=yes
@@ -46,14 +58,15 @@ ProtectSystem=strict
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-ReadWritePaths=%h/.config/zako %h/.local/share/zako-worker %h/.local/share/zako-cluster-release %h/.local/state/zako /dev/shm /tmp
+ReadWritePaths=%h/.config/zako %h/.local/share/zako-worker %h/.local/share/zako-cluster-release %h/.local/state/zako /dev/shm
 RestrictSUIDSGID=yes
 LockPersonality=yes
 Restart=on-failure
 LimitNOFILE=65536
+# MemoryMax=110G
 RestartSec=5
 TimeoutStartSec=180
-TimeoutStopSec=135
+TimeoutStopSec=160
 KillMode=mixed
 StandardOutput=journal
 StandardError=journal

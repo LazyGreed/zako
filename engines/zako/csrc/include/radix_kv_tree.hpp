@@ -157,12 +157,16 @@ public:
     }
 
     static uint64_t hash_page_chain(uint64_t prev_hash, const int64_t* toks, int32_t page_tokens) noexcept {
-        uint64_t h = prev_hash;
-        for (int32_t i = 0; i < page_tokens; ++i) {
-            h ^= static_cast<uint64_t>(toks[i]);
-            h *= kFnv1aPrime;
+        // Match zako_kv::hash_prefix_page (SplitMix64-chained FNV-1a + length finalizer).
+        uint64_t h = kFnv1aOffsetBasis ^ splitmix64(prev_hash);
+        if (toks != nullptr && page_tokens > 0) {
+            for (int32_t i = 0; i < page_tokens; ++i) {
+                h ^= static_cast<uint64_t>(toks[i]);
+                h *= kFnv1aPrime;
+            }
         }
-        return h;
+        const uint64_t count = (page_tokens > 0) ? static_cast<uint64_t>(page_tokens) : 0ULL;
+        return splitmix64(h ^ count);
     }
 
     static uint64_t hash_single_page(const int64_t* toks, int32_t page_tokens) noexcept {
@@ -286,6 +290,7 @@ public:
                 child->tokens.data(), edge_pages,
                 prompt_ids.data() + static_cast<size_t>(pg_off) * page_tokens_, total_pages - pg_off
             );
+            // Guard against 64-bit edge_key collision: never split a 0-page edge or attach a checkpoint to a mismatched node.
             if (common == 0) return newly_pinned;
 
             if (common < edge_pages) {
@@ -431,7 +436,9 @@ private:
     static bool is_leaf_evictable(const Node* node, const PagedKvPool& pool) noexcept {
         if (!node || !node->parent || !node->children.empty()) return false;
         for (int32_t p : node->phys_pages) {
-            if (pool.page_refcount(p) > 1U) return false;
+            // Only pages pinned solely by this tree leaf (refcount == 1) are evictable.
+            // Reject both refcount > 1 (in use by a slot) and refcount == 0 (invalid/desynced).
+            if (pool.page_refcount(p) != 1U) return false;
         }
         return true;
     }

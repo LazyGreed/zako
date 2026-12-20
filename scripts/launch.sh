@@ -134,7 +134,7 @@ pool = [
         "reasoning_effort": os.environ["GEMMA4_REASONING_EFFORT"],
         "pin": _b("GEMMA4_PIN"),
         "lazy_load": _b("GEMMA4_LAZY_LOAD"),
-        "idle_timeout_sec": float(os.environ["GEMMA4_IDLE_TIMEOUT"]),
+        "idle_timeout_sec": int(os.environ["GEMMA4_IDLE_TIMEOUT"]),
     },
     {
         "model_id": os.environ["QWEN4_MODEL_ID"],
@@ -155,7 +155,7 @@ pool = [
         "reasoning_effort": os.environ["REASONING_EFFORT_GB10"],
         "pin": _b("QWEN4_PIN"),
         "lazy_load": _b("QWEN4_LAZY_LOAD"),
-        "idle_timeout_sec": float(os.environ["QWEN4_IDLE_TIMEOUT"]),
+        "idle_timeout_sec": int(os.environ["QWEN4_IDLE_TIMEOUT"]),
     },
 ]
 print(json.dumps(pool))

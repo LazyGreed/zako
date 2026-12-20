@@ -903,57 +903,217 @@ pub fn preprocess_glimmer_video_frame_pair(
     })
 }
 
-/// Decode an MP4/WebM video via `ffmpeg` at `fps` (default 2.0, max 600 frames), pair consecutive
-/// frames `(2k, 2k+1)` with timestamps, and return preprocessed `ProcessedImage` grids.
-pub fn preprocess_glimmer_video(
+/// Default wall-clock timeout for `ffmpeg` video frame extraction.
+const DEFAULT_VIDEO_FFMPEG_TIMEOUT_SECS: u64 = 45;
+/// Hard safety cap on `-t` duration passed to `ffmpeg` video extraction (seconds).
+const MAX_VIDEO_DURATION_SECS: f64 = 600.0;
+/// Default ceiling on total extracted PNG bytes per video request (256 MiB).
+const DEFAULT_VIDEO_MAX_PNG_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum stderr bytes captured from `ffmpeg` for diagnostics.
+const VIDEO_FFMPEG_STDERR_CAP: u64 = 64 * 1024;
+/// Maximum width or height after aspect-preserving `ffmpeg` downscaling.
+const VIDEO_MAX_FRAME_DIM: u32 = 1280;
+
+fn video_ffmpeg_timeout() -> std::time::Duration {
+    let secs = std::env::var("ZAKO_FFMPEG_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_VIDEO_FFMPEG_TIMEOUT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+fn video_max_png_bytes() -> u64 {
+    std::env::var("ZAKO_VIDEO_MAX_PNG_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&b| b > 0)
+        .unwrap_or(DEFAULT_VIDEO_MAX_PNG_BYTES)
+}
+
+fn video_scratch_base_dir() -> std::path::PathBuf {
+    for key in ["ZAKO_MM_SCRATCH_DIR", "TMPDIR"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return std::path::PathBuf::from(trimmed);
+            }
+        }
+    }
+    let shm = std::path::Path::new("/dev/shm");
+    if shm.is_dir() {
+        shm.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    }
+}
+
+fn create_secure_video_temp_dir(base: &std::path::Path) -> Result<std::path::PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static VID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if !base.exists() {
+        std::fs::create_dir_all(base).map_err(|e| {
+            MmError::invalid_image_data(format!("Failed to create video scratch dir: {e}"))
+        })?;
+    }
+
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = VID_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = base.join(format!("zako_vid_{pid}_{ts_ns}_{seq}"));
+        match std::fs::DirBuilder::new()
+            .recursive(false)
+            .mode(0o700)
+            .create(&candidate)
+        {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(MmError::invalid_image_data(format!(
+                    "Failed to create video temp dir: {e}"
+                )));
+            }
+        }
+    }
+    Err(MmError::invalid_image_data(
+        "Failed to allocate unique video temp dir after 64 attempts",
+    ))
+}
+
+fn run_video_ffmpeg_with_timeout(
+    ffmpeg: &std::path::Path,
+    in_path: &std::path::Path,
+    out_pattern: &std::path::Path,
+    fps: f32,
+    cap: usize,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let max_duration_sec = ((cap as f64) / (fps as f64) + 0.5).min(MAX_VIDEO_DURATION_SECS);
+    let vf = format!(
+        "fps={fps},scale='min({VIDEO_MAX_FRAME_DIM},iw)':'min({VIDEO_MAX_FRAME_DIM},ih)':force_original_aspect_ratio=decrease"
+    );
+    let mut child = Command::new(ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-i",
+            &in_path.to_string_lossy(),
+            "-t",
+            &format!("{max_duration_sec:.3}"),
+            "-vf",
+            &vf,
+            "-frames:v",
+            &cap.to_string(),
+            &out_pattern.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| MmError::invalid_image_data(format!("Failed to launch ffmpeg: {e}")))?;
+
+    let stderr_handle = child.stderr.take().map(|err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.take(VIDEO_FFMPEG_STDERR_CAP).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(MmError::invalid_image_data(format!(
+                        "ffmpeg video decode timed out after {:.2}s",
+                        timeout.as_secs_f64()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(MmError::invalid_image_data(format!(
+                    "Failed waiting on ffmpeg: {e}"
+                )));
+            }
+        }
+    };
+
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        return Err(MmError::invalid_image_data(format!(
+            "ffmpeg video decode failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+fn preprocess_glimmer_video_with_config(
     video_bytes: &[u8],
     fps: f32,
     max_frames: usize,
     max_soft_tokens: u32,
+    ffmpeg: &std::path::Path,
+    timeout: std::time::Duration,
+    max_png_bytes: u64,
+    scratch_base: &std::path::Path,
 ) -> Result<Vec<(ProcessedImage, f32)>> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static VID_SEQ: AtomicU64 = AtomicU64::new(1);
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
 
-    let ffmpeg = crate::audio::find_ffmpeg_bin().ok_or_else(|| {
-        MmError::invalid_image_data("ffmpeg binary not found (install to ~/.local/bin/ffmpeg or set ZAKO_FFMPEG_BIN)")
-    })?;
     let fps = if fps > 0.0 && fps.is_finite() { fps } else { GLIMMER_VIDEO_DEFAULT_FPS };
     let cap = max_frames.clamp(1, GLIMMER_VIDEO_MAX_FRAMES);
 
-    let seq = VID_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::path::PathBuf::from(format!("/dev/shm/zako_vid_{}_{}", std::process::id(), seq));
+    let tmp_dir = create_secure_video_temp_dir(scratch_base)?;
     struct TmpDirGuard(std::path::PathBuf);
     impl Drop for TmpDirGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    std::fs::create_dir_all(&tmp_dir)
-        .map_err(|e| MmError::invalid_image_data(format!("Failed to create video temp dir: {e}")))?;
     let _guard = TmpDirGuard(tmp_dir.clone());
 
     let in_path = tmp_dir.join("input.bin");
-    std::fs::write(&in_path, video_bytes)
-        .map_err(|e| MmError::invalid_image_data(format!("Failed to write temp video: {e}")))?;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&in_path)
+            .map_err(|e| MmError::invalid_image_data(format!("Failed to create temp video: {e}")))?;
+        f.write_all(video_bytes)
+            .map_err(|e| MmError::invalid_image_data(format!("Failed to write temp video: {e}")))?;
+    }
     let out_pattern = tmp_dir.join("frame_%04d.png");
 
-    let output = std::process::Command::new(&ffmpeg)
-        .args([
-            "-v", "error",
-            "-i", &in_path.to_string_lossy(),
-            "-vf", &format!("fps={fps}"),
-            "-frames:v", &cap.to_string(),
-            &out_pattern.to_string_lossy(),
-        ])
-        .output()
-        .map_err(|e| MmError::invalid_image_data(format!("Failed to launch ffmpeg: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(MmError::invalid_image_data(format!(
-            "ffmpeg video decode failed: {}",
-            stderr.trim()
-        )));
-    }
+    run_video_ffmpeg_with_timeout(ffmpeg, &in_path, &out_pattern, fps, cap, timeout)?;
 
     let mut frame_paths: Vec<std::path::PathBuf> = std::fs::read_dir(&tmp_dir)
         .map_err(|e| MmError::invalid_image_data(format!("Failed to read extracted frames: {e}")))?
@@ -964,15 +1124,45 @@ pub fn preprocess_glimmer_video(
     if frame_paths.is_empty() {
         return Err(MmError::invalid_image_data("ffmpeg extracted zero video frames"));
     }
+    if frame_paths.len() > cap {
+        return Err(MmError::image_too_large(format!(
+            "ffmpeg extracted {} frames exceeding cap {cap}",
+            frame_paths.len()
+        )));
+    }
+
+    let mut total_png_bytes: u64 = 0;
+    for path in &frame_paths {
+        let len = std::fs::metadata(path)
+            .map_err(|e| MmError::invalid_image_data(format!("Failed to stat extracted frame: {e}")))?
+            .len();
+        total_png_bytes = total_png_bytes.saturating_add(len);
+        if total_png_bytes > max_png_bytes {
+            return Err(MmError::image_too_large(format!(
+                "Extracted video frames ({total_png_bytes} bytes) exceed limit ({max_png_bytes} bytes)"
+            )));
+        }
+    }
+
+    let mut read_png_bytes: u64 = 0;
+    let mut read_frame = |idx: usize| -> Result<Vec<u8>> {
+        let data = std::fs::read(&frame_paths[idx])
+            .map_err(|e| MmError::invalid_image_data(format!("Failed to read frame {idx}: {e}")))?;
+        read_png_bytes = read_png_bytes.saturating_add(data.len() as u64);
+        if read_png_bytes > max_png_bytes {
+            return Err(MmError::image_too_large(format!(
+                "Extracted video frames ({read_png_bytes} bytes) exceed limit ({max_png_bytes} bytes)"
+            )));
+        }
+        Ok(data)
+    };
 
     let mut pairs = Vec::with_capacity((frame_paths.len() + 1) / 2);
     let mut idx = 0usize;
     while idx < frame_paths.len() {
-        let f0 = std::fs::read(&frame_paths[idx])
-            .map_err(|e| MmError::invalid_image_data(format!("Failed to read frame {idx}: {e}")))?;
+        let f0 = read_frame(idx)?;
         let f1 = if idx + 1 < frame_paths.len() {
-            std::fs::read(&frame_paths[idx + 1])
-                .map_err(|e| MmError::invalid_image_data(format!("Failed to read frame {}: {e}", idx + 1)))?
+            read_frame(idx + 1)?
         } else {
             f0.clone()
         };
@@ -982,6 +1172,32 @@ pub fn preprocess_glimmer_video(
         idx += 2;
     }
     Ok(pairs)
+}
+
+/// Decode an MP4/WebM video via `ffmpeg` at `fps` (default 2.0, max 600 frames), pair consecutive
+/// frames `(2k, 2k+1)` with timestamps, and return preprocessed `ProcessedImage` grids.
+pub fn preprocess_glimmer_video(
+    video_bytes: &[u8],
+    fps: f32,
+    max_frames: usize,
+    max_soft_tokens: u32,
+) -> Result<Vec<(ProcessedImage, f32)>> {
+    let ffmpeg = crate::audio::find_ffmpeg_bin().ok_or_else(|| {
+        MmError::invalid_image_data("ffmpeg binary not found (install to ~/.local/bin/ffmpeg or set ZAKO_FFMPEG_BIN)")
+    })?;
+    let timeout = video_ffmpeg_timeout();
+    let max_png_bytes = video_max_png_bytes();
+    let scratch_base = video_scratch_base_dir();
+    preprocess_glimmer_video_with_config(
+        video_bytes,
+        fps,
+        max_frames,
+        max_soft_tokens,
+        &ffmpeg,
+        timeout,
+        max_png_bytes,
+        &scratch_base,
+    )
 }
 
 #[cfg(test)]
@@ -997,6 +1213,136 @@ mod qwen4_vision_tests {
         assert_eq!(g.grid_w % 2, 0);
         assert_eq!(g.n_soft_tokens, (g.grid_h / 2) * (g.grid_w / 2));
         assert!(g.n_soft_tokens <= 1024);
+    }
+
+    #[test]
+    fn glimmer_video_temp_dir_uses_0700_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "zako_vid_perm_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = create_secure_video_temp_dir(&base).expect("create secure temp dir");
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn glimmer_video_timeout_kills_process_and_cleans_temp_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let test_root = std::env::temp_dir().join(format!(
+            "zako_vid_timeout_test_{}",
+            std::process::id()
+        ));
+        let scratch = test_root.join("scratch");
+        let _ = std::fs::remove_dir_all(&test_root);
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let pid_file = test_root.join("child.pid");
+        let stub = test_root.join("ffmpeg_hang.sh");
+        let script = format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+            pid_file.display()
+        );
+        std::fs::write(&stub, script).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = preprocess_glimmer_video_with_config(
+            b"fake-video",
+            2.0,
+            4,
+            64,
+            &stub,
+            std::time::Duration::from_millis(250),
+            1024 * 1024,
+            &scratch,
+        );
+        let err = res.expect_err("hanging ffmpeg must time out");
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
+
+        let leftover: Vec<_> = std::fs::read_dir(&scratch)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "temp dir was not cleaned up: {leftover:?}"
+        );
+
+        let pid_str = std::fs::read_to_string(&pid_file).expect("stub wrote pid");
+        let pid = pid_str.trim();
+        let mut alive = true;
+        for _ in 0..20 {
+            let status = std::process::Command::new("kill")
+                .args(["-0", pid])
+                .status()
+                .expect("run kill -0");
+            if !status.success() {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(!alive, "timed-out ffmpeg process {pid} is still alive");
+        let _ = std::fs::remove_dir_all(&test_root);
+    }
+
+    #[test]
+    fn glimmer_video_oversized_output_rejected_and_cleaned_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let test_root = std::env::temp_dir().join(format!(
+            "zako_vid_cap_test_{}",
+            std::process::id()
+        ));
+        let scratch = test_root.join("scratch");
+        let _ = std::fs::remove_dir_all(&test_root);
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let stub = test_root.join("ffmpeg_large.sh");
+        let script = r#"#!/bin/sh
+out=""
+for arg in "$@"; do
+    out="$arg"
+done
+dir=$(dirname "$out")
+head -c 2048 /dev/zero > "$dir/frame_0001.png"
+"#;
+        std::fs::write(&stub, script).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = preprocess_glimmer_video_with_config(
+            b"fake-video",
+            2.0,
+            4,
+            64,
+            &stub,
+            std::time::Duration::from_secs(5),
+            1024,
+            &scratch,
+        );
+        let err = res.expect_err("oversized extracted frames must fail");
+        assert!(
+            err.to_string().contains("exceed limit"),
+            "unexpected error: {err}"
+        );
+
+        let leftover: Vec<_> = std::fs::read_dir(&scratch)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "temp dir was not cleaned up: {leftover:?}"
+        );
+        let _ = std::fs::remove_dir_all(&test_root);
     }
 }
 

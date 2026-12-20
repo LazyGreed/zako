@@ -1405,6 +1405,18 @@ public:
         std::chrono::steady_clock::time_point t_dec0;
     };
 
+    static constexpr int64_t kThinkEndTokenId = 200007LL;
+
+    static bool apply_think_budget(ActiveSlot& as, int32_t& tok) {
+        int64_t t = tok;
+        const bool overridden = zako_think_guard::apply_think_budget_guarded(
+            as.think_guard, as.sp.think_budget,
+            -1LL, kThinkEndTokenId,
+            as.in_think, as.think_tokens, t);
+        tok = static_cast<int32_t>(t);
+        return overridden;
+    }
+
     bool is_stop_tok_sp(int32_t tok, const SamplingParams& sp) const {
         return is_stop_token(tok, sp.stop_ids);
     }
@@ -1683,6 +1695,7 @@ public:
 
                 // Emit first token immediately for lowest TTFT
                 int32_t tok0 = sample_from_row(0, as.sp, as.rng, as.counts);
+                apply_think_budget(as, tok0);
                 as.counts[tok0]++;
                 as.completion_tokens++;
                 as.last_tok = tok0;
@@ -1691,9 +1704,7 @@ public:
                     finish_slot(as, true);
                     continue;
                 }
-                if (tok0 == 200007) as.in_think = false;
-                else if (as.in_think) as.think_tokens++;
-                if (is_stop_tok_sp(tok0, as.sp) || as.think_guard.observe_and_detect(tok0) ||
+                if (is_stop_tok_sp(tok0, as.sp) ||
                     static_cast<int>(as.completion_tokens) >= as.sp.max_new || as.pos >= max_seq) {
                     finish_slot(as, false);
                     continue;
@@ -1723,11 +1734,7 @@ public:
                 forward_batch_slot(as.slot_id, &as.last_tok, 1, as.pos, 1, true);
                 assistant.materialize_context(1, as.pos, stream);
                 int32_t tok = sample_from_row(0, as.sp, as.rng, as.counts);
-                if (as.in_think && as.sp.think_budget > 0 && as.think_tokens >= as.sp.think_budget && tok != 200007) {
-                    tok = 200007;
-                }
-                if (tok == 200007) as.in_think = false;
-                else if (as.in_think) as.think_tokens++;
+                apply_think_budget(as, tok);
                 slot_cached_tokens[as.slot_id].push_back(as.last_tok);
                 as.pos += 1;
                 as.counts[tok]++;
@@ -1737,7 +1744,7 @@ public:
                 if (!safe_send_tok(as.req_id, tok)) {
                     finish_slot(as, true);
                     active.clear();
-                } else if (is_stop_tok_sp(tok, as.sp) || as.think_guard.observe_and_detect(tok) ||
+                } else if (is_stop_tok_sp(tok, as.sp) ||
                            static_cast<int>(as.completion_tokens) >= as.sp.max_new || as.pos >= max_seq) {
                     finish_slot(as, false);
                     active.clear();
@@ -1754,8 +1761,7 @@ public:
                 int32_t block_ids[B];
                 int32_t target_argmax[B];
                 const bool greedy_fast = (as.sp.temperature <= 1e-6f && as.sp.repetition_penalty == 1.0f &&
-                                          as.sp.presence_penalty == 0.0f && as.sp.frequency_penalty == 0.0f &&
-                                          !(as.in_think && as.sp.think_budget > 0));
+                                          as.sp.presence_penalty == 0.0f && as.sp.frequency_penalty == 0.0f);
                 std::vector<std::pair<float, int32_t>> top_probs;
 
                 assistant.propose_block(
@@ -1777,16 +1783,17 @@ public:
                     next_anchor = target_argmax[0];
                     for (int i = 0; i < B - 1; ++i) {
                         int32_t t_tok = target_argmax[i];
+                        const bool overridden = apply_think_budget(as, t_tok);
                         next_anchor = t_tok;
                         if (!safe_send_tok(as.req_id, t_tok)) { cancel_req = true; break; }
                         as.completion_tokens++;
                         as.counts[t_tok]++;
-                        if (is_stop_tok_sp(t_tok, as.sp) || as.think_guard.observe_and_detect(t_tok) ||
+                        if (is_stop_tok_sp(t_tok, as.sp) ||
                             static_cast<int>(as.completion_tokens) >= as.sp.max_new) {
                             done_req = true;
                             break;
                         }
-                        if (t_tok == block_ids[i + 1]) {
+                        if (!overridden && t_tok == block_ids[i + 1]) {
                             accepted_draft++;
                         } else {
                             break;
@@ -1803,17 +1810,14 @@ public:
                         float* row = h_logits.data() + static_cast<size_t>(i) * cfg.vocab_size;
                         build_target_top_probs(row, as.sp, as.counts, top_probs);
                         auto [accepted, t_tok] = verify_draft_token_exact(top_probs, block_ids[i + 1], as.rng);
-                        if (as.in_think && as.sp.think_budget > 0 && as.think_tokens >= as.sp.think_budget && t_tok != 200007) {
-                            t_tok = 200007;
+                        if (apply_think_budget(as, t_tok)) {
                             accepted = false;
                         }
-                        if (t_tok == 200007) as.in_think = false;
-                        else if (as.in_think) as.think_tokens++;
                         next_anchor = t_tok;
                         if (!safe_send_tok(as.req_id, t_tok)) { cancel_req = true; break; }
                         as.completion_tokens++;
                         as.counts[t_tok]++;
-                        if (is_stop_tok_sp(t_tok, as.sp) || as.think_guard.observe_and_detect(t_tok) ||
+                        if (is_stop_tok_sp(t_tok, as.sp) ||
                             static_cast<int>(as.completion_tokens) >= as.sp.max_new) {
                             done_req = true;
                             break;
@@ -1836,13 +1840,14 @@ public:
                         build_target_top_probs(row, as.sp, as.counts, top_probs);
                         bonus = sample_from_probs(top_probs, as.rng);
                     }
+                    apply_think_budget(as, bonus);
                     next_anchor = bonus;
                     if (!safe_send_tok(as.req_id, bonus)) {
                         cancel_req = true;
                     } else {
                         as.completion_tokens++;
                         as.counts[bonus]++;
-                        if (is_stop_tok_sp(bonus, as.sp) || as.think_guard.observe_and_detect(bonus) ||
+                        if (is_stop_tok_sp(bonus, as.sp) ||
                             static_cast<int>(as.completion_tokens) >= as.sp.max_new) {
                             done_req = true;
                         }
@@ -1875,11 +1880,7 @@ public:
                 for (int b = 0; b < B; ++b) {
                     ActiveSlot& as = active[b];
                     int32_t tok = sample_from_row(b, as.sp, as.rng, as.counts);
-                    if (as.in_think && as.sp.think_budget > 0 && as.think_tokens >= as.sp.think_budget && tok != 200007) {
-                        tok = 200007;
-                    }
-                    if (tok == 200007) as.in_think = false;
-                    else if (as.in_think) as.think_tokens++;
+                    apply_think_budget(as, tok);
                     as.pos += 1;
                     as.counts[tok]++;
                     as.completion_tokens++;
@@ -1890,7 +1891,7 @@ public:
                         finish_slot(as, true);
                         continue;
                     }
-                    if (is_stop_tok_sp(tok, as.sp) || as.think_guard.observe_and_detect(tok) ||
+                    if (is_stop_tok_sp(tok, as.sp) ||
                         static_cast<int>(as.completion_tokens) >= as.sp.max_new ||
                         as.pos >= max_seq) {
                         finish_slot(as, false);

@@ -59,11 +59,24 @@ impl FeConfig {
             cfg.prefill_workers = parse_csv_urls(&v);
         }
         if let Ok(v) = std::env::var("ZAKO_FE_UPSTREAM_TIMEOUT_SECS") {
-            if let Ok(parsed) = v.trim().parse::<u64>() {
-                if parsed > 0 {
-                    cfg.upstream_timeout_secs = parsed;
-                }
+            let parsed = v
+                .trim()
+                .parse::<u64>()
+                .map_err(|e| format!("invalid ZAKO_FE_UPSTREAM_TIMEOUT_SECS: {e}"))?;
+            if parsed == 0 {
+                return Err("invalid ZAKO_FE_UPSTREAM_TIMEOUT_SECS: must be > 0".to_string());
             }
+            cfg.upstream_timeout_secs = parsed;
+        }
+        if let Ok(v) = std::env::var("ZAKO_FE_USAGE_FLUSH_INTERVAL_SECS") {
+            let parsed = v
+                .trim()
+                .parse::<u64>()
+                .map_err(|e| format!("invalid ZAKO_FE_USAGE_FLUSH_INTERVAL_SECS: {e}"))?;
+            if parsed == 0 {
+                return Err("invalid ZAKO_FE_USAGE_FLUSH_INTERVAL_SECS: must be > 0".to_string());
+            }
+            cfg.usage_flush_interval_secs = parsed;
         }
         if let Ok(v) = std::env::var("ZAKO_FE_PD_THRESHOLD_TOKENS") {
             cfg.pd_threshold_tokens = v
@@ -171,9 +184,31 @@ impl FeConfig {
                         .parse()
                         .map_err(|e| format!("invalid --probe-interval-secs: {e}"))?;
                 }
+                "--usage-flush-interval-secs" => {
+                    let val = args
+                        .next()
+                        .ok_or("--usage-flush-interval-secs requires a value")?;
+                    let parsed = val
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid --usage-flush-interval-secs: {e}"))?;
+                    if parsed == 0 {
+                        return Err("invalid --usage-flush-interval-secs: must be > 0".to_string());
+                    }
+                    cfg.usage_flush_interval_secs = parsed;
+                }
+                "--upstream-timeout-secs" => {
+                    let val = args.next().ok_or("--upstream-timeout-secs requires a value")?;
+                    let parsed = val
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid --upstream-timeout-secs: {e}"))?;
+                    if parsed == 0 {
+                        return Err("invalid --upstream-timeout-secs: must be > 0".to_string());
+                    }
+                    cfg.upstream_timeout_secs = parsed;
+                }
                 "--help" | "-h" => {
                     return Err(
-                        "Usage: zako-fe [--listen HOST:PORT] [--workers URL1,URL2] [--prefill-workers URL1,...] [--pd-threshold-tokens 8192] [--api-key KEY] [--access-db PATH] [--session-secret SEC] [--worker-secret SEC] [--web-dir DIR] [--probe-interval-secs 15]"
+                        "Usage: zako-fe [--listen HOST:PORT] [--workers URL1,URL2] [--prefill-workers URL1,...] [--pd-threshold-tokens 8192] [--api-key KEY] [--access-db PATH] [--session-secret SEC] [--worker-secret SEC] [--web-dir DIR] [--probe-interval-secs 15] [--usage-flush-interval-secs 5] [--upstream-timeout-secs 120] [--drain-timeout-secs 120] [--trust-proxy]"
                             .to_string(),
                     );
                 }

@@ -202,8 +202,16 @@ pub struct ZkipServer {
 }
 
 impl ZkipServer {
+    pub fn default_socket_path_in(dir: &Path, slot: u32) -> PathBuf {
+        dir.join(format!("zako_ipc_{}_{}.sock", std::process::id(), slot))
+    }
+
     pub fn default_socket_path(slot: u32) -> PathBuf {
-        PathBuf::from(format!("/dev/shm/zako_ipc_{}_{}.sock", std::process::id(), slot))
+        Self::default_socket_path_in(Path::new("/dev/shm"), slot)
+    }
+
+    pub fn bind_slot_in(dir: &Path, slot: u32) -> Result<Self, ZkipError> {
+        Self::bind_path(Self::default_socket_path_in(dir, slot))
     }
 
     pub fn bind_slot(slot: u32) -> Result<Self, ZkipError> {

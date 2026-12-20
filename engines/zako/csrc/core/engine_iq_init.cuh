@@ -107,11 +107,13 @@ inline void Qwen4IQEngine::init(
             }
         }
     }
-    const bool high_ram_unified = hw_profile.unified_memory && host_avail_ram_mb >= 48000 &&
+    constexpr int kHighRamUnifiedCapMb = 49152;
+    const bool high_ram_unified = hw_profile.unified_memory &&
+                                  host_avail_ram_mb >= static_cast<size_t>(kHighRamUnifiedCapMb) &&
                                   !(std::getenv("ZAKO_RAM_CAP_MB") || std::getenv("BW_RAM_CAP_MB"));
     if (high_ram_unified) {
-        ram_cap_mb = std::max(ram_cap_mb, 49152);
-        alloc_ledger.configure_caps(std::max(hw_profile.max_vram_cap_mb, 49152), ram_cap_mb, true);
+        ram_cap_mb = std::max(ram_cap_mb, kHighRamUnifiedCapMb);
+        alloc_ledger.configure_caps(std::max(hw_profile.max_vram_cap_mb, kHighRamUnifiedCapMb), ram_cap_mb, true);
     }
     ple_on_demand = (ram_cap_mb <= 30000) || (hw_profile.unified_memory && !high_ram_unified);
     embed_on_demand = (ram_cap_mb <= 22000) && !hw_profile.unified_memory;

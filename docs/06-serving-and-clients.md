@@ -11,9 +11,10 @@ make -C engines/zako core gemma4 ARCH=sm_121a -j4
 # 2. Build Rust gateway & worker (cap jobs on shared hosts)
 CARGO_BUILD_JOBS=2 cargo build --manifest-path services/Cargo.toml --release -p zako-fe -p zako-worker
 
-# 3. Start worker + gateway
-./services/target/release/zako-worker --pool-config pool.json --listen 0.0.0.0:8989
-./services/target/release/zako-fe --listen 0.0.0.0:8990 --workers http://127.0.0.1:8989
+# 3. Start worker + gateway (local dev only: pass --allow-unauthenticated to omit ZAKO_WORKER_SECRET)
+export ZAKO_WORKER_SECRET="$(openssl rand -hex 24)"
+./services/target/release/zako-worker --pool-config pool.json --listen 127.0.0.1:8989
+./services/target/release/zako-fe --listen 127.0.0.1:8990 --workers http://127.0.0.1:8989
 ```
 
 ## Production Profiles & Tuning
@@ -50,7 +51,7 @@ Configure `lazy_load: true` and `idle_timeout_sec` (e.g. `1800`s) per model in `
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8990/v1", api_key="zk-...")
+client = OpenAI(base_url="http://127.0.0.1:8990/v1", api_key="zako_...")
 resp = client.chat.completions.create(
     model="qwen4-35b-a3b",
     messages=[{"role": "user", "content": "Summarize paged KV caching."}],

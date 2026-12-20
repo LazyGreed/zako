@@ -4,7 +4,7 @@ Operational procedures for running `zako-fe` and `zako-worker` under `systemd --
 
 ## Systemd Units
 
-Keep `zako-fe.service` (gateway) and `zako-worker.service` (GPU worker) active under `systemctl --user`. Legacy `zako-serve.service` and `zako-gateway.service` must remain disabled/stopped.
+Keep `zako-fe.service` (gateway) and `zako-worker.service` (GPU worker) active under `systemctl --user`; any superseded unit files must remain disabled/stopped.
 
 ```bash
 systemctl --user status zako-fe.service zako-worker.service
