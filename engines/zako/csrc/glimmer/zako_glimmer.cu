@@ -395,7 +395,7 @@ public:
         d_am_idx   = gpu_alloc<int32_t>(128);
         d_am_out   = gpu_alloc<int32_t>(16);
 
-        h_logits.resize(cfg.vocab_size);
+        h_logits.resize(static_cast<size_t>(DFlash2Assistant::kBlockSize) * cfg.vocab_size);
 
         fp4_lt.init(chunk_cap, cfg.vocab_size, std::max(cfg.intermediate_size, 5 * cfg.hidden_size));
         if (fp4_lt.ready) {
@@ -821,6 +821,130 @@ public:
         return match;
     }
 
+    void build_target_top_probs(
+        float* row,
+        const SamplingParams& sp,
+        const std::unordered_map<int32_t, int>& counts,
+        std::vector<std::pair<float, int32_t>>& out_probs) const
+    {
+        out_probs.clear();
+        if (sp.repetition_penalty != 1.0f && !counts.empty()) {
+            for (const auto& kv : counts) {
+                if (kv.first >= 0 && kv.first < cfg.vocab_size) {
+                    float& v = row[kv.first];
+                    v = (v > 0.0f) ? (v / sp.repetition_penalty) : (v * sp.repetition_penalty);
+                }
+            }
+        }
+
+        if (sp.temperature <= 1e-6f) {
+            int32_t best_i = 0;
+            float best_v = row[0];
+            for (int i = 1; i < cfg.vocab_size; ++i) {
+                if (row[i] > best_v) { best_v = row[i]; best_i = i; }
+            }
+            out_probs.push_back({1.0f, best_i});
+            return;
+        }
+
+        float inv_t = 1.0f / sp.temperature;
+        int k = (sp.top_k > 0 && sp.top_k < cfg.vocab_size) ? sp.top_k : 64;
+        out_probs.reserve(k + 1);
+        float min_top = -1e30f;
+        for (int i = 0; i < cfg.vocab_size; ++i) {
+            float v = row[i] * inv_t;
+            if (static_cast<int>(out_probs.size()) < k) {
+                out_probs.push_back({v, i});
+                if (static_cast<int>(out_probs.size()) == k) {
+                    std::sort(out_probs.begin(), out_probs.end(),
+                              [](const auto& a, const auto& b){ return a.first > b.first; });
+                    min_top = out_probs.back().first;
+                }
+            } else if (v > min_top) {
+                out_probs.back() = {v, i};
+                for (int j = k - 1; j > 0 && out_probs[j].first > out_probs[j - 1].first; --j) {
+                    std::swap(out_probs[j], out_probs[j - 1]);
+                }
+                min_top = out_probs.back().first;
+            }
+        }
+        std::sort(out_probs.begin(), out_probs.end(),
+                  [](const auto& a, const auto& b){ return a.first > b.first; });
+
+        float max_v = out_probs[0].first;
+        float sum = 0.0f;
+        for (auto& p : out_probs) {
+            p.first = std::exp(p.first - max_v);
+            sum += p.first;
+        }
+        float cum = 0.0f;
+        size_t keep = out_probs.size();
+        for (size_t i = 0; i < out_probs.size(); ++i) {
+            out_probs[i].first /= sum;
+            cum += out_probs[i].first;
+            if (cum >= sp.top_p) { keep = i + 1; break; }
+        }
+        out_probs.resize(keep);
+        float inv_cum = (cum > 0.0f) ? (1.0f / cum) : 1.0f;
+        for (auto& p : out_probs) p.first *= inv_cum;
+    }
+
+    static int32_t sample_from_probs(const std::vector<std::pair<float, int32_t>>& probs, uint64_t& rng) {
+        if (probs.size() <= 1) return probs[0].second;
+        float r = rng_uniform(rng);
+        float acc = 0.0f;
+        for (const auto& p : probs) {
+            acc += p.first;
+            if (acc >= r) return p.second;
+        }
+        return probs[0].second;
+    }
+
+    // Exact Leviathan speculative rejection sampling for a deterministic drafter q(x) = 1[x == draft_tok].
+    // Target marginal is mathematically identical to sampling directly from `probs`:
+    //   P(emit d) = p(d); P(emit x != d) = (1 - p(d)) * p(x) / (1 - p(d)) = p(x).
+    static std::pair<bool, int32_t> verify_draft_token_exact(
+        const std::vector<std::pair<float, int32_t>>& probs,
+        int32_t draft_tok,
+        uint64_t& rng)
+    {
+        int draft_idx = -1;
+        float p_d = 0.0f;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            if (probs[i].second == draft_tok) {
+                draft_idx = static_cast<int>(i);
+                p_d = probs[i].first;
+                break;
+            }
+        }
+        if (p_d >= 1.0f - 1e-7f) {
+            return {true, draft_tok};
+        }
+        float u = rng_uniform(rng);
+        if (p_d > 0.0f && u < p_d) {
+            return {true, draft_tok};
+        }
+        // Rejected: sample replacement from exact residual p(x) / (1 - p(d)) for x != draft_tok.
+        float rem_sum = 0.0f;
+        int32_t last_non_draft = probs[0].second;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            if (static_cast<int>(i) == draft_idx) continue;
+            rem_sum += probs[i].first;
+            last_non_draft = probs[i].second;
+        }
+        if (rem_sum <= 1e-12f) {
+            return {true, draft_tok};
+        }
+        float r = rng_uniform(rng) * rem_sum;
+        float acc = 0.0f;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            if (static_cast<int>(i) == draft_idx) continue;
+            acc += probs[i].first;
+            if (acc >= r) return {false, probs[i].second};
+        }
+        return {false, last_non_draft};
+    }
+
     int32_t sample_from_row(int row_idx, const SamplingParams& sp, uint64_t& rng, const std::unordered_map<int32_t, int>& counts) {
         const float* row_ptr = d_logits + static_cast<int64_t>(row_idx) * cfg.vocab_size;
         if (sp.temperature <= 1e-6f && sp.repetition_penalty == 1.0f) {
@@ -835,67 +959,9 @@ public:
             h_logits.data(), row_ptr, cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
 
-        if (sp.repetition_penalty != 1.0f && !counts.empty()) {
-            for (const auto& kv : counts) {
-                if (kv.first >= 0 && kv.first < cfg.vocab_size) {
-                    float& v = h_logits[kv.first];
-                    v = (v > 0.0f) ? (v / sp.repetition_penalty) : (v * sp.repetition_penalty);
-                }
-            }
-        }
-
-        if (sp.temperature <= 1e-6f) {
-            int32_t best_i = 0;
-            float best_v = h_logits[0];
-            for (int i = 1; i < cfg.vocab_size; ++i) {
-                if (h_logits[i] > best_v) { best_v = h_logits[i]; best_i = i; }
-            }
-            return best_i;
-        }
-
-        float inv_t = 1.0f / sp.temperature;
-        int k = (sp.top_k > 0 && sp.top_k < cfg.vocab_size) ? sp.top_k : 64;
-        std::vector<std::pair<float, int32_t>> top;
-        top.reserve(k + 1);
-        float min_top = -1e30f;
-        for (int i = 0; i < cfg.vocab_size; ++i) {
-            float v = h_logits[i] * inv_t;
-            if (static_cast<int>(top.size()) < k) {
-                top.push_back({v, i});
-                if (static_cast<int>(top.size()) == k) {
-                    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
-                    min_top = top.back().first;
-                }
-            } else if (v > min_top) {
-                top.back() = {v, i};
-                for (int j = k - 1; j > 0 && top[j].first > top[j - 1].first; --j) {
-                    std::swap(top[j], top[j - 1]);
-                }
-                min_top = top.back().first;
-            }
-        }
-        std::sort(top.begin(), top.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
-
-        float max_v = top[0].first;
-        float sum = 0.0f;
-        for (auto& p : top) {
-            p.first = std::exp(p.first - max_v);
-            sum += p.first;
-        }
-        float cum = 0.0f;
-        size_t keep = top.size();
-        for (size_t i = 0; i < top.size(); ++i) {
-            top[i].first /= sum;
-            cum += top[i].first;
-            if (cum >= sp.top_p) { keep = i + 1; break; }
-        }
-        float r = rng_uniform(rng) * cum;
-        float acc = 0.0f;
-        for (size_t i = 0; i < keep; ++i) {
-            acc += top[i].first;
-            if (acc >= r) return top[i].second;
-        }
-        return top[0].second;
+        std::vector<std::pair<float, int32_t>> probs;
+        build_target_top_probs(h_logits.data(), sp, counts, probs);
+        return sample_from_probs(probs, rng);
     }
 
     bool is_stop_token(int32_t tok, const std::vector<int32_t>& extra_stops) const {
@@ -967,7 +1033,7 @@ public:
         counts[tok]++;
         if (is_stop_token(tok, sp.stop_ids) || think_guard.observe_and_detect(tok)) return;
 
-        bool use_dflash = assistant.loaded && (sp.temperature <= 1e-6f) && (sp.repetition_penalty == 1.0f);
+        bool use_dflash = assistant.loaded;
 
         if (!use_dflash) {
             while (static_cast<int>(out_tokens) < sp.max_new && pos < max_seq) {
@@ -984,13 +1050,16 @@ public:
             return;
         }
 
-        // Exact Lossless Greedy DFlash-2 Speculative Decoding Loop!
+        // Exact Lossless DFlash-2 Speculative Decoding Loop (greedy fast path + exact Leviathan rejection sampling)!
         // Invariant: `tok` is the latest emitted & verified anchor token, NOT yet fed to target at `pos`.
         // Target KV cache & assistant context KV cache both cover [0 .. pos).
-        int32_t block_ids[DFlash2Assistant::kBlockSize];
-        int32_t target_argmax[DFlash2Assistant::kBlockSize];
+        constexpr int B = DFlash2Assistant::kBlockSize;
+        int32_t block_ids[B];
+        int32_t target_argmax[B];
+        const bool greedy_fast = (sp.temperature <= 1e-6f && sp.repetition_penalty == 1.0f);
+        std::vector<std::pair<float, int32_t>> top_probs;
 
-        while (static_cast<int>(out_tokens) < sp.max_new && pos + DFlash2Assistant::kBlockSize <= max_seq) {
+        while (static_cast<int>(out_tokens) < sp.max_new && pos + B <= max_seq) {
             // 1. Propose 15 draft tokens conditioned on anchor `tok` at `pos`
             assistant.propose_block(
                 tok, pos, block_ids,
@@ -1000,36 +1069,71 @@ public:
                 d_logits, cublas, &fp4_lt, stream, lm_head.w_scale_swiz);
 
             // 2. Verify all 16 tokens [anchor, draft_1..15] in parallel with target
-            forward_batch(block_ids, DFlash2Assistant::kBlockSize, pos, DFlash2Assistant::kBlockSize, true);
-            argmax_rows(DFlash2Assistant::kBlockSize, target_argmax);
+            forward_batch(block_ids, B, pos, B, true);
 
-            // 3. Exact greedy verification
             int accepted_draft = 0;
             bool stopped = false;
-            int32_t next_anchor = target_argmax[0];
+            int32_t next_anchor = block_ids[0];
 
-            for (int i = 0; i < DFlash2Assistant::kBlockSize - 1; ++i) {
-                int32_t t_tok = target_argmax[i];
-                next_anchor = t_tok;
-                if (!emit_tok(t_tok)) { stopped = true; break; }
-                out_tokens++;
-                counts[t_tok]++;
-                if (is_stop_token(t_tok, sp.stop_ids) || think_guard.observe_and_detect(t_tok) ||
-                    static_cast<int>(out_tokens) >= sp.max_new) {
-                    stopped = true;
-                    break;
+            if (greedy_fast) {
+                argmax_rows(B, target_argmax);
+                next_anchor = target_argmax[0];
+                for (int i = 0; i < B - 1; ++i) {
+                    int32_t t_tok = target_argmax[i];
+                    next_anchor = t_tok;
+                    if (!emit_tok(t_tok)) { stopped = true; break; }
+                    out_tokens++;
+                    counts[t_tok]++;
+                    if (is_stop_token(t_tok, sp.stop_ids) || think_guard.observe_and_detect(t_tok) ||
+                        static_cast<int>(out_tokens) >= sp.max_new) {
+                        stopped = true;
+                        break;
+                    }
+                    if (t_tok == block_ids[i + 1]) {
+                        accepted_draft++;
+                    } else {
+                        break;
+                    }
                 }
-                if (t_tok == block_ids[i + 1]) {
-                    accepted_draft++;
-                } else {
-                    break;
+            } else {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    h_logits.data(), d_logits,
+                    static_cast<size_t>(B) * cfg.vocab_size * sizeof(float),
+                    cudaMemcpyDeviceToHost, stream));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+                for (int i = 0; i < B - 1; ++i) {
+                    float* row = h_logits.data() + static_cast<size_t>(i) * cfg.vocab_size;
+                    build_target_top_probs(row, sp, counts, top_probs);
+                    auto [accepted, t_tok] = verify_draft_token_exact(top_probs, block_ids[i + 1], rng);
+                    next_anchor = t_tok;
+                    if (!emit_tok(t_tok)) { stopped = true; break; }
+                    out_tokens++;
+                    counts[t_tok]++;
+                    if (is_stop_token(t_tok, sp.stop_ids) || think_guard.observe_and_detect(t_tok) ||
+                        static_cast<int>(out_tokens) >= sp.max_new) {
+                        stopped = true;
+                        break;
+                    }
+                    if (accepted) {
+                        accepted_draft++;
+                    } else {
+                        break;
+                    }
                 }
             }
 
-            // Bonus token if all 15 draft tokens matched!
+            // Bonus token if all 15 draft tokens accepted!
             int committed = accepted_draft + 1; // target positions [pos .. pos + committed) are now verified!
-            if (!stopped && accepted_draft == DFlash2Assistant::kBlockSize - 1) {
-                int32_t bonus = target_argmax[DFlash2Assistant::kBlockSize - 1];
+            if (!stopped && accepted_draft == B - 1) {
+                int32_t bonus = 0;
+                if (greedy_fast) {
+                    bonus = target_argmax[B - 1];
+                } else {
+                    float* row = h_logits.data() + static_cast<size_t>(B - 1) * cfg.vocab_size;
+                    build_target_top_probs(row, sp, counts, top_probs);
+                    bonus = sample_from_probs(top_probs, rng);
+                }
                 next_anchor = bonus;
                 if (!emit_tok(bonus)) { stopped = true; }
                 else {
@@ -1419,7 +1523,6 @@ public:
             }
 
             if (active.size() == 1 && !has_pending && assistant.loaded && active[0].dflash_primed &&
-                active[0].sp.temperature <= 1e-6f && active[0].sp.repetition_penalty == 1.0f &&
                 active[0].pos + DFlash2Assistant::kBlockSize <= max_seq &&
                 static_cast<int>(active[0].completion_tokens) < active[0].sp.max_new)
             {
@@ -1427,6 +1530,8 @@ public:
                 constexpr int B = DFlash2Assistant::kBlockSize;
                 int32_t block_ids[B];
                 int32_t target_argmax[B];
+                const bool greedy_fast = (as.sp.temperature <= 1e-6f && as.sp.repetition_penalty == 1.0f);
+                std::vector<std::pair<float, int32_t>> top_probs;
 
                 assistant.propose_block(
                     as.last_tok, as.pos, block_ids,
@@ -1436,34 +1541,70 @@ public:
                     d_logits, cublas, &fp4_lt, stream, lm_head.w_scale_swiz);
 
                 forward_batch_slot(as.slot_id, block_ids, B, as.pos, B, true);
-                argmax_rows(B, target_argmax);
 
                 int accepted_draft = 0;
                 bool done_req = false;
                 bool cancel_req = false;
-                int32_t next_anchor = target_argmax[0];
+                int32_t next_anchor = block_ids[0];
 
-                for (int i = 0; i < B - 1; ++i) {
-                    int32_t t_tok = target_argmax[i];
-                    next_anchor = t_tok;
-                    if (!safe_send_tok(as.req_id, t_tok)) { cancel_req = true; break; }
-                    as.completion_tokens++;
-                    as.counts[t_tok]++;
-                    if (is_stop_tok_sp(t_tok, as.sp) || as.think_guard.observe_and_detect(t_tok) ||
-                        static_cast<int>(as.completion_tokens) >= as.sp.max_new) {
-                        done_req = true;
-                        break;
+                if (greedy_fast) {
+                    argmax_rows(B, target_argmax);
+                    next_anchor = target_argmax[0];
+                    for (int i = 0; i < B - 1; ++i) {
+                        int32_t t_tok = target_argmax[i];
+                        next_anchor = t_tok;
+                        if (!safe_send_tok(as.req_id, t_tok)) { cancel_req = true; break; }
+                        as.completion_tokens++;
+                        as.counts[t_tok]++;
+                        if (is_stop_tok_sp(t_tok, as.sp) || as.think_guard.observe_and_detect(t_tok) ||
+                            static_cast<int>(as.completion_tokens) >= as.sp.max_new) {
+                            done_req = true;
+                            break;
+                        }
+                        if (t_tok == block_ids[i + 1]) {
+                            accepted_draft++;
+                        } else {
+                            break;
+                        }
                     }
-                    if (t_tok == block_ids[i + 1]) {
-                        accepted_draft++;
-                    } else {
-                        break;
+                } else {
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                        h_logits.data(), d_logits,
+                        static_cast<size_t>(B) * cfg.vocab_size * sizeof(float),
+                        cudaMemcpyDeviceToHost, stream));
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+                    for (int i = 0; i < B - 1; ++i) {
+                        float* row = h_logits.data() + static_cast<size_t>(i) * cfg.vocab_size;
+                        build_target_top_probs(row, as.sp, as.counts, top_probs);
+                        auto [accepted, t_tok] = verify_draft_token_exact(top_probs, block_ids[i + 1], as.rng);
+                        next_anchor = t_tok;
+                        if (!safe_send_tok(as.req_id, t_tok)) { cancel_req = true; break; }
+                        as.completion_tokens++;
+                        as.counts[t_tok]++;
+                        if (is_stop_tok_sp(t_tok, as.sp) || as.think_guard.observe_and_detect(t_tok) ||
+                            static_cast<int>(as.completion_tokens) >= as.sp.max_new) {
+                            done_req = true;
+                            break;
+                        }
+                        if (accepted) {
+                            accepted_draft++;
+                        } else {
+                            break;
+                        }
                     }
                 }
 
                 int committed = accepted_draft + 1;
                 if (!done_req && !cancel_req && accepted_draft == B - 1) {
-                    int32_t bonus = target_argmax[B - 1];
+                    int32_t bonus = 0;
+                    if (greedy_fast) {
+                        bonus = target_argmax[B - 1];
+                    } else {
+                        float* row = h_logits.data() + static_cast<size_t>(B - 1) * cfg.vocab_size;
+                        build_target_top_probs(row, as.sp, as.counts, top_probs);
+                        bonus = sample_from_probs(top_probs, as.rng);
+                    }
                     next_anchor = bonus;
                     if (!safe_send_tok(as.req_id, bonus)) {
                         cancel_req = true;
