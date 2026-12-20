@@ -48,6 +48,13 @@ fn prefix(user: &str, model: &str, body: &[u8]) -> Option<u64> {
         return None;
     }
     let payload: Value = serde_json::from_slice(body).ok()?;
+    prefix_from_value(user, model, &payload)
+}
+
+pub(crate) fn prefix_from_value(user: &str, model: &str, payload: &Value) -> Option<u64> {
+    if user.is_empty() {
+        return None;
+    }
     static KEY: OnceLock<RandomState> = OnceLock::new();
     let mut hash = KEY.get_or_init(RandomState::new).build_hasher();
     (user, model).hash(&mut hash);
@@ -563,6 +570,33 @@ impl ClusterState {
         require_vision: bool,
         require_audio: bool,
     ) -> Result<(ClusterNode, NodeLease), DispatchError> {
+        self.reserve_for_request_with_capabilities_parsed(
+            model,
+            group,
+            exclude,
+            identity,
+            body,
+            None,
+            min_context_tokens,
+            require_vision,
+            require_audio,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn reserve_for_request_with_capabilities_parsed(
+        &self,
+        model: &str,
+        group: Option<&str>,
+        exclude: &[String],
+        identity: Option<(&str, i64)>,
+        body: &[u8],
+        parsed_body: Option<&Value>,
+        min_context_tokens: u64,
+        require_vision: bool,
+        require_audio: bool,
+    ) -> Result<(ClusterNode, NodeLease), DispatchError> {
         let model = model.trim();
         let Some(canonical) = self.serial_model(model) else {
             let mut inner = self.update().map_err(|_| DispatchError::Unavailable)?;
@@ -619,7 +653,11 @@ impl ClusterState {
             require_vision,
             require_audio,
         };
-        self.reserve_serial(waiter, prefix(user, &canonical, body))
+        let hint = match parsed_body {
+            Some(val) => prefix_from_value(user, &canonical, val),
+            None => prefix(user, &canonical, body),
+        };
+        self.reserve_serial(waiter, hint)
             .await
     }
 

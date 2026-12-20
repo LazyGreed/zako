@@ -17,7 +17,11 @@ pub use domain::{
 pub use engine::{
     build_engine_args, build_engine_args_in, ensure_engine_alive, EngineEvent, EngineHandle,
 };
-pub use http::{build_router, resolve_sampling, resolve_sampling_for_mode, resolve_think_budget, AppState, ResolvedSampling};
+pub use http::{
+    build_router, parse_max_body_bytes, resolve_sampling, resolve_sampling_for_mode,
+    resolve_think_budget, AppState, ResolvedSampling, MAX_CONFIGURABLE_HTTP_BODY_BYTES,
+    MAX_HTTP_BODY_BYTES, MIN_HTTP_BODY_BYTES,
+};
 pub use parser::{ParsedDelta, ReasoningToolParser};
 pub use pool::{EngineFactory, ModelPool, PoolHealthSnapshot, SubprocessEngineFactory};
 pub use telemetry::{process_rss_mib, SystemResources, TelemetryCollector};

@@ -140,6 +140,17 @@ pub fn serialize_zkvi_bytes(
     patch_dim: u32,
     flags: u32,
 ) -> Result<Vec<u8>> {
+    let refs: Vec<&ProcessedImage> = processed_images.iter().collect();
+    serialize_zkvi_bytes_refs(&refs, patch_dim, flags)
+}
+
+/// Zero-copy variant of [`serialize_zkvi_bytes`] accepting `&[&ProcessedImage]`
+/// (e.g., `Arc<ProcessedImage>` cache hits without cloning patch buffers).
+pub fn serialize_zkvi_bytes_refs(
+    processed_images: &[&ProcessedImage],
+    patch_dim: u32,
+    flags: u32,
+) -> Result<Vec<u8>> {
     if processed_images.is_empty() {
         return Err(MmError::invalid_image_data(
             "No images to serialize to vision SHM",
@@ -240,7 +251,19 @@ pub fn write_vision_shm_with(
     patch_dim: u32,
     flags: u32,
 ) -> Result<VisionShmHandle> {
-    let payload = serialize_zkvi_bytes(processed_images, patch_dim, flags)?;
+    let refs: Vec<&ProcessedImage> = processed_images.iter().collect();
+    write_vision_shm_refs(&refs, request_id, shm_dir, patch_dim, flags)
+}
+
+/// Zero-copy variant of [`write_vision_shm_with`] accepting `&[&ProcessedImage]`.
+pub fn write_vision_shm_refs(
+    processed_images: &[&ProcessedImage],
+    request_id: Option<&str>,
+    shm_dir: &Path,
+    patch_dim: u32,
+    flags: u32,
+) -> Result<VisionShmHandle> {
+    let payload = serialize_zkvi_bytes_refs(processed_images, patch_dim, flags)?;
 
     let rid = sanitize_or_generate_rid(request_id);
     let shm_name = format!("{SHM_PREFIX}{rid}");

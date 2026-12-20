@@ -2,6 +2,23 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub const MIN_MAX_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
+pub const MAX_MAX_BODY_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
+
+pub fn parse_max_body_bytes(raw: &str, source: &str) -> Result<usize, String> {
+    let parsed = raw
+        .trim()
+        .parse::<usize>()
+        .map_err(|e| format!("invalid {source}: {e}"))?;
+    if parsed < MIN_MAX_BODY_BYTES || parsed > MAX_MAX_BODY_BYTES {
+        return Err(format!(
+            "invalid {source}: {parsed} out of bounds ({MIN_MAX_BODY_BYTES}..={MAX_MAX_BODY_BYTES})"
+        ));
+    }
+    Ok(parsed)
+}
+
 #[derive(Debug, Clone)]
 pub struct FeConfig {
     pub listen_addr: SocketAddr,
@@ -29,7 +46,7 @@ impl Default for FeConfig {
             workers: vec!["http://127.0.0.1:8001".to_string()],
             prefill_workers: Vec::new(),
             pd_threshold_tokens: 8192,
-            max_body_bytes: 16 * 1024 * 1024,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             connect_timeout: Duration::from_secs(5),
             api_key: None,
             access_db_path: None,
@@ -82,6 +99,9 @@ impl FeConfig {
             cfg.pd_threshold_tokens = v
                 .parse()
                 .map_err(|e| format!("invalid ZAKO_FE_PD_THRESHOLD_TOKENS: {e}"))?;
+        }
+        if let Ok(v) = std::env::var("ZAKO_FE_MAX_BODY_BYTES") {
+            cfg.max_body_bytes = parse_max_body_bytes(&v, "ZAKO_FE_MAX_BODY_BYTES")?;
         }
         if let Ok(v) = std::env::var("ZAKO_FE_API_KEY") {
             if !v.trim().is_empty() {
@@ -158,6 +178,10 @@ impl FeConfig {
                         .parse()
                         .map_err(|e| format!("invalid --pd-threshold-tokens: {e}"))?;
                 }
+                "--max-body-bytes" => {
+                    let val = args.next().ok_or("--max-body-bytes requires a value")?;
+                    cfg.max_body_bytes = parse_max_body_bytes(&val, "--max-body-bytes")?;
+                }
                 "--api-key" => {
                     let val = args.next().ok_or("--api-key requires a value")?;
                     cfg.api_key = Some(val);
@@ -208,7 +232,7 @@ impl FeConfig {
                 }
                 "--help" | "-h" => {
                     return Err(
-                        "Usage: zako-fe [--listen HOST:PORT] [--workers URL1,URL2] [--prefill-workers URL1,...] [--pd-threshold-tokens 8192] [--api-key KEY] [--access-db PATH] [--session-secret SEC] [--worker-secret SEC] [--web-dir DIR] [--probe-interval-secs 15] [--usage-flush-interval-secs 5] [--upstream-timeout-secs 120] [--drain-timeout-secs 120] [--trust-proxy]"
+                        "Usage: zako-fe [--listen HOST:PORT] [--workers URL1,URL2] [--prefill-workers URL1,...] [--pd-threshold-tokens 8192] [--max-body-bytes 67108864] [--api-key KEY] [--access-db PATH] [--session-secret SEC] [--worker-secret SEC] [--web-dir DIR] [--probe-interval-secs 15] [--usage-flush-interval-secs 5] [--upstream-timeout-secs 120] [--drain-timeout-secs 120] [--trust-proxy]"
                             .to_string(),
                     );
                 }
@@ -228,4 +252,34 @@ fn parse_csv_urls(raw: &str) -> Vec<String> {
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_max_body_bytes_is_64_mib() {
+        assert_eq!(FeConfig::default().max_body_bytes, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn parse_max_body_bytes_enforces_bounds() {
+        assert_eq!(
+            parse_max_body_bytes("67108864", "ZAKO_FE_MAX_BODY_BYTES").unwrap(),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_max_body_bytes(" 1048576 ", "--max-body-bytes").unwrap(),
+            MIN_MAX_BODY_BYTES
+        );
+        assert_eq!(
+            parse_max_body_bytes("536870912", "--max-body-bytes").unwrap(),
+            MAX_MAX_BODY_BYTES
+        );
+        assert!(parse_max_body_bytes("0", "ZAKO_FE_MAX_BODY_BYTES").is_err());
+        assert!(parse_max_body_bytes("65536", "ZAKO_FE_MAX_BODY_BYTES").is_err());
+        assert!(parse_max_body_bytes("1073741824", "ZAKO_FE_MAX_BODY_BYTES").is_err());
+        assert!(parse_max_body_bytes("not-a-number", "--max-body-bytes").is_err());
+    }
 }

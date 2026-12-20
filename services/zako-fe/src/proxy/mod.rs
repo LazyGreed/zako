@@ -529,82 +529,110 @@ pub async fn handle_inference(
     };
 
     // Parse protocol & normalize request payload into OpenAI format for translation routes.
-    let (kind, requested_model, is_stream, upstream_path, forward_bytes) = if path == "/v1/messages" {
-        let Ok(payload) = serde_json::from_slice::<Value>(&body_bytes) else {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                json!({"error": {"message": "invalid JSON body"}}).to_string(),
-            );
-        };
-        let req_model = payload
-            .get("model")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
-        let oai = anthropic_to_openai_request(&payload);
-        let out = Bytes::from(serde_json::to_vec(&oai).unwrap_or_default());
-        (ProtocolKind::Anthropic, req_model, stream, "/v1/chat/completions".to_string(), out)
-    } else if path == "/v1/responses" {
-        let Ok(payload) = serde_json::from_slice::<Value>(&body_bytes) else {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                json!({"error": {"message": "invalid JSON body"}}).to_string(),
-            );
-        };
-        let req_model = payload
-            .get("model")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
-        let oai = responses_to_openai_request(&payload);
-        let out = Bytes::from(serde_json::to_vec(&oai).unwrap_or_default());
-        (ProtocolKind::Responses, req_model, stream, "/v1/chat/completions".to_string(), out)
-    } else if let Some(rest) = path.strip_prefix("/v1beta/models/") {
-        let (model_part, stream) = if let Some(m) = rest.strip_suffix(":streamGenerateContent") {
-            (m, true)
-        } else if let Some(m) = rest.strip_suffix(":generateContent") {
-            (m, false)
+    // Keep the single parsed OpenAI `Value` so routing/quota inspection avoids re-parsing
+    // multi-megabyte multimodal JSON bodies multiple times on the hot path.
+    let (kind, requested_model, is_stream, upstream_path, forward_bytes, parsed_forward) =
+        if path == "/v1/messages" {
+            let Ok(payload) = serde_json::from_slice::<Value>(&body_bytes) else {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": {"message": "invalid JSON body"}}).to_string(),
+                );
+            };
+            let req_model = payload
+                .get("model")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
+            let oai = anthropic_to_openai_request(&payload);
+            let out = Bytes::from(serde_json::to_vec(&oai).unwrap_or_default());
+            (
+                ProtocolKind::Anthropic,
+                req_model,
+                stream,
+                "/v1/chat/completions".to_string(),
+                out,
+                Some(oai),
+            )
+        } else if path == "/v1/responses" {
+            let Ok(payload) = serde_json::from_slice::<Value>(&body_bytes) else {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": {"message": "invalid JSON body"}}).to_string(),
+                );
+            };
+            let req_model = payload
+                .get("model")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
+            let oai = responses_to_openai_request(&payload);
+            let out = Bytes::from(serde_json::to_vec(&oai).unwrap_or_default());
+            (
+                ProtocolKind::Responses,
+                req_model,
+                stream,
+                "/v1/chat/completions".to_string(),
+                out,
+                Some(oai),
+            )
+        } else if let Some(rest) = path.strip_prefix("/v1beta/models/") {
+            let (model_part, stream) = if let Some(m) = rest.strip_suffix(":streamGenerateContent") {
+                (m, true)
+            } else if let Some(m) = rest.strip_suffix(":generateContent") {
+                (m, false)
+            } else {
+                return json_response(
+                    StatusCode::NOT_FOUND,
+                    json!({"error": {"message": "unsupported Gemini endpoint"}}).to_string(),
+                );
+            };
+            let Ok(payload) = serde_json::from_slice::<Value>(&body_bytes) else {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": {"message": "invalid JSON body"}}).to_string(),
+                );
+            };
+            let mut oai = gemini_to_openai_request(&payload, model_part);
+            if stream {
+                oai["stream"] = json!(true);
+            }
+            let out = Bytes::from(serde_json::to_vec(&oai).unwrap_or_default());
+            (
+                ProtocolKind::Gemini,
+                Some(model_part.to_string()),
+                stream,
+                "/v1/chat/completions".to_string(),
+                out,
+                Some(oai),
+            )
         } else {
-            return json_response(
-                StatusCode::NOT_FOUND,
-                json!({"error": {"message": "unsupported Gemini endpoint"}}).to_string(),
-            );
+            let parsed = serde_json::from_slice::<Value>(&body_bytes).ok();
+            let req_model = parsed
+                .as_ref()
+                .and_then(|v| v.get("model"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let stream = parsed
+                .as_ref()
+                .and_then(|v| v.get("stream"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (
+                ProtocolKind::OpenAi,
+                req_model,
+                stream,
+                path_and_query.to_string(),
+                body_bytes,
+                parsed,
+            )
         };
-        let Ok(payload) = serde_json::from_slice::<Value>(&body_bytes) else {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                json!({"error": {"message": "invalid JSON body"}}).to_string(),
-            );
-        };
-        let mut oai = gemini_to_openai_request(&payload, model_part);
-        if stream {
-            oai["stream"] = json!(true);
-        }
-        let out = Bytes::from(serde_json::to_vec(&oai).unwrap_or_default());
-        (
-            ProtocolKind::Gemini,
-            Some(model_part.to_string()),
-            stream,
-            "/v1/chat/completions".to_string(),
-            out,
-        )
-    } else {
-        let parsed = serde_json::from_slice::<Value>(&body_bytes).ok();
-        let req_model = parsed
-            .as_ref()
-            .and_then(|v| v.get("model"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let stream = parsed
-            .as_ref()
-            .and_then(|v| v.get("stream"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        (ProtocolKind::OpenAi, req_model, stream, path_and_query.to_string(), body_bytes)
-    };
 
     let model_ref = requested_model.as_deref().unwrap_or("");
-    let est_tokens = crate::router::estimate_prompt_tokens_from_json(&forward_bytes) as u64;
+    let est_tokens = match parsed_forward.as_ref() {
+        Some(v) => crate::router::estimate_prompt_tokens_from_value(v, forward_bytes.len()) as u64,
+        None => (forward_bytes.len() / 4) as u64,
+    };
     let mut quota: Option<QuotaReservation> = None;
 
     if let (Some(auth), Some(c)) = (&state.auth, &ctx) {
@@ -663,19 +691,27 @@ pub async fn handle_inference(
     let mut exclude = Vec::new();
     let max_attempts = state.cluster.list_nodes().len().max(1);
     let mut last_err = String::new();
-    let output_reserve = crate::router::estimate_output_reserve_tokens_from_json(&forward_bytes);
-    let require_vision = crate::router::request_has_vision_from_json(&forward_bytes);
-    let require_audio = crate::router::request_has_audio_from_json(&forward_bytes);
+    let output_reserve = parsed_forward
+        .as_ref()
+        .map(crate::router::estimate_output_reserve_tokens_from_value)
+        .unwrap_or(crate::router::DEFAULT_MIN_OUTPUT_RESERVE_TOKENS);
+    let require_vision = parsed_forward
+        .as_ref()
+        .is_some_and(crate::router::request_has_vision_from_value);
+    let require_audio = parsed_forward
+        .as_ref()
+        .is_some_and(crate::router::request_has_audio_from_value);
     let mut min_ctx_tokens = est_tokens.saturating_add(output_reserve);
     let mut last_ctx_err: Option<(StatusCode, Bytes)> = None;
 
     for attempt in 0..max_attempts {
-        let (node, mut lease) = match state.cluster.reserve_for_request_with_capabilities(
+        let (node, mut lease) = match state.cluster.reserve_for_request_with_capabilities_parsed(
             model_ref,
             group_hint,
             &exclude,
             ctx.as_ref().map(|c| (c.user_id.as_str(), c.eff_max_concurrent)),
             &forward_bytes,
+            parsed_forward.as_ref(),
             min_ctx_tokens,
             require_vision,
             require_audio,

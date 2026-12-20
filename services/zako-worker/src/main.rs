@@ -6,8 +6,9 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
 use zako_worker::{
-    build_router, AppState, ClusterClient, ClusterConfig, ModelPool, SubprocessEngineFactory,
-    TelemetryCollector, TokenizerWrapper, WorkerConfig,
+    build_router, parse_max_body_bytes, AppState, ClusterClient, ClusterConfig, ModelPool,
+    SubprocessEngineFactory, TelemetryCollector, TokenizerWrapper, WorkerConfig,
+    MAX_HTTP_BODY_BYTES,
 };
 
 struct CliArgs {
@@ -22,6 +23,7 @@ struct CliArgs {
     heartbeat_interval: Duration,
     worker_secret: Option<String>,
     allow_unauthenticated: bool,
+    max_body_bytes: usize,
 }
 
 fn env_non_empty(key: &str) -> Option<String> {
@@ -59,6 +61,10 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut worker_secret = env_non_empty("ZAKO_WORKER_SECRET");
     let mut allow_unauthenticated = env_non_empty("ZAKO_ALLOW_UNAUTHENTICATED")
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let mut max_body_bytes = match env_non_empty("ZAKO_MAX_BODY_BYTES") {
+        Some(v) => parse_max_body_bytes(&v, "ZAKO_MAX_BODY_BYTES")?,
+        None => MAX_HTTP_BODY_BYTES,
+    };
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let mut idx = 0usize;
@@ -137,12 +143,16 @@ fn parse_args() -> Result<CliArgs, String> {
             "--allow-unauthenticated" => {
                 allow_unauthenticated = true;
             }
+            "--max-body-bytes" => {
+                let val = next_val(&mut idx, inline_val, flag)?;
+                max_body_bytes = parse_max_body_bytes(&val, "--max-body-bytes")?;
+            }
             "--help" | "-h" => {
                 eprintln!(
                     "Usage: zako-worker [--pool-config <path>] [--host <ip>] [--port <port>] [--listen <host:port>] \
                      [--default-model <id>] [--max-memory-gib <gib>] [--gateway-url <url>] \
                      [--node-name <name>] [--node-tier <tier>] [--advertise-url <url>] \
-                     [--heartbeat-interval <sec>] [--worker-secret <secret>] [--allow-unauthenticated]"
+                     [--heartbeat-interval <sec>] [--worker-secret <secret>] [--max-body-bytes <bytes>] [--allow-unauthenticated]"
                 );
                 std::process::exit(0);
             }
@@ -172,6 +182,7 @@ fn parse_args() -> Result<CliArgs, String> {
         heartbeat_interval,
         worker_secret,
         allow_unauthenticated,
+        max_body_bytes,
     })
 }
 
@@ -248,7 +259,8 @@ async fn main() {
         cfg.whisper_model,
         cfg.shm_dir,
     )
-    .with_telemetry(telemetry.clone());
+    .with_telemetry(telemetry.clone())
+    .with_max_body_bytes(cli.max_body_bytes);
 
     for (model_id, tok_path) in tokenizer_entries {
         match TokenizerWrapper::from_path(&tok_path) {
