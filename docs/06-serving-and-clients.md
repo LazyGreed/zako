@@ -9,11 +9,11 @@ Zako runs as a decoupled two-tier Rust serving plane: one or more `zako-worker` 
 make -C engines/zako core gemma4 ARCH=sm_121a -j4
 
 # 2. Build Rust gateway & worker (cap jobs on shared hosts)
-CARGO_BUILD_JOBS=2 cargo build --release -p zako-fe -p zako-worker
+CARGO_BUILD_JOBS=2 cargo build --manifest-path services/Cargo.toml --release -p zako-fe -p zako-worker
 
 # 3. Start worker + gateway
-./target/release/zako-worker --pool-config pool.json --bind 0.0.0.0:8989
-./target/release/zako-fe --bind 0.0.0.0:8990 --workers http://127.0.0.1:8989
+./services/target/release/zako-worker --pool-config pool.json --listen 0.0.0.0:8989
+./services/target/release/zako-fe --listen 0.0.0.0:8990 --workers http://127.0.0.1:8989
 ```
 
 ## Production Profiles & Tuning

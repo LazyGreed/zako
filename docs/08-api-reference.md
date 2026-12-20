@@ -6,7 +6,7 @@
 
 - Inference endpoints (`/v1/*`): `Authorization: Bearer <zako-api-key>` (or session cookie from `/chat`).
 - Worker-to-gateway internal endpoints: `x-zako-worker-secret: <secret>`.
-- Web UI routes: `/chat`, `/accounts`, `/admin`, `/docs` (role-gated via session cookie).
+- Web UI routes: `/chat`, `/account`, `/admin`, `/docs` (role-gated via session cookie).
 
 ## Endpoints
 

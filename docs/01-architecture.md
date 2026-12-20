@@ -4,7 +4,7 @@ Zako separates inference into two layers: **native C++/CUDA engine binaries** (z
 
 ## System Topology
 
-1. **Gateway (`zako-fe`, Rust, port `8990`)**: Terminates OpenAI-compatible `/v1/*` requests, RBAC/API-key auth, rate limits, warm-prefix KV-aware routing (`cluster/serial.rs`), SSE streaming, and serves `/chat`, `/accounts`, `/admin`, and `/docs`.
+1. **Gateway (`zako-fe`, Rust, port `8990`)**: Terminates OpenAI-compatible `/v1/*` requests, RBAC/API-key auth, rate limits, warm-prefix KV-aware routing (`cluster/serial.rs`), SSE streaming, and serves `/chat`, `/account`, `/admin`, and `/docs`.
 2. **Worker (`zako-worker`, Rust, port `8989`)**: Manages model lifecycles (`pool.json`), lazy loading, idle unloading, grammar/JSON schema constraints (`response_format`), and IPC with engine subprocesses.
 3. **CUDA Engines (`engines/zako/csrc/`)**:
    - `zako-core`: Full-residency Qwen 4 MoE (`sm_86` / `sm_120a` / `sm_121a`) with paged INT8/INT4 KV, radix prefix cache, and DFlash2 speculative decoding.

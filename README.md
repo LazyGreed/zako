@@ -14,11 +14,11 @@
 - **Paged INT8/FP8/INT4 KV cache + GD-Size radix prefix cache** — up to `19.26×` Turn-2 prefill speedup and `128K` context @ `B=32` (`32/32 PASS`) on unified-memory Blackwell.
 - **Hybrid VRAM/RAM expert streaming (`zako-lamq14`)** — runs 35B MoE (`qwen4-35b-a3b`) inside `<= 10 GiB` VRAM on consumer GPUs (RTX 5070 Ti / RTX 3050 6 GB) with `0` cross-slot stutters.
 - **DFlash2 + adaptive speculative decoding** with sync-free pinned host staging and CUDA Graph batch decode caches (`B <= 16`–`32`).
-- **Rust serving plane (`zako-fe` + `zako-worker`)** — OpenAI-compatible `/v1/chat/completions`, SSE streaming, tool calls, `response_format` grammar constraints, warm-prefix KV routing, RBAC, and built-in `/chat`, `/accounts`, `/admin`, `/docs` web apps.
+- **Rust serving plane (`zako-fe` + `zako-worker`)** — OpenAI-compatible `/v1/chat/completions`, SSE streaming, tool calls, `response_format` grammar constraints, warm-prefix KV routing, RBAC, and built-in `/chat`, `/account`, `/admin`, `/docs` web apps.
 
 ## Fair Live Benchmarks (`v0.2.0`)
 
-All 4 live cluster rows measured on commit 9df1466 via standardized /v1/chat/completions requests (T=0.0, max_tokens=128). Decode reports peak aggregate tok/s across effort=off / high / xhigh; see Benchmarks for full per-effort matrices and 128K B=32 stress results.
+All 5 live cluster rows measured on commit 9df1466 via standardized /v1/chat/completions requests (T=0.0, max_tokens=128). Decode reports peak aggregate tok/s across effort=off / high / xhigh; see Benchmarks for full per-effort matrices and 128K B=32 stress results.
 
 | Hardware | Model / Backend | 4K Prefill | Decode Throughput | Footprint |
 | --- | --- | ---: | --- | --- |
@@ -43,12 +43,12 @@ Full per-effort (`off` vs `high`/`xhigh`), `19.26×` prefix-cache speedup, and `
 ```bash
 git clone https://github.com/LazyGreed/zako.git && cd zako
 make -C engines/zako core gemma4 ARCH=sm_121a -j4
-cargo build --release -p zako-fe -p zako-worker
+cargo build --manifest-path services/Cargo.toml --release -p zako-fe -p zako-worker
 ```
 
 ```bash
-./target/release/zako-worker --pool-config pool.json --bind 0.0.0.0:8989
-./target/release/zako-fe --bind 0.0.0.0:8990 --workers http://127.0.0.1:8989
+./services/target/release/zako-worker --pool-config pool.json --listen 0.0.0.0:8989
+./services/target/release/zako-fe --listen 0.0.0.0:8990 --workers http://127.0.0.1:8989
 ```
 
 ```bash
@@ -57,7 +57,7 @@ curl http://127.0.0.1:8990/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Ping"}],"max_tokens":64}'
 ```
 
-Built-in web surfaces served by `zako-fe` (`:8990`): `/chat` (workbench), `/accounts` (keys & usage), `/admin` (cluster console), `/docs` (live handbook).
+Built-in web surfaces served by `zako-fe` (`:8990`): `/chat` (workbench), `/account` (keys & usage), `/admin` (cluster console), `/docs` (live handbook).
 
 ## Documentation
 

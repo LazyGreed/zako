@@ -19,8 +19,8 @@ journalctl --user -u zako-worker.service -n 100 --no-pager
 
 ## Access Control & Keys
 
-- **Roles**: `user` (`/chat`, `/accounts`, user `/docs`), `admin` (models, keys, users, serving/API `/docs`), `super_admin` (workers, cluster operations, policies, audit log, operations `/docs`).
-- **API Keys**: Created and revoked in `/accounts` (self-service) or `/admin` (cluster-wide). Keys support per-key rate limits and token quotas.
+- **Roles**: `user` (`/chat`, `/account`, user `/docs`), `admin` (models, keys, users, serving/API `/docs`), `super_admin` (workers, cluster operations, policies, audit log, operations `/docs`).
+- **API Keys**: Created and revoked in `/account` (self-service) or `/admin` (cluster-wide). Keys support per-key rate limits and token quotas.
 - **Worker Auth**: Workers bind to private/overlay interfaces and require `x-zako-worker-secret` on every gateway request.
 
 ## Health, Quotas, and Rollback
