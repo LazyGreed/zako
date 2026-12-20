@@ -53,6 +53,69 @@ document.addEventListener("DOMContentLoaded", () => {
     return el;
   }
   const MERMAID_CDN = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js";
+  const KATEX_JS_CDN = "https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.js";
+  const KATEX_CSS_CDN = "https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.css";
+  let katexLoader = null;
+  function ensureKatexStylesheet() {
+    if (document.querySelector('link[data-katex-css="1"]')) return;
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = KATEX_CSS_CDN;
+    link.crossOrigin = "anonymous";
+    link.dataset.katexCss = "1";
+    document.head.appendChild(link);
+  }
+  function renderMathElement(el) {
+    if (!window.katex || typeof window.katex.render !== "function") return false;
+    const tex = el.dataset.tex || "";
+    const displayMode = el.dataset.display === "1";
+    try {
+      window.katex.render(tex, el, { displayMode, throwOnError: false, strict: false, trust: false });
+      el.classList.remove("math-pending");
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+  function flushPendingMath() {
+    document.querySelectorAll(".math-pending").forEach(el => renderMathElement(el));
+  }
+  function loadKatex() {
+    if (window.katex && typeof window.katex.render === "function") {
+      return Promise.resolve(window.katex);
+    }
+    if (katexLoader) return katexLoader;
+    ensureKatexStylesheet();
+    katexLoader = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = KATEX_JS_CDN;
+      script.async = true;
+      script.crossOrigin = "anonymous";
+      script.onload = () => {
+        if (window.katex && typeof window.katex.render === "function") {
+          flushPendingMath();
+          resolve(window.katex);
+        } else {
+          katexLoader = null;
+          reject(new Error("KaTeX unavailable"));
+        }
+      };
+      script.onerror = () => { katexLoader = null; reject(new Error("Offline or CDN blocked")); };
+      document.head.appendChild(script);
+    });
+    return katexLoader;
+  }
+  function createMathNode(tex, displayMode) {
+    const el = create(displayMode ? "div" : "span", displayMode ? "math-block" : "math-inline");
+    el.dataset.tex = tex;
+    el.dataset.display = displayMode ? "1" : "0";
+    if (!renderMathElement(el)) {
+      el.classList.add("math-pending");
+      el.textContent = displayMode ? ("$$" + tex + "$$") : ("$" + tex + "$");
+      loadKatex().then(flushPendingMath).catch(() => {});
+    }
+    return el;
+  }
   let mermaidLoader = null;
   let mermaidRenderSeq = 0;
 
@@ -662,12 +725,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Deliberately render a small Markdown subset with DOM text nodes, never model-supplied HTML.
   function inline(parent, value) {
-    const re = /(\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/g;
+    const re = /(\x60[^\x60\n]+\x60|\$\$[^$\n]+?\$\$|\\\((?:\\.|[^\\\n])+?\\\)|\\\[(?:\\.|[^\\\n])+?\\\]|(?<![\\$])\$(?!\s)(?:\\.|[^$\\\n])+?(?<!\s)\$(?!\d)|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/g;
     let cursor = 0;
     for (const match of value.matchAll(re)) {
       parent.append(document.createTextNode(value.slice(cursor, match.index)));
       const part = match[0];
       if (part.startsWith("\x60")) parent.append(create("code", "", part.slice(1, -1)));
+      else if (part.startsWith("$$") && part.endsWith("$$")) parent.append(createMathNode(part.slice(2, -2).trim(), true));
+      else if (part.startsWith("\\(") && part.endsWith("\\)")) parent.append(createMathNode(part.slice(2, -2).trim(), false));
+      else if (part.startsWith("\\[") && part.endsWith("\\]")) parent.append(createMathNode(part.slice(2, -2).trim(), true));
+      else if (part.startsWith("$") && part.endsWith("$")) parent.append(createMathNode(part.slice(1, -1).trim(), false));
       else if (part.startsWith("**")) parent.append(create("strong", "", part.slice(2, -2)));
       else if (part.startsWith("*")) parent.append(create("em", "", part.slice(1, -1)));
       else {
@@ -786,6 +853,32 @@ document.addEventListener("DOMContentLoaded", () => {
         target.append(wrapper);
         continue;
       }
+      const singleDollarBlock = /^\s*\$\$(.+?)\$\$\s*$/.exec(line);
+      if (singleDollarBlock) {
+        target.append(createMathNode(singleDollarBlock[1].trim(), true));
+        i++; continue;
+      }
+      if (/^\s*\$\$\s*$/.test(line)) {
+        const block = [];
+        i++;
+        while (i < lines.length && !/^\s*\$\$\s*$/.test(lines[i])) block.push(lines[i++]);
+        if (i < lines.length) i++;
+        target.append(createMathNode(block.join("\n").trim(), true));
+        continue;
+      }
+      const singleBracketBlock = /^\s*\\\[(.+?)\\\]\s*$/.exec(line);
+      if (singleBracketBlock) {
+        target.append(createMathNode(singleBracketBlock[1].trim(), true));
+        i++; continue;
+      }
+      if (/^\s*\\\[\s*$/.test(line)) {
+        const block = [];
+        i++;
+        while (i < lines.length && !/^\s*\\\]\s*$/.test(lines[i])) block.push(lines[i++]);
+        if (i < lines.length) i++;
+        target.append(createMathNode(block.join("\n").trim(), true));
+        continue;
+      }
       if (isTableStart(lines, i)) {
         const headers = splitTableRow(lines[i]);
         const aligns = tableAlignments(lines[i + 1]);
@@ -841,7 +934,7 @@ document.addEventListener("DOMContentLoaded", () => {
             while (
               i < lines.length &&
               lines[i].trim() &&
-              !/^(?:\s*`{3}|#{1,6}\s|\s*[-*+]\s|\s*\d+\.\s|>)/.test(lines[i]) &&
+              !/^(?:\s*`{3}|\s*\$\$|\s*\\\[|#{1,6}\s|\s*[-*+]\s|\s*\d+\.\s|>)/.test(lines[i]) &&
               !isTableStart(lines, i)
             ) {
               li.append(create("br"));
@@ -873,7 +966,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const p = create("p");
       inline(p, line); i++;
       while (i < lines.length && lines[i].trim() &&
-             !/^(?:\s*\x60{3}|#{1,6}\s|\s*[-*+]\s|\s*\d+\.\s|>)/.test(lines[i]) &&
+             !/^(?:\s*\x60{3}|\s*\$\$|\s*\\\[|#{1,6}\s|\s*[-*+]\s|\s*\d+\.\s|>)/.test(lines[i]) &&
              !isTableStart(lines, i)) {
         p.append(create("br")); inline(p, lines[i++]);
       }
