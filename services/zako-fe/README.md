@@ -26,9 +26,10 @@ CLI flags override environment variables.
 | `--worker-secret SEC` | `ZAKO_WORKER_SECRET` | *(none)* | Shared secret for `X-Zako-Worker-Secret` gateway-to-worker auth. |
 | `--web-dir DIR` | `ZAKO_WEB_DIR` | *(none)* | Directory containing static web UI assets (`/chat`, `/admin`, `/account`, `/docs`). |
 | `--probe-interval-secs N` | `ZAKO_PROBE_INTERVAL_SECS` | `15` | Cluster worker health probe cadence in seconds (`0` disables). |
+| `--usage-flush-interval-secs N` | `ZAKO_FE_USAGE_FLUSH_INTERVAL_SECS` | `5` | Batched usage flush interval in seconds in gateway mode (must be `> 0`). |
 | `--trust-proxy` | `ZAKO_FE_TRUST_PROXY` | `false` | Trust reverse-proxy forwarding headers (also accepts `ZAKO_TRUST_PROXY`). Enable when running behind Tailscale Serve/Funnel or another trusted proxy. |
 | `--drain-timeout-secs N` | `ZAKO_FE_DRAIN_TIMEOUT_SECS` | `120` | Graceful shutdown drain timeout in seconds (alias `--drain-timeout`, also accepts `ZAKO_DRAIN_TIMEOUT_SECS`). |
-| *(env only)* | `ZAKO_FE_UPSTREAM_TIMEOUT_SECS` | `120` | Per-request upstream worker timeout in seconds. |
+| `--upstream-timeout-secs N` | `ZAKO_FE_UPSTREAM_TIMEOUT_SECS` | `120` | Per-request upstream worker timeout in seconds (must be `> 0`). |
 
 ## Routes
 
@@ -36,7 +37,7 @@ CLI flags override environment variables.
 - `GET /ready` — Readiness probe (`200` when not draining and `>= 1` healthy worker, else `503`).
 - `GET /health`, `GET /v1/health` — Gateway cluster health snapshot (unauthenticated callers receive a redacted summary when auth is configured).
 - `GET /healthz` — JSON status, `pd_threshold_tokens`, and per-worker pool snapshots (when auth is configured, unauthenticated callers receive only `{status, draining, healthy_nodes, total_nodes}`; pass `X-Zako-Worker-Secret` or valid credentials for full details).
-- `GET /metrics` — Prometheus text metrics (`zako_fe_cluster_*`, `zako_fe_node_*`, `zako_fe_worker_in_flight`, `zako_fe_worker_requests_total`, `zako_fe_sse_chunks_total`, `zako_fe_bytes_streamed_total`). Returns `401` when auth is configured unless authorized with `X-Zako-Worker-Secret` or valid credentials. Note: latency histograms are exposed on `zako-worker` `/metrics`, not `zako-fe`.
+- `GET /metrics` — Prometheus text metrics (`zako_fe_cluster_*`, `zako_fe_node_*`, `zako_fe_worker_in_flight`, `zako_fe_worker_requests_total`, `zako_fe_sse_chunks_total`, `zako_fe_bytes_streamed_total`, plus upstream latency histograms `zako_fe_upstream_request_duration_seconds` and `zako_fe_upstream_ttft_seconds`). Returns `401` when auth is configured unless authorized with `X-Zako-Worker-Secret` or valid credentials.
 - `GET /v1/models` — Lists available models (account-filtered in gateway mode, proxied in proxy mode).
 - `POST /v1/chat/completions`, `POST /v1/completions` — Proxied with zero-copy SSE pass-through and `x-zako-worker` / `x-zako-pd-route` response headers.
 - `POST /v1/messages`, `POST /v1/responses`, `POST /v1beta/models/*` — Anthropic Messages, OpenAI Responses, and Gemini compatibility endpoints (SSE streaming supported).

@@ -27,7 +27,7 @@ description: "OpenAI-compatible /v1 inference endpoints, SSE streaming, tool cal
 | `GET` | `/live` | Liveness probe (`200 {"status":"alive"}`) |
 | `GET` | `/ready` | Readiness probe (`200` when not draining and `>= 1` healthy worker, else `503`) |
 | `GET` | `/health`, `/v1/health`, `/healthz` | Cluster health & worker residency (redacted summary when unauthenticated and auth is configured) |
-| `GET` | `/metrics` | Prometheus metrics: gateway exports cluster/node gauges & proxy counters (`zako_fe_*`, no latency histograms); worker exports `zako_worker_*` plus OTel GenAI latency histograms (`gen_ai_server_time_to_first_token_seconds`, `gen_ai_server_time_per_output_token_seconds`, `gen_ai_server_request_duration_seconds`) |
+| `GET` | `/metrics` | Prometheus metrics: gateway exports cluster/node gauges, proxy counters, and upstream latency histograms (`zako_fe_*`, including `zako_fe_upstream_request_duration_seconds` and `zako_fe_upstream_ttft_seconds`); worker exports `zako_worker_*` plus OTel GenAI latency histograms (`gen_ai_server_time_to_first_token_seconds`, `gen_ai_server_time_per_output_token_seconds`, `gen_ai_server_request_duration_seconds`) |
 
 ## `POST /v1/chat/completions`
 

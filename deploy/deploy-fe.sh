@@ -46,8 +46,10 @@ if ! command -v sha256sum >/dev/null 2>&1; then
   exit 2
 fi
 
+EXPECTED_SHA256="${EXPECTED_SHA256,,}"
+
 actual_sha="$(sha256sum "$BINARY" | awk '{print $1}')"
-if [ "$actual_sha" != "$EXPECTED_SHA256" ]; then
+if [ "${actual_sha,,}" != "$EXPECTED_SHA256" ]; then
   echo "deploy-fe: SHA-256 mismatch: expected $EXPECTED_SHA256, got $actual_sha" >&2
   exit 1
 fi
@@ -141,7 +143,7 @@ rel_dir="$RELEASES/$REVISION"
 if [ -e "$rel_dir" ]; then
   existing_expected="$(awk '$2 == "zako-fe" || $2 == "./zako-fe" { print $1; exit }' "$rel_dir/SHA256SUMS" 2>/dev/null || true)"
   existing_actual="$(sha256sum "$rel_dir/zako-fe" 2>/dev/null | awk '{print $1}' || true)"
-  if [ "$existing_expected" != "$EXPECTED_SHA256" ] || [ "$existing_actual" != "$EXPECTED_SHA256" ]; then
+  if [ "${existing_expected,,}" != "$EXPECTED_SHA256" ] || [ "${existing_actual,,}" != "$EXPECTED_SHA256" ]; then
     echo "deploy-fe: release $REVISION already exists with a different digest" >&2
     exit 1
   fi
