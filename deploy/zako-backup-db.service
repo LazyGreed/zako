@@ -4,11 +4,17 @@ Description=Zako SQLite access.db Online Backup (VACUUM INTO + Integrity Check)
 [Service]
 Type=oneshot
 UMask=0077
-WorkingDirectory=%h/gemini-workspace/zako
+WorkingDirectory=%h/zako
 Environment=ZAKO_ACCESS_DB=%h/.config/zako/access.db
 Environment=ZAKO_BACKUP_DIR=%h/.local/share/zako-backups
 Environment=ZAKO_BACKUP_RETENTION_DAYS=14
-ExecStart=%h/gemini-workspace/zako/deploy/zako-backup-db.sh
+ExecStart=%h/zako/deploy/zako-backup-db.sh
 NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=%h/.config/zako %h/.local/share/zako-backups
 RestrictSUIDSGID=yes
 LockPersonality=yes

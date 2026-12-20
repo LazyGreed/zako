@@ -1431,12 +1431,87 @@ async fn handle_chat_completions(
         }
     }
 
-    let prompt_messages = prune_historical_reasoning(&mm.messages, req.preserve_thinking);
+    let mut prompt_messages = prune_historical_reasoning(&mm.messages, req.preserve_thinking);
+    // Resolve OpenAI `tool_choice` ("none" | "auto" | "required" | {"type":"function","function":{"name":...}})
+    let mut effective_tools: Option<Vec<serde_json::Value>> = req.tools.clone();
+    let mut forced_tool_hint: Option<String> = None;
+    if let Some(tc) = req.tool_choice.as_ref() {
+        if let Some(s) = tc.as_str() {
+            match s {
+                "none" => {
+                    effective_tools = None;
+                }
+                "auto" => {}
+                "required" => {
+                    if effective_tools.as_ref().is_none_or(|t| t.is_empty()) {
+                        lease.release().await;
+                        state.failed_requests.fetch_add(1, Ordering::Relaxed);
+                        return Err(WorkerError::BadRequest(
+                            "tool_choice=\"required\" requires non-empty tools".into(),
+                        ));
+                    }
+                    forced_tool_hint = Some("You MUST call one of the provided tools in this response.".into());
+                }
+                other => {
+                    lease.release().await;
+                    state.failed_requests.fetch_add(1, Ordering::Relaxed);
+                    return Err(WorkerError::BadRequest(format!(
+                        "unsupported tool_choice value: {other}"
+                    )));
+                }
+            }
+        } else if let Some(obj) = tc.as_object() {
+            let fn_name = obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| obj.get("name").and_then(serde_json::Value::as_str));
+            if let Some(name) = fn_name {
+                let filtered: Vec<serde_json::Value> = effective_tools
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| {
+                        t.get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(serde_json::Value::as_str)
+                            .or_else(|| t.get("name").and_then(serde_json::Value::as_str))
+                            == Some(name)
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    lease.release().await;
+                    state.failed_requests.fetch_add(1, Ordering::Relaxed);
+                    return Err(WorkerError::BadRequest(format!(
+                        "tool_choice references unknown function `{name}`"
+                    )));
+                }
+                effective_tools = Some(filtered);
+                forced_tool_hint = Some(format!(
+                    "You MUST call the `{name}` tool in this response."
+                ));
+            }
+        }
+    }
+    if let Some(hint) = forced_tool_hint {
+        if let Some(first_sys) = prompt_messages.iter_mut().find(|m| m.role == "system") {
+            let cur = first_sys.content_text();
+            first_sys.content = serde_json::Value::String(if cur.is_empty() { hint } else { format!("{cur}\n\n{hint}") });
+        } else {
+            prompt_messages.insert(0, ChatMessage {
+                role: "system".to_string(),
+                content: serde_json::Value::String(hint),
+                name: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                tool_calls: None,
+            });
+        }
+    }
     let (mut prompt_ids, starts_in_think) = match crate::tokenizer::encode_chat_prompt_safe(
         &tok,
         &canonical,
         &prompt_messages,
-        req.tools.as_deref(),
+        effective_tools.as_deref(),
         eff_reasoning_effort,
         eff_enable_thinking,
         true,
@@ -1491,7 +1566,7 @@ async fn handle_chat_completions(
     };
     let sampling = resolve_sampling_for_mode(&entry, &req, thinking_enabled);
     let stop_ids = resolve_stop_ids(&tok, req.stop.as_ref());
-    let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+    let has_tools = effective_tools.as_ref().is_some_and(|t| !t.is_empty());
     let thinking_budget_tokens = req
         .thinking
         .as_ref()
@@ -1579,7 +1654,7 @@ async fn handle_chat_completions(
         let req_id_cl = req_id_str.clone();
         let vis_guard = mm.vis_handle;
         let aud_guard = mm.aud_handle;
-        let tools_for_parser = req.tools.clone();
+        let tools_for_parser = effective_tools.clone();
 
         tokio::spawn(async move {
             let _vis_guard = vis_guard;
@@ -1961,7 +2036,7 @@ async fn handle_chat_completions(
 
     let raw_text = tok.decode(&all_tokens, false).unwrap_or_default();
     let mut parser =
-        ReasoningToolParser::new(starts_in_think, has_tools).with_tool_schemas(req.tools.as_deref());
+        ReasoningToolParser::new(starts_in_think, has_tools).with_tool_schemas(effective_tools.as_deref());
     let mut parsed = parser.push(&raw_text);
     let tail = parser.finish();
     parsed.reasoning.push_str(&tail.reasoning);
@@ -2837,7 +2912,7 @@ mod finish_reason_tests {
 
     #[test]
     fn finish_reason_reports_length_on_max_seq_truncation() {
-        // Exact FTC truncation case: prompt=18270 + comp=9106 == max_seq=27376 (< max_tokens=32768)
+        // Exact truncation case: prompt=18270 + comp=9106 == max_seq=27376 (< max_tokens=32768)
         assert_eq!(compute_finish_reason(false, 18_270, 9_106, 32_768, 27_376), "length");
         assert_eq!(compute_finish_reason(false, 17_769, 9_607, 32_768, 27_376), "length");
         // Explicit max_tokens hit

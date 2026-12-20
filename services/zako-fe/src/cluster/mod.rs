@@ -1163,20 +1163,18 @@ impl ClusterState {
             if serial {
                 return None;
             }
-            // Fallback can relax health and model checks, but must respect operator controls.
+            // Fallback can relax routing-group preferences, but must never bypass health, readiness, or model support.
             let mut fallback: Vec<&ClusterNode> = inner
                 .nodes
                 .values()
-                .filter(|n| !n.base_url.is_empty() && n.role != "prefill")
+                .filter(|n| n.consecutive_failures < 2 && !n.base_url.is_empty() && n.role != "prefill")
                 .filter(|n| n.allows_dispatch(inner.serial.count(&n.base_url)))
                 .filter(|n| !exclude.iter().any(|e| e == &n.name))
+                .filter(|n| model_str.is_empty() || n.supports_model(model_str))
                 .filter(|n| !require_vision || model_str.is_empty() || n.model_supports_vision(model_str))
                 .filter(|n| !require_audio || model_str.is_empty() || n.model_supports_audio(model_str))
                 .filter(|n| ordinary_target(n))
                 .collect();
-            if !model_str.is_empty() && fallback.iter().any(|n| n.supports_model(model_str)) {
-                fallback.retain(|n| n.supports_model(model_str));
-            }
             filter_by_context(&mut fallback);
             if fallback.iter().any(|n| free_slots(n) > 0) {
                 fallback.retain(|n| free_slots(n) > 0);
@@ -1932,7 +1930,7 @@ mod tests {
         let cluster = ClusterState::new(&[], &[]);
         {
             let mut inner = cluster.inner.write().unwrap();
-            let mut ftc = ClusterNode::from_url("ftc".into(), "http://100.100.27.42:8989".into(), "worker");
+            let mut ftc = ClusterNode::from_url("node-a".into(), "http://192.0.2.11:8989".into(), "worker");
             ftc.ready = true;
             ftc.healthy = true;
             ftc.models = vec![model.into()];
@@ -1940,7 +1938,7 @@ mod tests {
                 model.into(),
                 serde_json::json!({"max_seq": 27376, "supports_vision": false}),
             );
-            let mut dgx = ClusterNode::from_url("dgx".into(), "http://100.82.161.87:8989".into(), "worker");
+            let mut dgx = ClusterNode::from_url("node-b".into(), "http://192.0.2.12:8989".into(), "worker");
             dgx.ready = true;
             dgx.healthy = true;
             dgx.models = vec![model.into()];
@@ -1948,19 +1946,19 @@ mod tests {
                 model.into(),
                 serde_json::json!({"max_seq": 262144, "supports_vision": true}),
             );
-            inner.nodes.insert("ftc".into(), ftc);
-            inner.nodes.insert("dgx".into(), dgx);
+            inner.nodes.insert("node-a".into(), ftc);
+            inner.nodes.insert("node-b".into(), dgx);
         }
         let chosen = cluster
             .select_node_for_request(Some(model), None, &[], 0, true)
             .expect("vision-capable node must be selected");
-        assert_eq!(chosen.name, "dgx");
+        assert_eq!(chosen.name, "node-b");
 
-        // Excluding dgx must return None rather than routing vision to text-only ftc
+        // Excluding node-b must return None rather than routing vision to text-only node-a
         let none = cluster.select_node_for_request(
             Some(model),
             None,
-            &["dgx".to_string()],
+            &["node-b".to_string()],
             0,
             true,
         );

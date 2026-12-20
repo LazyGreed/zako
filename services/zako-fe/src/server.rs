@@ -25,7 +25,7 @@ use crate::cluster::ClusterState;
 use crate::config::FeConfig;
 use crate::proxy::{
     handle_audio_transcription, handle_cluster_deregister, handle_cluster_drain,
-    handle_cluster_heartbeat, handle_cluster_radix_delta, handle_inference, handle_list_models,
+    handle_cluster_heartbeat, handle_inference, handle_list_models,
 };
 use crate::router::{estimate_prompt_tokens_from_json, WorkerPool, WorkerSnapshot};
 use crate::sse::SsePassThroughBody;
@@ -230,14 +230,14 @@ where
             if err.downcast_ref::<LengthLimitError>().is_some() {
                 return Ok(Err(json_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    "{\"error\":{\"message\":\"request body exceeds max_body_bytes\"}}".into(),
+                    "{\"error\":{\"message\":\"request body exceeds max_body_bytes\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"request_too_large\"}}".into(),
                 )));
             }
             match err.downcast::<hyper::Error>() {
                 Ok(hyper_err) => Err(*hyper_err),
                 Err(_) => Ok(Err(json_response(
                     StatusCode::BAD_REQUEST,
-                    "{\"error\":{\"message\":\"failed to read request body\"}}".into(),
+                    "{\"error\":{\"message\":\"failed to read request body\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"invalid_body\"}}".into(),
                 ))),
             }
         }
@@ -311,7 +311,7 @@ async fn handle_request(
         if auth_configured && !ops_authorized(&req, &state) {
             return Ok(json_response(
                 StatusCode::UNAUTHORIZED,
-                r#"{"error":{"message":"unauthorized","type":"auth_error"}}"#.to_string(),
+                r#"{"error":{"message":"unauthorized","type":"auth_error","param":null,"code":"unauthorized"}}"#.to_string(),
             ));
         }
         let mut out = String::new();
@@ -429,18 +429,21 @@ async fn handle_request(
         if method == Method::POST && path == "/internal/cluster/deregister" {
             return Ok(handle_cluster_deregister(state, &orig_headers, body_bytes).await);
         }
-        if method == Method::POST && path == "/internal/cluster/radix_delta" {
-            return Ok(handle_cluster_radix_delta(state, &orig_headers).await);
-        }
+        let add_cors = |mut resp: Response<RespBody>| -> Response<RespBody> {
+            resp.headers_mut()
+                .entry("access-control-allow-origin")
+                .or_insert(hyper::header::HeaderValue::from_static("*"));
+            resp
+        };
 
         if method == Method::GET && (path == "/v1/models" || path == "/models") {
-            return Ok(handle_list_models(state, &orig_headers));
+            return Ok(add_cors(handle_list_models(state, &orig_headers)));
         }
 
         if method == Method::POST
             && (path == "/v1/audio/transcriptions" || path == "/audio/transcriptions")
         {
-            return Ok(handle_audio_transcription(state, orig_headers, body_bytes).await);
+            return Ok(add_cors(handle_audio_transcription(state, orig_headers, body_bytes).await));
         }
 
         if method == Method::POST
@@ -449,10 +452,10 @@ async fn handle_request(
                 "/v1/chat/completions" | "/v1/completions" | "/v1/messages" | "/v1/responses"
             ) || path.starts_with("/v1beta/models/"))
         {
-            return Ok(
+            return Ok(add_cors(
                 handle_inference(state, method, &path, &path_and_query, orig_headers, body_bytes)
                     .await,
-            );
+            ));
         }
 
         if method == Method::POST && path.starts_with("/admin/api/cluster/nodes/")
@@ -469,7 +472,7 @@ async fn handle_request(
 
         return Ok(json_response(
             StatusCode::NOT_FOUND,
-            "{\"error\":{\"message\":\"not found\"}}".into(),
+            "{\"error\":{\"message\":\"not found\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"not_found\"}}".into(),
         ));
     }
 
@@ -477,7 +480,7 @@ async fn handle_request(
     if !is_cors_preflight && !check_auth(&req, &state.config.api_key) {
         return Ok(json_response(
             StatusCode::UNAUTHORIZED,
-            "{\"error\":{\"message\":\"invalid bearer token\"}}".into(),
+            "{\"error\":{\"message\":\"invalid bearer token\",\"type\":\"auth_error\",\"param\":null,\"code\":\"invalid_api_key\"}}".into(),
         ));
     }
 
@@ -600,7 +603,7 @@ async fn handle_request(
 
     Ok(json_response(
         StatusCode::BAD_GATEWAY,
-        serde_json::json!({"error": {"message": format!("all upstream workers failed: {last_err}")}}).to_string(),
+        serde_json::json!({"error": {"message": format!("all upstream workers failed: {last_err}"), "type": "server_error", "param": null, "code": "upstream_unavailable"}}).to_string(),
     ))
 }
 

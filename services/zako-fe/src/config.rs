@@ -19,6 +19,7 @@ pub struct FeConfig {
     pub usage_flush_interval_secs: u64,
     pub trust_proxy: bool,
     pub drain_timeout_secs: u64,
+    pub upstream_timeout_secs: u64,
 }
 
 impl Default for FeConfig {
@@ -39,6 +40,7 @@ impl Default for FeConfig {
             usage_flush_interval_secs: 5,
             trust_proxy: false,
             drain_timeout_secs: 120,
+            upstream_timeout_secs: 120,
         }
     }
 }
@@ -55,6 +57,13 @@ impl FeConfig {
         }
         if let Ok(v) = std::env::var("ZAKO_FE_PREFILL_WORKERS") {
             cfg.prefill_workers = parse_csv_urls(&v);
+        }
+        if let Ok(v) = std::env::var("ZAKO_FE_UPSTREAM_TIMEOUT_SECS") {
+            if let Ok(parsed) = v.trim().parse::<u64>() {
+                if parsed > 0 {
+                    cfg.upstream_timeout_secs = parsed;
+                }
+            }
         }
         if let Ok(v) = std::env::var("ZAKO_FE_PD_THRESHOLD_TOKENS") {
             cfg.pd_threshold_tokens = v

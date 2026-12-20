@@ -20,7 +20,7 @@ Wants=network-online.target
 UMask=0077
 Type=notify
 WatchdogSec=30
-WorkingDirectory=%h/gemini-workspace/zako
+WorkingDirectory=%h/zako
 
 # Default gateway & frontend parameters (override in ~/.config/zako/fe.env)
 Environment=ZAKO_FE_DEPLOY_ROOT=%h/.local/share/zako-fe
@@ -29,7 +29,7 @@ Environment=TMPDIR=/dev/shm
 Environment=ZAKO_FE_LISTEN=0.0.0.0:8990
 Environment=ZAKO_FE_WORKERS=http://127.0.0.1:8989
 Environment=ZAKO_ACCESS_DB=%h/.config/zako/access.db
-Environment=ZAKO_WEB_DIR=%h/gemini-workspace/zako/engines/zako/tools/zako_serving/web
+Environment=ZAKO_WEB_DIR=%h/zako/engines/zako/tools/zako_serving/web
 Environment=ZAKO_PROBE_INTERVAL_SECS=10
 Environment=ZAKO_FE_EXTRA_ARGS=
 EnvironmentFile=-%h/.config/zako/fe.env
@@ -37,6 +37,12 @@ EnvironmentFile=-%h/.config/zako/fe.env
 ExecStart=/bin/sh -c 'bin="${ZAKO_FE_DEPLOY_ROOT}/current/zako-fe"; [ -x "$bin" ] || bin="$PWD/services/target/release/zako-fe"; pd_args=""; if [ -n "${ZAKO_FE_PREFILL_WORKERS:-}" ]; then pd_args="--prefill-workers ${ZAKO_FE_PREFILL_WORKERS} --pd-threshold-tokens ${ZAKO_FE_PD_THRESHOLD_TOKENS:-16384}"; fi; exec "$bin" --listen "${ZAKO_FE_LISTEN}" --workers "${ZAKO_FE_WORKERS}" ${pd_args} ${ZAKO_FE_EXTRA_ARGS}'
 
 NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=%h/.config/zako %h/.local/share/zako-fe %h/.local/state/zako /dev/shm
 RestrictSUIDSGID=yes
 LockPersonality=yes
 Restart=on-failure

@@ -800,11 +800,8 @@ impl EngineHandle {
                             .await;
                             match cancel_res {
                                 Ok(Ok(())) => {
-                                    if inner.conn_slots == 1 {
-                                        inner.mark_dead_with_error(
-                                            "slow consumer overflow forced connection reset".into(),
-                                        );
-                                    }
+                                    // Cancel frame delivered cleanly; let engine finish draining this req_id without killing the process.
+                                    eprintln!("[engine] slow consumer overflow for req_id={req_id}; cancel sent cleanly");
                                 }
                                 Ok(Err(e)) => inner.mark_dead_with_error(e.to_string()),
                                 Err(_) => inner.mark_dead_with_error(
@@ -919,12 +916,9 @@ impl EngineHandle {
                     inner.mark_dead_with_error(msg);
                 }
                 Err(_elapsed) => {
-                    // Timeout on a multiplexed UDS connection drops only this req_id;
-                    // late frames are ignored via next_req_id monotonicity.
+                    // Timeout drops only this req_id; late frames are ignored via next_req_id monotonicity.
                     inner.remove_pending(req_id);
-                    if inner.conn_slots == 1 {
-                        inner.mark_dead_with_error("cancel drain timed out".to_string());
-                    }
+                    eprintln!("[engine] cancel drain timed out for req_id={req_id}; dropped pending entry without killing engine");
                 }
             }
         });

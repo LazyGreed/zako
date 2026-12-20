@@ -252,25 +252,6 @@ pub async fn handle_cluster_deregister(
     )
 }
 
-/// Handle `POST /internal/cluster/radix_delta`.
-pub async fn handle_cluster_radix_delta(
-    state: Arc<FeState>,
-    headers: &HeaderMap,
-) -> Response<RespBody> {
-    if let Some(auth) = &state.auth {
-        let provided = headers
-            .get("x-zako-worker-secret")
-            .and_then(|v| v.to_str().ok());
-        if !auth.verify_worker_header(provided) {
-            return json_response(
-                StatusCode::UNAUTHORIZED,
-                json!({"error": {"message": "invalid worker secret"}}).to_string(),
-            );
-        }
-    }
-    json_response(StatusCode::OK, json!({"status": "ok"}).to_string())
-}
-
 /// Normalize a model metadata object so `/v1/models` always exposes complete,
 /// consistent capability fields matching Python `model_discovery.public_model` + `chat_ui.js`.
 fn normalize_public_model(
@@ -583,8 +564,13 @@ pub async fn handle_inference(
         if !model_ref.is_empty() && !is_model_allowed(c, model_ref) {
             return json_response(
                 StatusCode::FORBIDDEN,
-                json!({"error": {"message": format!("model '{model_ref}' not allowed for this key")}})
-                    .to_string(),
+                json!({"error": {
+                    "message": format!("model '{model_ref}' not allowed for this key"),
+                    "type": "permission_error",
+                    "param": "model",
+                    "code": "model_not_allowed"
+                }})
+                .to_string(),
             );
         }
         let canonical = state.cluster.serial_model(model_ref);
@@ -596,11 +582,32 @@ pub async fn handle_inference(
             Err(decision) => {
                 let status = StatusCode::from_u16(decision.status_code)
                     .unwrap_or(StatusCode::TOO_MANY_REQUESTS);
-                return json_response(
+                let err_type = if status == StatusCode::TOO_MANY_REQUESTS {
+                    "rate_limit_error"
+                } else {
+                    "policy_error"
+                };
+                let err_code = if status == StatusCode::TOO_MANY_REQUESTS {
+                    "rate_limit_exceeded"
+                } else {
+                    "policy_denied"
+                };
+                let mut resp = json_response(
                     status,
-                    json!({"error": {"message": decision.message, "type": "policy_error"}})
-                        .to_string(),
+                    json!({"error": {
+                        "message": decision.message,
+                        "type": err_type,
+                        "param": null,
+                        "code": err_code
+                    }})
+                    .to_string(),
                 );
+                if let Some(secs) = decision.retry_after_s.filter(|&s| s > 0) {
+                    if let Ok(hv) = hyper::header::HeaderValue::from_str(&secs.to_string()) {
+                        resp.headers_mut().insert("retry-after", hv);
+                    }
+                }
+                return resp;
             }
         }
     }
@@ -666,11 +673,7 @@ pub async fn handle_inference(
             }
         };
 
-        let upstream_header_timeout = std::env::var("ZAKO_FE_UPSTREAM_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(120);
+        let upstream_header_timeout = state.config.upstream_timeout_secs;
         let upstream_res = match tokio::time::timeout(
             std::time::Duration::from_secs(upstream_header_timeout),
             state.client.request(upstream_req),
@@ -679,11 +682,12 @@ pub async fn handle_inference(
         {
             Ok(r) => r,
             Err(_) => {
-                // Pre-first-byte timeout: safe to fail fast and retry next eligible peer.
+                // Pre-first-byte timeout: record failure for circuit breaker and retry next eligible peer.
                 last_err = format!(
                     "upstream {} timed out waiting for response headers after {}s",
                     node.name, upstream_header_timeout
                 );
+                state.cluster.record_probe_err(&node, last_err.clone(), unix_now_f64());
                 continue;
             }
         };
@@ -720,6 +724,7 @@ pub async fn handle_inference(
                     ) && attempt + 1 < max_attempts
                     {
                         last_err = format!("upstream {} returned {}", node.name, status.as_u16());
+                        state.cluster.record_probe_err(&node, last_err.clone(), unix_now_f64());
                         continue;
                     }
                     if let (Some(buf), Some(c)) = (&state.usage_buffer, &ctx) {

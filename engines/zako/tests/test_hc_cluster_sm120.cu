@@ -1,7 +1,7 @@
 // Standalone sm_120a / sm_121a parity & latency benchmark for 2-CTA Cluster Split-K
 // Hyper-Connections DSMEM kernel vs global d_hc_part4 split-K reference.
 //
-// Build on FTC (sm_120a):
+// Build on Blackwell sm_120a:
 //   nvcc -O3 -std=c++17 -arch=sm_120a --use_fast_math -diag-suppress 177 \
 //     -I engines/zako/csrc/core engines/zako/tests/test_hc_cluster_sm120.cu \
 //     -o /dev/shm/test_hc_cluster_sm120 && /dev/shm/test_hc_cluster_sm120

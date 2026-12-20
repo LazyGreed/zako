@@ -99,8 +99,12 @@ struct GlimmerLayerWeights {
 struct SamplingParams {
     float    temperature        = 0.0f;
     float    top_p              = 0.95f;
+    float    min_p              = 0.0f;
     int      top_k              = 64;
     float    repetition_penalty = 1.0f;
+    float    presence_penalty   = 0.0f;
+    float    frequency_penalty  = 0.0f;
+    int      think_budget       = 0;
     uint64_t seed               = 42ULL;
     int      max_new            = 256;
     std::vector<int32_t> stop_ids;
@@ -914,6 +918,7 @@ public:
         if (!d_vis_all || total_vis == 0) {
             int lim = std::min(n - 1, static_cast<int>(hist.size()));
             while (match < lim && hist[match] == prompt[match]) ++match;
+            if (static_cast<int>(hist.size()) > cfg.sliding_window) match = 0;
         }
         if (match > 0) {
             prefix_hit_ns = static_cast<uint64_t>(
@@ -953,11 +958,19 @@ public:
         std::vector<std::pair<float, int32_t>>& out_probs) const
     {
         out_probs.clear();
-        if (sp.repetition_penalty != 1.0f && !counts.empty()) {
+        if (!counts.empty() && (sp.repetition_penalty != 1.0f || sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f)) {
             for (const auto& kv : counts) {
                 if (kv.first >= 0 && kv.first < cfg.vocab_size) {
                     float& v = row[kv.first];
-                    v = (v > 0.0f) ? (v / sp.repetition_penalty) : (v * sp.repetition_penalty);
+                    if (sp.repetition_penalty != 1.0f) {
+                        v = (v > 0.0f) ? (v / sp.repetition_penalty) : (v * sp.repetition_penalty);
+                    }
+                    if (sp.presence_penalty != 0.0f) {
+                        v -= sp.presence_penalty;
+                    }
+                    if (sp.frequency_penalty != 0.0f) {
+                        v -= sp.frequency_penalty * static_cast<float>(kv.second);
+                    }
                 }
             }
         }
@@ -973,34 +986,68 @@ public:
         }
 
         float inv_t = 1.0f / sp.temperature;
-        int k = (sp.top_k > 0 && sp.top_k < cfg.vocab_size) ? sp.top_k : 64;
-        out_probs.reserve(k + 1);
-        float min_top = -1e30f;
-        for (int i = 0; i < cfg.vocab_size; ++i) {
-            float v = row[i] * inv_t;
-            if (static_cast<int>(out_probs.size()) < k) {
-                out_probs.push_back({v, i});
-                if (static_cast<int>(out_probs.size()) == k) {
-                    std::sort(out_probs.begin(), out_probs.end(),
-                              [](const auto& a, const auto& b){ return a.first > b.first; });
+        if (sp.top_k > 0 && sp.top_k < cfg.vocab_size) {
+            int k = sp.top_k;
+            out_probs.reserve(k + 1);
+            float min_top = -1e30f;
+            for (int i = 0; i < cfg.vocab_size; ++i) {
+                float v = row[i] * inv_t;
+                if (static_cast<int>(out_probs.size()) < k) {
+                    out_probs.push_back({v, i});
+                    if (static_cast<int>(out_probs.size()) == k) {
+                        std::sort(out_probs.begin(), out_probs.end(),
+                                  [](const auto& a, const auto& b){ return a.first > b.first; });
+                        min_top = out_probs.back().first;
+                    }
+                } else if (v > min_top) {
+                    out_probs.back() = {v, i};
+                    for (int j = k - 1; j > 0 && out_probs[j].first > out_probs[j - 1].first; --j) {
+                        std::swap(out_probs[j], out_probs[j - 1]);
+                    }
                     min_top = out_probs.back().first;
                 }
-            } else if (v > min_top) {
-                out_probs.back() = {v, i};
-                for (int j = k - 1; j > 0 && out_probs[j].first > out_probs[j - 1].first; --j) {
-                    std::swap(out_probs[j], out_probs[j - 1]);
-                }
-                min_top = out_probs.back().first;
             }
+            std::sort(out_probs.begin(), out_probs.end(),
+                      [](const auto& a, const auto& b){ return a.first > b.first; });
+        } else {
+            float max_v_raw = row[0] * inv_t;
+            for (int i = 1; i < cfg.vocab_size; ++i) {
+                float v = row[i] * inv_t;
+                if (v > max_v_raw) max_v_raw = v;
+            }
+            float floor_p = (sp.min_p > 1e-6f) ? sp.min_p : 1e-6f;
+            float thresh = max_v_raw + std::log(floor_p);
+            out_probs.reserve(256);
+            for (int i = 0; i < cfg.vocab_size; ++i) {
+                float v = row[i] * inv_t;
+                if (v >= thresh) out_probs.push_back({v, i});
+            }
+            if (out_probs.size() > 2048) {
+                std::nth_element(out_probs.begin(), out_probs.begin() + 2048, out_probs.end(),
+                                 [](const auto& a, const auto& b){ return a.first > b.first; });
+                out_probs.resize(2048);
+            }
+            std::sort(out_probs.begin(), out_probs.end(),
+                      [](const auto& a, const auto& b){ return a.first > b.first; });
         }
-        std::sort(out_probs.begin(), out_probs.end(),
-                  [](const auto& a, const auto& b){ return a.first > b.first; });
 
         float max_v = out_probs[0].first;
         float sum = 0.0f;
         for (auto& p : out_probs) {
             p.first = std::exp(p.first - max_v);
             sum += p.first;
+        }
+        if (sp.min_p > 0.0f && out_probs.size() > 1) {
+            float min_keep = sp.min_p * out_probs[0].first;
+            size_t keep_mp = 1;
+            while (keep_mp < out_probs.size() && out_probs[keep_mp].first >= min_keep) {
+                ++keep_mp;
+            }
+            if (keep_mp < out_probs.size()) {
+                out_probs.resize(keep_mp);
+                sum = 0.0f;
+                for (const auto& p : out_probs) sum += p.first;
+            }
         }
         float cum = 0.0f;
         size_t keep = out_probs.size();
@@ -1353,6 +1400,8 @@ public:
         float prefill_tps = 0.0f;
         uint64_t prefix_hit_ns = 0;
         bool dflash_primed = false;
+        bool in_think = true;
+        int  think_tokens = 0;
         std::chrono::steady_clock::time_point t_dec0;
     };
 
@@ -1478,7 +1527,7 @@ public:
             slot_used[as.slot_id] = false;
         };
 
-        while (!g_stop_requested.load() && (!reader_done.load() || !active.empty())) {
+        while ((!g_stop_requested.load() && !reader_done.load()) || (!active.empty() && !reader_done.load())) {
             // 1. Wait if idle
             if (active.empty()) {
                 std::unique_lock<std::mutex> lk(q_mu);
@@ -1517,8 +1566,18 @@ public:
                 }
             }
 
-            // 3. Admit arriving ADD requests while slots are free
-            while (static_cast<int>(active.size()) < max_slots) {
+            // 3. Admit arriving ADD requests while slots are free (reject queued adds during SIGTERM drain)
+            if (g_stop_requested.load()) {
+                std::deque<PendingAdd> rejected;
+                {
+                    std::lock_guard<std::mutex> lk(q_mu);
+                    rejected.swap(pending_adds);
+                }
+                for (const auto& pa : rejected) {
+                    safe_send_err(pa.req_id, 503, "engine_shutting_down");
+                }
+            }
+            while (!g_stop_requested.load() && static_cast<int>(active.size()) < max_slots) {
                 PendingAdd pa;
                 bool more_pending = false;
                 {
@@ -1547,8 +1606,12 @@ public:
                 as.req_id  = pa.req_id;
                 as.sp.temperature        = pa.req.hdr.temperature;
                 as.sp.top_p              = (pa.req.hdr.top_p > 0.0f) ? pa.req.hdr.top_p : 0.95f;
-                as.sp.top_k              = (pa.req.hdr.top_k > 0u) ? static_cast<int>(pa.req.hdr.top_k) : 64;
+                as.sp.min_p              = (pa.req.hdr.min_p > 0.0f && pa.req.hdr.min_p <= 1.0f) ? pa.req.hdr.min_p : 0.0f;
+                as.sp.top_k              = static_cast<int>(pa.req.hdr.top_k);
                 as.sp.repetition_penalty = (pa.req.hdr.repetition_penalty > 0.0f) ? pa.req.hdr.repetition_penalty : 1.0f;
+                as.sp.presence_penalty   = std::isfinite(pa.req.hdr.presence_penalty) ? pa.req.hdr.presence_penalty : 0.0f;
+                as.sp.frequency_penalty  = std::isfinite(pa.req.hdr.frequency_penalty) ? pa.req.hdr.frequency_penalty : 0.0f;
+                as.sp.think_budget       = static_cast<int>(pa.req.hdr.think_budget);
                 as.sp.seed               = pa.req.hdr.seed ? pa.req.hdr.seed : 42ULL;
                 as.sp.max_new            = std::min(static_cast<int>(pa.req.hdr.max_new), max_seq - static_cast<int>(prompt.size()));
                 for (uint32_t st : pa.req.stop_ids) as.sp.stop_ids.push_back(static_cast<int32_t>(st));
@@ -1628,7 +1691,10 @@ public:
                     finish_slot(as, true);
                     continue;
                 }
-                if (is_stop_tok_sp(tok0, as.sp) || static_cast<int>(as.completion_tokens) >= as.sp.max_new || as.pos >= max_seq) {
+                if (tok0 == 200007) as.in_think = false;
+                else if (as.in_think) as.think_tokens++;
+                if (is_stop_tok_sp(tok0, as.sp) || as.think_guard.observe_and_detect(tok0) ||
+                    static_cast<int>(as.completion_tokens) >= as.sp.max_new || as.pos >= max_seq) {
                     finish_slot(as, false);
                     continue;
                 }
@@ -1647,6 +1713,38 @@ public:
                 has_pending = !pending_adds.empty();
             }
 
+            // Re-prime DFlash-2 when concurrency drops back to 1
+            if (active.size() == 1 && !has_pending && assistant.loaded && !active[0].dflash_primed &&
+                active[0].pos + 1 < max_seq &&
+                static_cast<int>(active[0].completion_tokens) < active[0].sp.max_new)
+            {
+                ActiveSlot& as = active[0];
+                assistant.reset_context();
+                forward_batch_slot(as.slot_id, &as.last_tok, 1, as.pos, 1, true);
+                assistant.materialize_context(1, as.pos, stream);
+                int32_t tok = sample_from_row(0, as.sp, as.rng, as.counts);
+                if (as.in_think && as.sp.think_budget > 0 && as.think_tokens >= as.sp.think_budget && tok != 200007) {
+                    tok = 200007;
+                }
+                if (tok == 200007) as.in_think = false;
+                else if (as.in_think) as.think_tokens++;
+                slot_cached_tokens[as.slot_id].push_back(as.last_tok);
+                as.pos += 1;
+                as.counts[tok]++;
+                as.completion_tokens++;
+                as.last_tok = tok;
+                as.dflash_primed = true;
+                if (!safe_send_tok(as.req_id, tok)) {
+                    finish_slot(as, true);
+                    active.clear();
+                } else if (is_stop_tok_sp(tok, as.sp) || as.think_guard.observe_and_detect(tok) ||
+                           static_cast<int>(as.completion_tokens) >= as.sp.max_new || as.pos >= max_seq) {
+                    finish_slot(as, false);
+                    active.clear();
+                }
+                continue;
+            }
+
             if (active.size() == 1 && !has_pending && assistant.loaded && active[0].dflash_primed &&
                 active[0].pos + DFlash2Assistant::kBlockSize <= max_seq &&
                 static_cast<int>(active[0].completion_tokens) < active[0].sp.max_new)
@@ -1655,7 +1753,9 @@ public:
                 constexpr int B = DFlash2Assistant::kBlockSize;
                 int32_t block_ids[B];
                 int32_t target_argmax[B];
-                const bool greedy_fast = (as.sp.temperature <= 1e-6f && as.sp.repetition_penalty == 1.0f);
+                const bool greedy_fast = (as.sp.temperature <= 1e-6f && as.sp.repetition_penalty == 1.0f &&
+                                          as.sp.presence_penalty == 0.0f && as.sp.frequency_penalty == 0.0f &&
+                                          !(as.in_think && as.sp.think_budget > 0));
                 std::vector<std::pair<float, int32_t>> top_probs;
 
                 assistant.propose_block(
@@ -1703,6 +1803,12 @@ public:
                         float* row = h_logits.data() + static_cast<size_t>(i) * cfg.vocab_size;
                         build_target_top_probs(row, as.sp, as.counts, top_probs);
                         auto [accepted, t_tok] = verify_draft_token_exact(top_probs, block_ids[i + 1], as.rng);
+                        if (as.in_think && as.sp.think_budget > 0 && as.think_tokens >= as.sp.think_budget && t_tok != 200007) {
+                            t_tok = 200007;
+                            accepted = false;
+                        }
+                        if (t_tok == 200007) as.in_think = false;
+                        else if (as.in_think) as.think_tokens++;
                         next_anchor = t_tok;
                         if (!safe_send_tok(as.req_id, t_tok)) { cancel_req = true; break; }
                         as.completion_tokens++;
@@ -1769,6 +1875,11 @@ public:
                 for (int b = 0; b < B; ++b) {
                     ActiveSlot& as = active[b];
                     int32_t tok = sample_from_row(b, as.sp, as.rng, as.counts);
+                    if (as.in_think && as.sp.think_budget > 0 && as.think_tokens >= as.sp.think_budget && tok != 200007) {
+                        tok = 200007;
+                    }
+                    if (tok == 200007) as.in_think = false;
+                    else if (as.in_think) as.think_tokens++;
                     as.pos += 1;
                     as.counts[tok]++;
                     as.completion_tokens++;
@@ -1855,9 +1966,10 @@ int main(int argc, char** argv) {
                 kv_mode = glimmer::GlimmerEngine::KvMode::BF16;
             }
         } else if (a == "--kv-budget-gib" || a == "--mode" || a == "--dflash") {
-            (void)next_val();
+            std::string ignored = next_val();
+            std::fprintf(stderr, "[glimmer] warning: ignoring unsupported flag %s=%s\n", a.c_str(), ignored.c_str());
         } else if (a == "--ipc-batch") {
-            // single-slot native engine
+            std::fprintf(stderr, "[glimmer] warning: ignoring unsupported flag --ipc-batch\n");
         }
     }
 

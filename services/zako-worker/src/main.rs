@@ -21,6 +21,7 @@ struct CliArgs {
     advertise_url: String,
     heartbeat_interval: Duration,
     worker_secret: Option<String>,
+    allow_unauthenticated: bool,
 }
 
 fn env_non_empty(key: &str) -> Option<String> {
@@ -56,6 +57,8 @@ fn parse_args() -> Result<CliArgs, String> {
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(5.0);
     let mut worker_secret = env_non_empty("ZAKO_WORKER_SECRET");
+    let mut allow_unauthenticated = env_non_empty("ZAKO_ALLOW_UNAUTHENTICATED")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let mut idx = 0usize;
@@ -131,6 +134,9 @@ fn parse_args() -> Result<CliArgs, String> {
                 let val = next_val(&mut idx, inline_val, flag)?;
                 worker_secret = if val.trim().is_empty() { None } else { Some(val) };
             }
+            "--allow-unauthenticated" => {
+                allow_unauthenticated = true;
+            }
             "--help" | "-h" => {
                 eprintln!(
                     "Usage: zako-worker [--pool-config <path>] [--host <ip>] [--port <port>] [--listen <host:port>] \
@@ -165,6 +171,7 @@ fn parse_args() -> Result<CliArgs, String> {
         advertise_url,
         heartbeat_interval,
         worker_secret,
+        allow_unauthenticated,
     })
 }
 
@@ -278,6 +285,11 @@ async fn main() {
         pool.clone(),
         telemetry,
     );
+    if state.worker_secret.as_deref().is_none_or(|s| s.trim().is_empty()) && !cli.allow_unauthenticated {
+        eprintln!("zako-worker: refusing to start without ZAKO_WORKER_SECRET / --worker-secret (pass --allow-unauthenticated or ZAKO_ALLOW_UNAUTHENTICATED=1 to opt out)");
+        std::process::exit(2);
+    }
+
     let _cluster_task = if cluster.is_enabled() {
         Some(cluster.spawn_heartbeat_loop(shutdown_rx.clone()))
     } else {
@@ -296,17 +308,53 @@ async fn main() {
     zako_worker::systemd::notify_ready();
     let watchdog_handle = zako_worker::systemd::spawn_watchdog();
 
-    let _ = axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            shutdown_signal().await;
-            zako_worker::systemd::notify_stopping();
-        })
-        .await;
+    let cluster_for_sig = cluster.clone();
+    let shutdown_tx_sig = shutdown_tx.clone();
+    let (drain_started_tx, drain_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut drain_started_tx = Some(drain_started_tx);
+    use std::future::IntoFuture;
+    let serve_fut = axum::serve(listener, app).with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        zako_worker::systemd::notify_stopping();
+        let _ = shutdown_tx_sig.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), cluster_for_sig.send_drain()).await;
+        if cluster_for_sig.is_enabled() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if let Some(tx) = drain_started_tx.take() {
+            let _ = tx.send(());
+        }
+    }).into_future();
+    tokio::pin!(serve_fut);
+    let mut drain_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+    let mut drain_rx = Some(drain_started_rx);
+    loop {
+        tokio::select! {
+            _ = &mut serve_fut => break,
+            Ok(()) = async {
+                match drain_rx.as_mut() {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                drain_rx = None;
+                drain_deadline = Some(Box::pin(tokio::time::sleep(Duration::from_secs(120))));
+            }
+            _ = async {
+                match drain_deadline.as_mut() {
+                    Some(dl) => dl.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                eprintln!("[zako-worker] graceful drain timed out after 120s; forcing shutdown");
+                break;
+            }
+        }
+    }
     if let Some(h) = watchdog_handle {
         h.abort();
     }
-
     let _ = shutdown_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), cluster.drain_and_deregister()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), cluster.send_deregister()).await;
     pool.shutdown_all().await;
 }

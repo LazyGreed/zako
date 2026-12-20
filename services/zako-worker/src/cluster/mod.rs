@@ -2,6 +2,8 @@
 //! and graceful SIGTERM `/internal/cluster/drain` + `/internal/cluster/deregister`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -61,6 +63,7 @@ pub struct ClusterClient {
     pool: ModelPool,
     telemetry: TelemetryCollector,
     http: Client<HttpConnector, Full<Bytes>>,
+    draining: Arc<AtomicBool>,
 }
 
 impl ClusterClient {
@@ -73,6 +76,7 @@ impl ClusterClient {
             pool,
             telemetry,
             http,
+            draining: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -87,11 +91,12 @@ impl ClusterClient {
     async fn current_payload(&self) -> Value {
         let snap = self.pool.health_snapshot().await;
         let sys = self.telemetry.snapshot();
+        let is_draining = self.draining.load(Ordering::Acquire);
         let mut payload = build_heartbeat_payload(
             &self.cfg.node_name,
             &self.cfg.advertise_url,
             &self.cfg.node_tier,
-            snap.ready,
+            snap.ready && !is_draining,
             snap.free_slots,
             snap.max_slots,
             snap.active_requests,
@@ -107,6 +112,9 @@ impl ClusterClient {
                 .sum();
             obj.insert("execution_slots".to_string(), json!(execution_slots));
             obj.insert("model_metadata".to_string(), json!(snap.models));
+            if is_draining {
+                obj.insert("draining".to_string(), json!(true));
+            }
         }
         payload
     }
@@ -194,8 +202,9 @@ impl ClusterClient {
         })
     }
 
-    /// Graceful SIGTERM shutdown: `POST /internal/cluster/drain` then `POST /internal/cluster/deregister`.
-    pub async fn drain_and_deregister(&self) {
+    /// Mark this worker draining and notify gateway via `POST /internal/cluster/drain`.
+    pub async fn send_drain(&self) {
+        self.draining.store(true, Ordering::Release);
         if !self.is_enabled() {
             return;
         }
@@ -204,11 +213,24 @@ impl ClusterClient {
             "draining": true,
         });
         let _ = self.post_json("/internal/cluster/drain", &drain_payload).await;
+    }
+
+    /// Deregister this worker from the gateway via `POST /internal/cluster/deregister`.
+    pub async fn send_deregister(&self) {
+        if !self.is_enabled() {
+            return;
+        }
         let dereg_payload = json!({
             "name": self.cfg.node_name,
         });
         let _ = self
             .post_json("/internal/cluster/deregister", &dereg_payload)
             .await;
+    }
+
+    /// Graceful SIGTERM shutdown: `POST /internal/cluster/drain` then `POST /internal/cluster/deregister`.
+    pub async fn drain_and_deregister(&self) {
+        self.send_drain().await;
+        self.send_deregister().await;
     }
 }

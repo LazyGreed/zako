@@ -20,7 +20,7 @@ Wants=network-online.target
 UMask=0077
 Type=notify
 WatchdogSec=30
-WorkingDirectory=%h/gemini-workspace/zako
+WorkingDirectory=%h/zako
 
 # Default worker & durability parameters (override in ~/.config/zako/worker.env)
 Environment=ZAKO_DEPLOY_ROOT=%h/.local/share/zako-worker
@@ -40,6 +40,13 @@ EnvironmentFile=-%h/.local/share/zako-cluster-release/worker.env
 ExecStart=/bin/sh -c 'bin="${ZAKO_DEPLOY_ROOT}/current/zako-worker"; [ -x "$bin" ] || bin="$PWD/services/target/release/zako-worker"; exec "$bin" --host "${ZAKO_HOST}" --port "${ZAKO_PORT}" --gateway-url "${ZAKO_GATEWAY_URL}" --node-tier "${ZAKO_NODE_TIER}" --heartbeat-interval "${ZAKO_HEARTBEAT_INTERVAL}" ${ZAKO_WORKER_EXTRA_ARGS}'
 
 NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=no
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=%h/.config/zako %h/.local/share/zako-worker %h/.local/share/zako-cluster-release %h/.local/state/zako /dev/shm /tmp
 RestrictSUIDSGID=yes
 LockPersonality=yes
 Restart=on-failure

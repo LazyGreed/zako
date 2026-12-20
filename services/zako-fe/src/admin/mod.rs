@@ -216,7 +216,67 @@ pub fn handle_consume_pi_setup(token: &str) -> Response<RespBody> {
     }
 }
 
-const CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data:; connect-src 'self'; font-src 'self' data: https://fonts.gstatic.com; frame-ancestors 'none'";
+const CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; img-src 'self' data:; connect-src 'self'; font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net; frame-ancestors 'none'";
+
+const LOGIN_WINDOW_SECS: f64 = 300.0;
+const LOGIN_MAX_FAILURES: usize = 10;
+static LOGIN_FAILURES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<f64>>>> = std::sync::OnceLock::new();
+
+fn login_rate_limit_key(headers: &HeaderMap, ident: &str, trust_proxy: bool) -> String {
+    let ip = if trust_proxy {
+        headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("direct")
+    } else {
+        headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("direct")
+    };
+    format!("{}|{}", ip, ident.to_ascii_lowercase())
+}
+
+fn check_login_rate_limit(key: &str, now: f64) -> Option<u64> {
+    let map = LOGIN_FAILURES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let Ok(mut guard) = map.lock() else { return None };
+    let cutoff = now - LOGIN_WINDOW_SECS;
+    guard.retain(|_, ts| {
+        ts.retain(|t| *t > cutoff);
+        !ts.is_empty()
+    });
+    if let Some(ts) = guard.get(key) {
+        if ts.len() >= LOGIN_MAX_FAILURES {
+            let oldest = ts.iter().copied().fold(f64::INFINITY, f64::min);
+            let retry = ((oldest + LOGIN_WINDOW_SECS) - now).ceil().max(1.0) as u64;
+            return Some(retry);
+        }
+    }
+    None
+}
+
+fn record_login_failure(key: &str, now: f64) {
+    let map = LOGIN_FAILURES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        let cutoff = now - LOGIN_WINDOW_SECS;
+        let entry = guard.entry(key.to_string()).or_default();
+        entry.retain(|t| *t > cutoff);
+        entry.push(now);
+    }
+}
+
+fn clear_login_failures(key: &str) {
+    if let Some(map) = LOGIN_FAILURES.get() {
+        if let Ok(mut guard) = map.lock() {
+            guard.remove(key);
+        }
+    }
+}
 
 const ADMIN_JS_MODULES: &[&str] = &[
     "core.js",
@@ -869,12 +929,36 @@ pub fn handle_admin_route(
         if ident.is_empty() || password.is_empty() {
             return Some(bad_req("username and password required"));
         }
+        let rl_key = login_rate_limit_key(headers, ident, state.config.trust_proxy);
+        let now_rl = unix_now_f64();
+        if let Some(retry_after) = check_login_rate_limit(&rl_key, now_rl) {
+            return Some(
+                Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header("retry-after", retry_after.to_string())
+                    .body(
+                        Full::new(Bytes::from(
+                            json!({"error": {
+                                "message": "too many failed login attempts; try again later",
+                                "type": "rate_limit_error",
+                                "param": null,
+                                "code": "rate_limit_exceeded"
+                            }}).to_string(),
+                        ))
+                        .map_err(|n| match n {})
+                        .boxed(),
+                    )
+                    .expect("valid rate limit response"),
+            );
+        }
         let user = match store.get_user_by_username_or_email(ident) {
             Ok(Some(u)) => u,
             Ok(None) => {
+                record_login_failure(&rl_key, now_rl);
                 return Some(json_response(
                     StatusCode::UNAUTHORIZED,
-                    json!({"error": {"message": "invalid credentials"}}).to_string(),
+                    json!({"error": {"message": "invalid credentials", "type": "auth_error", "param": null, "code": "invalid_credentials"}}).to_string(),
                 ));
             }
             Err(_) => return Some(err_500("Unable to look up account")),
@@ -882,7 +966,7 @@ pub fn handle_admin_route(
         if !user.enabled {
             return Some(json_response(
                 StatusCode::FORBIDDEN,
-                json!({"error": {"message": "account disabled"}}).to_string(),
+                json!({"error": {"message": "account disabled", "type": "auth_error", "param": null, "code": "account_disabled"}}).to_string(),
             ));
         }
         let pw_ok = user
@@ -891,9 +975,10 @@ pub fn handle_admin_route(
             .map(|h| verify_password(password, h))
             .unwrap_or(false);
         if !pw_ok {
+            record_login_failure(&rl_key, now_rl);
             return Some(json_response(
                 StatusCode::UNAUTHORIZED,
-                json!({"error": {"message": "invalid credentials"}}).to_string(),
+                json!({"error": {"message": "invalid credentials", "type": "auth_error", "param": null, "code": "invalid_credentials"}}).to_string(),
             ));
         }
         if user.totp_enabled {
@@ -915,6 +1000,7 @@ pub fn handle_admin_route(
             }
         }
 
+        clear_login_failures(&rl_key);
         let sid = new_id("sess");
         let now_i = unix_now_f64() as i64;
         let exp_i = now_i + DEFAULT_SESSION_TTL_S as i64;

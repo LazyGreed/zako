@@ -52,15 +52,19 @@ document.addEventListener("DOMContentLoaded", () => {
     if (text !== undefined) el.textContent = text;
     return el;
   }
-  const MERMAID_CDN = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js";
+  const MERMAID_CDN = "https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js";
+  const MERMAID_SRI = "sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2";
   const KATEX_JS_CDN = "https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.js";
+  const KATEX_JS_SRI = "sha384-Rma6DA2IPUwhNxmrB/7S3Tno0YY7sFu9WSYMCuulLhIqYSGZ2gKCJWIqhBWqMQfh";
   const KATEX_CSS_CDN = "https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.css";
+  const KATEX_CSS_SRI = "sha384-zh0CIslj+VczCZtlzBcjt5ppRcsAmDnRem7ESsYwWwg3m/OaJ2l4x7YBZl9Kxxib";
   let katexLoader = null;
   function ensureKatexStylesheet() {
     if (document.querySelector('link[data-katex-css="1"]')) return;
     const link = document.createElement("link");
     link.rel = "stylesheet";
     link.href = KATEX_CSS_CDN;
+    link.integrity = KATEX_CSS_SRI;
     link.crossOrigin = "anonymous";
     link.dataset.katexCss = "1";
     document.head.appendChild(link);
@@ -90,6 +94,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const script = document.createElement("script");
       script.src = KATEX_JS_CDN;
       script.async = true;
+      script.integrity = KATEX_JS_SRI;
       script.crossOrigin = "anonymous";
       script.onload = () => {
         if (window.katex && typeof window.katex.render === "function") {
@@ -135,6 +140,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const script = document.createElement("script");
       script.src = MERMAID_CDN;
       script.async = true;
+      script.integrity = MERMAID_SRI;
       script.crossOrigin = "anonymous";
       script.onload = () => {
         if (window.mermaid && typeof window.mermaid.render === "function") resolve(window.mermaid);
