@@ -142,7 +142,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     "Usage: zako-worker [--pool-config <path>] [--host <ip>] [--port <port>] [--listen <host:port>] \
                      [--default-model <id>] [--max-memory-gib <gib>] [--gateway-url <url>] \
                      [--node-name <name>] [--node-tier <tier>] [--advertise-url <url>] \
-                     [--heartbeat-interval <sec>] [--worker-secret <secret>]"
+                     [--heartbeat-interval <sec>] [--worker-secret <secret>] [--allow-unauthenticated]"
                 );
                 std::process::exit(0);
             }
@@ -230,7 +230,9 @@ async fn main() {
         .filter_map(|m| m.resolve_tokenizer_path().map(|p| (m.model_id.clone(), p)))
         .collect();
 
-    let factory = Arc::new(SubprocessEngineFactory::new(Duration::from_secs(180)));
+    let factory = Arc::new(
+        SubprocessEngineFactory::new(Duration::from_secs(180)).with_shm_dir(cfg.shm_dir.clone()),
+    );
     let pool = ModelPool::new(
         cfg.memory_budget_gib,
         cfg.default_model,

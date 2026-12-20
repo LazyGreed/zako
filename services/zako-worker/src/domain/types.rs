@@ -165,6 +165,8 @@ pub struct CompletionRequest {
     #[serde(default)]
     pub stream: bool,
     #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
+    #[serde(default)]
     pub stop: Option<serde_json::Value>,
     #[serde(default)]
     pub response_format: Option<serde_json::Value>,
@@ -333,6 +335,8 @@ pub struct CompletionChunk {
     pub created: u64,
     pub model: String,
     pub choices: Vec<CompletionChunkChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageStats>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
