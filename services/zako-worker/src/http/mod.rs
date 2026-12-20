@@ -740,11 +740,12 @@ pub fn resolve_sampling_for_mode(
     };
     let temperature = req.temperature.unwrap_or(def_temp);
     let eff_def_pres = if temperature <= 0.0 { 0.0f32 } else { def_pres };
+    let default_max = if preset == "glimmer" { 32768 } else { 4096 };
     let max_new = req
         .max_completion_tokens
         .or(req.max_tokens)
         .or(entry.max_tokens)
-        .unwrap_or(4096)
+        .unwrap_or(default_max)
         .max(1);
     ResolvedSampling {
         max_new,

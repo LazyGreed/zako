@@ -380,7 +380,7 @@ impl ModelPoolEntry {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("high")
+            .unwrap_or(if self.is_glimmer() { "xhigh" } else { "high" })
     }
 
     pub fn supports_thinking(&self) -> bool {
@@ -402,7 +402,15 @@ impl ModelPoolEntry {
                 return efforts.clone();
             }
         }
-        if self.is_gemma4() {
+        if self.is_glimmer() {
+            // Muse Glimmer 1.5 chat_template.jinja supports low/medium/high/xhigh (default xhigh; reasoning always on).
+            vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+            ]
+        } else if self.is_gemma4() {
             // Gemma 4 chat template supports binary thinking (<|think|> on/off).
             vec!["off".to_string(), "high".to_string()]
         } else {
@@ -427,7 +435,9 @@ impl ModelPoolEntry {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| {
-                if self.is_gemma4() {
+                if self.is_glimmer() {
+                    "muse-glimmer-1.5".to_string()
+                } else if self.is_gemma4() {
                     "gemma4".to_string()
                 } else {
                     "qwen4".to_string()
