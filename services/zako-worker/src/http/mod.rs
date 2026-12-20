@@ -19,12 +19,12 @@ use zako_mm::{
     expand_audio_tokens, expand_glimmer_image_tokens, expand_image_tokens, expand_qwen4_image_tokens,
     extract_multimodal_from_messages_with_native_audio, has_multimodal_blocks,
     preprocess_gemma4_audio, preprocess_gemma4_image_with, preprocess_glimmer_image,
-    preprocess_glimmer_video, preprocess_qwen4_image, GLIMMER_VIDEO_DEFAULT_FPS,
-    GLIMMER_VIDEO_MAX_FRAMES, GLIMMER_VIDEO_MAX_FRAME_TOKENS, VIDEO_PLACEHOLDER_STR,
-    IMAGE_PLACEHOLDER_STR,
-    validate_wav_bytes, write_audio_shm_with, write_vision_shm_with, AudioShmHandle, SttBackend,
-    VisionShmHandle, GEMMA4_AUDIO_FRAME_DIM, GEMMA4_PATCH_DIM, GEMMA4_PATCH_SIZE,
-    GEMMA4_POOLING_KERNEL, GLIMMER_DEFAULT_MAX_SOFT_TOKENS, GLIMMER_PATCH_DIM, ZKVI_FLAG_BF16,
+    preprocess_glimmer_video, preprocess_qwen4_image, validate_wav_bytes, write_audio_shm_with,
+    write_vision_shm_refs, AudioShmHandle, ImageCacheKey, ImagePreprocessCache, ProcessedImage,
+    SttBackend, VisionShmHandle, GEMMA4_AUDIO_FRAME_DIM, GEMMA4_PATCH_DIM, GEMMA4_PATCH_SIZE,
+    GEMMA4_POOLING_KERNEL, GLIMMER_DEFAULT_MAX_SOFT_TOKENS, GLIMMER_PATCH_DIM,
+    GLIMMER_VIDEO_DEFAULT_FPS, GLIMMER_VIDEO_MAX_FRAMES, GLIMMER_VIDEO_MAX_FRAME_TOKENS,
+    IMAGE_PLACEHOLDER_STR, VIDEO_PLACEHOLDER_STR, ZKVI_FLAG_BF16,
 };
 
 use crate::domain::{
@@ -42,8 +42,23 @@ use crate::tokenizer::{
     normalize_reasoning_effort, TokenizerWrapper,
 };
 
-const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub const MIN_HTTP_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
+pub const MAX_CONFIGURABLE_HTTP_BODY_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
 const MAX_CONCURRENT_MM_PREPROCESS: usize = 4;
+
+pub fn parse_max_body_bytes(raw: &str, source: &str) -> Result<usize, String> {
+    let parsed = raw
+        .trim()
+        .parse::<usize>()
+        .map_err(|e| format!("invalid {source} '{raw}': {e}"))?;
+    if parsed < MIN_HTTP_BODY_BYTES || parsed > MAX_CONFIGURABLE_HTTP_BODY_BYTES {
+        return Err(format!(
+            "invalid {source} '{raw}': {parsed} out of bounds ({MIN_HTTP_BODY_BYTES}..={MAX_CONFIGURABLE_HTTP_BODY_BYTES})"
+        ));
+    }
+    Ok(parsed)
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -59,6 +74,8 @@ pub struct AppState {
     pub total_prompt_tokens: Arc<AtomicU64>,
     pub total_completion_tokens: Arc<AtomicU64>,
     pub mm_semaphore: Arc<Semaphore>,
+    pub image_cache: Arc<ImagePreprocessCache>,
+    pub max_body_bytes: usize,
 }
 
 impl AppState {
@@ -83,11 +100,18 @@ impl AppState {
             total_prompt_tokens: Arc::new(AtomicU64::new(0)),
             total_completion_tokens: Arc::new(AtomicU64::new(0)),
             mm_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_MM_PREPROCESS)),
+            image_cache: Arc::new(ImagePreprocessCache::default()),
+            max_body_bytes: MAX_HTTP_BODY_BYTES,
         }
     }
 
     pub fn with_telemetry(mut self, telemetry: TelemetryCollector) -> Self {
         self.telemetry = telemetry;
+        self
+    }
+
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = max_body_bytes;
         self
     }
 
@@ -406,6 +430,7 @@ async fn ready(State(state): State<AppState>) -> Response {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let max_body_bytes = state.max_body_bytes;
     let v1 = Router::new()
         .route("/metrics", get(metrics))
         .route("/internal/models/{action}", post(control_model))
@@ -420,7 +445,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ready", get(ready))
         .route("/health", get(health))
         .merge(v1)
-        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(DefaultBodyLimit::max(max_body_bytes))
         .with_state(state)
 }
 
@@ -580,12 +605,42 @@ fn detect_multimodal_needs(raw_msgs: &[serde_json::Value]) -> (bool, bool) {
     (needs_vision, needs_audio)
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct MultimodalTimings {
+    extract_ms: f64,
+    preprocess_ms: f64,
+    shm_ms: f64,
+    n_images: usize,
+    cache_hits: usize,
+    cache_misses: usize,
+}
+
 struct PreparedMultimodal {
     messages: Vec<ChatMessage>,
     vis_handle: Option<VisionShmHandle>,
     vis_soft_counts: Vec<u32>,
     aud_handle: Option<AudioShmHandle>,
     aud_token_counts: Vec<u32>,
+    timings: MultimodalTimings,
+}
+
+fn preprocess_single_image(
+    data: &[u8],
+    is_gemma4: bool,
+    is_glimmer: bool,
+) -> WorkerResult<ProcessedImage> {
+    if is_gemma4 {
+        Ok(preprocess_gemma4_image_with(
+            data,
+            GEMMA4_PATCH_SIZE,
+            GEMMA4_POOLING_KERNEL,
+            560,
+        )?)
+    } else if is_glimmer {
+        Ok(preprocess_glimmer_image(data, GLIMMER_DEFAULT_MAX_SOFT_TOKENS)?)
+    } else {
+        Ok(preprocess_qwen4_image(data, 1024)?)
+    }
 }
 
 fn prepare_multimodal(
@@ -596,6 +651,7 @@ fn prepare_multimodal(
     native_audio: bool,
     is_gemma4: bool,
     is_glimmer: bool,
+    image_cache: &ImagePreprocessCache,
 ) -> WorkerResult<PreparedMultimodal> {
     if !has_multimodal_blocks(raw_msgs) {
         return Ok(PreparedMultimodal {
@@ -604,9 +660,11 @@ fn prepare_multimodal(
             vis_soft_counts: Vec::new(),
             aud_handle: None,
             aud_token_counts: Vec::new(),
+            timings: MultimodalTimings::default(),
         });
     }
 
+    let t_extract = Instant::now();
     let extracted = extract_multimodal_from_messages_with_native_audio(
         raw_msgs,
         Some(false),
@@ -614,6 +672,7 @@ fn prepare_multimodal(
         None,
         None,
     )?;
+    let extract_ms = t_extract.elapsed().as_secs_f64() * 1000.0;
 
     if !extracted.videos.is_empty() && !is_glimmer {
         return Err(WorkerError::BadRequest(
@@ -621,26 +680,78 @@ fn prepare_multimodal(
         ));
     }
 
-    // Preprocess images and videos up front, then weave them in exact placeholder order
-    // so `processed` aligns 1-to-1 with every visual placeholder token in `cleaned_messages`.
-    let mut pre_images = Vec::with_capacity(extracted.images.len());
-    for img in &extracted.images {
-        if is_gemma4 {
-            pre_images.push(preprocess_gemma4_image_with(
-                &img.data,
-                GEMMA4_PATCH_SIZE,
-                GEMMA4_POOLING_KERNEL,
-                560,
-            )?);
+    // Preprocess images (via SHA-256 LRU cache + scoped parallel threads for >1 cache miss)
+    // and videos up front, then weave them in exact placeholder order so `processed` aligns
+    // 1-to-1 with every visual placeholder token in `cleaned_messages`.
+    let t_preprocess = Instant::now();
+    let n_images = extracted.images.len();
+    let mut cached_slots: Vec<Option<Arc<ProcessedImage>>> = vec![None; n_images];
+    let mut misses: Vec<(usize, ImageCacheKey, &[u8])> = Vec::new();
+    let mut cache_hits = 0usize;
+
+    for (idx, img) in extracted.images.iter().enumerate() {
+        let key = if is_gemma4 {
+            ImageCacheKey::for_gemma4(&img.data, GEMMA4_PATCH_SIZE, GEMMA4_POOLING_KERNEL, 560)
         } else if is_glimmer {
-            pre_images.push(preprocess_glimmer_image(
-                &img.data,
-                GLIMMER_DEFAULT_MAX_SOFT_TOKENS,
-            )?);
+            ImageCacheKey::for_glimmer(&img.data, GLIMMER_DEFAULT_MAX_SOFT_TOKENS)
         } else {
-            pre_images.push(preprocess_qwen4_image(&img.data, 1024)?);
+            ImageCacheKey::for_qwen4(&img.data, 1024)
+        };
+        if let Some(hit) = image_cache.get(&key) {
+            cached_slots[idx] = Some(hit);
+            cache_hits += 1;
+        } else {
+            misses.push((idx, key, img.data.as_slice()));
         }
     }
+
+    let cache_misses = misses.len();
+    if cache_misses == 1 {
+        let (idx, key, data) = misses[0];
+        let computed = Arc::new(preprocess_single_image(data, is_gemma4, is_glimmer)?);
+        image_cache.insert(key, Arc::clone(&computed));
+        cached_slots[idx] = Some(computed);
+    } else if cache_misses > 1 {
+        let max_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(cache_misses);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let out_mutex: std::sync::Mutex<Vec<(usize, ImageCacheKey, WorkerResult<ProcessedImage>)>> =
+            std::sync::Mutex::new(Vec::with_capacity(cache_misses));
+        let misses_ref = &misses;
+        let next_ref = &next_idx;
+        let out_ref = &out_mutex;
+        std::thread::scope(|scope| {
+            for _ in 0..max_threads {
+                scope.spawn(move || loop {
+                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if i >= misses_ref.len() {
+                        break;
+                    }
+                    let (slot_idx, key, data) = misses_ref[i];
+                    let res = preprocess_single_image(data, is_gemma4, is_glimmer);
+                    out_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((slot_idx, key, res));
+                });
+            }
+        });
+        let results = out_mutex.into_inner().unwrap_or_else(|e| e.into_inner());
+        for (slot_idx, key, res) in results {
+            let computed = Arc::new(res?);
+            image_cache.insert(key, Arc::clone(&computed));
+            cached_slots[slot_idx] = Some(computed);
+        }
+    }
+
+    let pre_images: Vec<Arc<ProcessedImage>> = cached_slots
+        .into_iter()
+        .map(|slot| slot.expect("every image slot populated"))
+        .collect();
+
     let mut pre_videos = Vec::with_capacity(extracted.videos.len());
     for vid in &extracted.videos {
         pre_videos.push(preprocess_glimmer_video(
@@ -650,10 +761,11 @@ fn prepare_multimodal(
             GLIMMER_VIDEO_MAX_FRAME_TOKENS,
         )?);
     }
+    let preprocess_ms = t_preprocess.elapsed().as_secs_f64() * 1000.0;
 
     let mut img_iter = pre_images.into_iter();
     let mut vid_iter = pre_videos.into_iter();
-    let mut processed = Vec::new();
+    let mut processed: Vec<Arc<ProcessedImage>> = Vec::new();
 
     let cleaned_messages: Vec<ChatMessage> = extracted
         .messages
@@ -700,7 +812,7 @@ fn prepare_multimodal(
                                 if let Some(pairs) = vid_iter.next() {
                                     for (pair_img, ts_sec) in pairs {
                                         out.push_str(&format!("{ts_sec:.1}s<|patch|>"));
-                                        processed.push(pair_img);
+                                        processed.push(Arc::new(pair_img));
                                     }
                                 }
                                 rest = &rest[v_pos + VIDEO_PLACEHOLDER_STR.len()..];
@@ -741,14 +853,16 @@ fn prepare_multimodal(
         processed.push(im);
     }
 
+    let t_shm = Instant::now();
     let (vis_handle, vis_soft_counts) = if !processed.is_empty() {
         let patch_dim = if is_glimmer {
             GLIMMER_PATCH_DIM
         } else {
             GEMMA4_PATCH_DIM as u32
         };
-        let handle = write_vision_shm_with(
-            &processed,
+        let processed_refs: Vec<&ProcessedImage> = processed.iter().map(|a| a.as_ref()).collect();
+        let handle = write_vision_shm_refs(
+            &processed_refs,
             Some(req_id),
             shm_dir,
             patch_dim,
@@ -761,12 +875,12 @@ fn prepare_multimodal(
     };
 
     let (aud_handle, aud_token_counts) = if native_audio && !extracted.audio_clips.is_empty() {
-        let mut processed = Vec::with_capacity(extracted.audio_clips.len());
+        let mut processed_audio = Vec::with_capacity(extracted.audio_clips.len());
         for clip in &extracted.audio_clips {
-            processed.push(preprocess_gemma4_audio(&clip.data)?);
+            processed_audio.push(preprocess_gemma4_audio(&clip.data)?);
         }
         let handle = write_audio_shm_with(
-            &processed,
+            &processed_audio,
             Some(req_id),
             shm_dir,
             GEMMA4_AUDIO_FRAME_DIM as u32,
@@ -776,6 +890,7 @@ fn prepare_multimodal(
     } else {
         (None, Vec::new())
     };
+    let shm_ms = t_shm.elapsed().as_secs_f64() * 1000.0;
 
     Ok(PreparedMultimodal {
         messages: cleaned_messages,
@@ -783,6 +898,14 @@ fn prepare_multimodal(
         vis_soft_counts,
         aud_handle,
         aud_token_counts,
+        timings: MultimodalTimings {
+            extract_ms,
+            preprocess_ms,
+            shm_ms,
+            n_images,
+            cache_hits,
+            cache_misses,
+        },
     })
 }
 
@@ -1413,13 +1536,16 @@ async fn handle_chat_completions(
     };
 
     let req_id_str = state.next_id("chatcmpl");
-    let mut mm = if !has_multimodal_blocks(&raw_msgs) {
+    let has_mm = has_multimodal_blocks(&raw_msgs);
+    let t_mm = Instant::now();
+    let mut mm = if !has_mm {
         PreparedMultimodal {
             messages: req.messages.clone(),
             vis_handle: None,
             vis_soft_counts: Vec::new(),
             aud_handle: None,
             aud_token_counts: Vec::new(),
+            timings: MultimodalTimings::default(),
         }
     } else {
         let permit = match state.mm_semaphore.clone().acquire_owned().await {
@@ -1439,6 +1565,7 @@ async fn handle_chat_completions(
         let native_audio = entry.supports_audio();
         let is_gemma4 = entry.is_gemma4();
         let is_glimmer = entry.is_glimmer();
+        let image_cache = Arc::clone(&state.image_cache);
         let res = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             prepare_multimodal(
@@ -1449,6 +1576,7 @@ async fn handle_chat_completions(
                 native_audio,
                 is_gemma4,
                 is_glimmer,
+                &image_cache,
             )
         })
         .await;
@@ -1468,6 +1596,7 @@ async fn handle_chat_completions(
             }
         }
     };
+    let mm_ms = t_mm.elapsed().as_secs_f64() * 1000.0;
 
     let kwargs_effort = req
         .chat_template_kwargs
@@ -1679,6 +1808,7 @@ async fn handle_chat_completions(
     if let Some(a) = mm.aud_handle.take() {
         shm_guards.push(Box::new(a));
     }
+    let t_ipc = Instant::now();
     let (_, mut rx) = match handle
         .generate_stream_with_flags_and_guards(add_req, extra_flags, shm_guards)
         .await
@@ -1690,6 +1820,23 @@ async fn handle_chat_completions(
             return Err(e);
         }
     };
+    let ipc_ms = t_ipc.elapsed().as_secs_f64() * 1000.0;
+    if has_mm {
+        let t = mm.timings;
+        eprintln!(
+            "[zako-worker] mm_profile req={} model={} images={} cache_hits={} cache_misses={} mm_ms={:.1} extract_ms={:.1} preprocess_ms={:.1} shm_ms={:.1} ipc_ms={:.1}",
+            req_id_str,
+            canonical,
+            t.n_images,
+            t.cache_hits,
+            t.cache_misses,
+            mm_ms,
+            t.extract_ms,
+            t.preprocess_ms,
+            t.shm_ms,
+            ipc_ms,
+        );
+    }
     state
         .total_prompt_tokens
         .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
@@ -2804,8 +2951,18 @@ mod tests {
         ));
         std::fs::create_dir_all(&shm_dir).expect("create temp shm dir");
 
-        let prepared = prepare_multimodal(&messages, &raw_msgs, &shm_dir, "req-mm-1", false, true, false)
-            .expect("prepare_multimodal should succeed");
+        let image_cache = ImagePreprocessCache::default();
+        let prepared = prepare_multimodal(
+            &messages,
+            &raw_msgs,
+            &shm_dir,
+            "req-mm-1",
+            false,
+            true,
+            false,
+            &image_cache,
+        )
+        .expect("prepare_multimodal should succeed");
         assert_eq!(prepared.messages.len(), 2);
         assert_eq!(
             prepared.messages[0].reasoning_content.as_deref(),
@@ -2813,9 +2970,79 @@ mod tests {
         );
         assert_eq!(prepared.messages[0].tool_calls, Some(tool_calls));
         assert!(prepared.vis_handle.is_some());
+        assert_eq!(prepared.timings.cache_hits, 0);
+        assert_eq!(prepared.timings.cache_misses, 1);
+
+        // Second call with the same screenshot must hit the SHA-256 preprocess cache.
+        let prepared2 = prepare_multimodal(
+            &messages,
+            &raw_msgs,
+            &shm_dir,
+            "req-mm-2",
+            false,
+            true,
+            false,
+            &image_cache,
+        )
+        .expect("second prepare_multimodal should hit cache");
+        assert_eq!(prepared2.timings.cache_hits, 1);
+        assert_eq!(prepared2.timings.cache_misses, 0);
+        assert_eq!(prepared.vis_soft_counts, prepared2.vis_soft_counts);
 
         drop(prepared);
+        drop(prepared2);
         let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[test]
+    fn max_body_bytes_defaults_and_validation() {
+        assert_eq!(MAX_HTTP_BODY_BYTES, 64 * 1024 * 1024);
+        assert_eq!(
+            parse_max_body_bytes("67108864", "ZAKO_MAX_BODY_BYTES").unwrap(),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_max_body_bytes("1048576", "--max-body-bytes").unwrap(),
+            MIN_HTTP_BODY_BYTES
+        );
+        assert_eq!(
+            parse_max_body_bytes("536870912", "--max-body-bytes").unwrap(),
+            MAX_CONFIGURABLE_HTTP_BODY_BYTES
+        );
+        assert!(parse_max_body_bytes("0", "ZAKO_MAX_BODY_BYTES").is_err());
+        assert!(parse_max_body_bytes("524288", "ZAKO_MAX_BODY_BYTES").is_err());
+        assert!(parse_max_body_bytes("1073741824", "ZAKO_MAX_BODY_BYTES").is_err());
+        assert!(parse_max_body_bytes("abc", "--max-body-bytes").is_err());
+    }
+
+    #[tokio::test]
+    async fn router_enforces_configured_max_body_bytes_413() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let factory = Arc::new(crate::pool::SubprocessEngineFactory::new(
+            Duration::from_secs(5),
+        ));
+        let pool = ModelPool::new(16.0, None, Vec::new(), factory);
+        let state = AppState::new(
+            pool,
+            None,
+            None,
+            None,
+            std::env::temp_dir(),
+        )
+        .with_max_body_bytes(64);
+        let app = build_router(state);
+
+        let oversized = vec![b'a'; 128];
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(oversized))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[test]

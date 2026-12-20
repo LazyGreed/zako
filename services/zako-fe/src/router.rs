@@ -171,6 +171,11 @@ pub fn estimate_prompt_tokens_from_json(body: &[u8]) -> usize {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
         return body.len() / 4;
     };
+    estimate_prompt_tokens_from_value(&val, body.len())
+}
+
+/// Same heuristic as [`estimate_prompt_tokens_from_json`] operating on an already-parsed JSON value.
+pub fn estimate_prompt_tokens_from_value(val: &serde_json::Value, raw_len: usize) -> usize {
     let mut chars = 0usize;
     if let Some(messages) = val.get("messages").and_then(|m| m.as_array()) {
         for msg in messages {
@@ -208,7 +213,7 @@ pub fn estimate_prompt_tokens_from_json(body: &[u8]) -> usize {
     } else if let Some(prompt) = val.get("prompt").and_then(|p| p.as_str()) {
         chars += prompt.len();
     } else {
-        chars = body.len();
+        chars = raw_len;
     }
     chars / 4
 }
@@ -218,6 +223,11 @@ pub fn request_has_vision_from_json(body: &[u8]) -> bool {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
     };
+    request_has_vision_from_value(&val)
+}
+
+/// Return true when a parsed OpenAI-normalized request value contains any image content part.
+pub fn request_has_vision_from_value(val: &serde_json::Value) -> bool {
     let Some(messages) = val.get("messages").and_then(|m| m.as_array()) else {
         return false;
     };
@@ -240,6 +250,11 @@ pub fn request_has_audio_from_json(body: &[u8]) -> bool {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
     };
+    request_has_audio_from_value(&val)
+}
+
+/// Fast scan returning `true` if a parsed OpenAI-style chat value contains an audio block.
+pub fn request_has_audio_from_value(val: &serde_json::Value) -> bool {
     let Some(messages) = val.get("messages").and_then(|m| m.as_array()) else {
         return false;
     };
@@ -265,6 +280,11 @@ pub fn estimate_output_reserve_tokens_from_json(body: &[u8]) -> u64 {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
         return DEFAULT_MIN_OUTPUT_RESERVE_TOKENS;
     };
+    estimate_output_reserve_tokens_from_value(&val)
+}
+
+/// Extract requested output token budget from an already-parsed JSON value.
+pub fn estimate_output_reserve_tokens_from_value(val: &serde_json::Value) -> u64 {
     val.get("max_completion_tokens")
         .or_else(|| val.get("max_tokens"))
         .or_else(|| val.get("max_output_tokens"))

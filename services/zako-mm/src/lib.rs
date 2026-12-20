@@ -6,12 +6,18 @@
 //! and zero-dependency RIFF/WAVE PCM validation + async `whisper-cli` STT.
 
 pub mod audio;
+pub mod cache;
 pub mod error;
 pub mod payload;
 pub mod shm;
 pub mod stt;
 pub mod tokens;
 pub mod vision;
+
+pub use cache::{
+    processed_image_bytes, ImageCacheKey, ImageCacheStats, ImagePreprocessCache, VisionModelKind,
+    DEFAULT_IMAGE_CACHE_MAX_BYTES, DEFAULT_IMAGE_CACHE_MAX_ENTRIES,
+};
 
 pub use audio::{
     expand_audio_tokens, expand_audio_tokens_with, find_ffmpeg_bin, inspect_g4vis_supports_audio,
@@ -32,10 +38,11 @@ pub use payload::{
     MAX_VIDEO_BYTES, VIDEO_PLACEHOLDER_STR,
 };
 pub use shm::{
-    is_safe_shm_name, parse_zkvi_bytes, read_vision_shm, serialize_zkvi_bytes, unlink_vision_shm,
-    write_vision_shm, write_vision_shm_with, ParsedVisionShm, VisionShmHandle, ZkviGridEntry,
-    SHM_DIR, SHM_PREFIX, ZKVI_FLAG_BF16, ZKVI_FLAG_FP32, ZKVI_HEADER_SIZE, ZKVI_IMAGE_ENTRY_SIZE,
-    ZKVI_MAGIC, ZKVI_VERSION,
+    is_safe_shm_name, parse_zkvi_bytes, read_vision_shm, serialize_zkvi_bytes,
+    serialize_zkvi_bytes_refs, unlink_vision_shm, write_vision_shm, write_vision_shm_refs,
+    write_vision_shm_with, ParsedVisionShm, VisionShmHandle, ZkviGridEntry, SHM_DIR, SHM_PREFIX,
+    ZKVI_FLAG_BF16, ZKVI_FLAG_FP32, ZKVI_HEADER_SIZE, ZKVI_IMAGE_ENTRY_SIZE, ZKVI_MAGIC,
+    ZKVI_VERSION,
 };
 pub use stt::{
     validate_wav_bytes, SttBackend, TranscriptionResult, WavMeta, MAX_AUDIO_BYTES,
