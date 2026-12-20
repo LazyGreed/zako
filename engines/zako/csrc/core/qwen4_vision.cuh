@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <list>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -265,6 +266,19 @@ inline bool read_zkvi_shm(const std::string& shm_name, ZkviPayload& out, std::st
     return true;
 }
 
+struct ImageSpan {
+    int32_t token_start = 0;   // inclusive prompt index of first <|image_pad|>
+    int32_t token_end   = 0;   // exclusive prompt index (token_start + n_soft_tokens)
+    uint32_t patch_offset = 0; // starting patch index in ZkviPayload
+    uint32_t soft_offset  = 0; // starting soft-token index in full embedding array
+};
+
+struct ActiveVisionPlan {
+    std::vector<uint32_t> active_image_indices; // indices into payload.grids with token_end > cached_prefix_len
+    std::vector<int32_t>  remapped_vis_map;     // [prompt_len], -1 for text or cached (< cached_prefix_len)
+    int32_t total_active_soft = 0;              // sum of n_soft_tokens across active_image_indices
+};
+
 // Build per-token 3D M-RoPE (T, H, W) positions, visual token scatter map, and decode mrope_delta.
 // For text-only prompts (grids.empty()), returns 1D (i, i, i), all -1 vis map, and delta = 0.
 inline bool build_qwen4_multimodal_plan(
@@ -273,14 +287,20 @@ inline bool build_qwen4_multimodal_plan(
     std::vector<std::array<int32_t, 3>>& out_mrope_pos,
     std::vector<int32_t>& out_vis_map,
     int32_t& out_mrope_delta,
-    std::string* err = nullptr
+    std::string* err = nullptr,
+    std::vector<ImageSpan>* out_spans = nullptr
 ) {
     const size_t n = prompt_ids.size();
     out_mrope_pos.resize(n);
     out_vis_map.assign(n, -1);
+    if (out_spans) {
+        out_spans->clear();
+        out_spans->reserve(grids.size());
+    }
 
     size_t img_idx = 0;
     int32_t vis_cursor = 0;
+    uint32_t patch_cursor = 0;
     int32_t cur_pos = 0;
     size_t i = 0;
     while (i < n) {
@@ -297,6 +317,7 @@ inline bool build_qwen4_multimodal_plan(
                 if (err) *err = "image soft token count mismatch";
                 return false;
             }
+            const uint32_t span_soft_off = static_cast<uint32_t>(vis_cursor);
             for (size_t k = 0; k < expected; ++k) {
                 if (prompt_ids[i + k] != QWEN4_IMAGE_TOKEN_ID) {
                     if (err) *err = "non-contiguous image_pad token run";
@@ -307,6 +328,15 @@ inline bool build_qwen4_multimodal_plan(
                 out_mrope_pos[i + k] = {cur_pos, cur_pos + by, cur_pos + bx};
                 out_vis_map[i + k] = vis_cursor++;
             }
+            if (out_spans) {
+                out_spans->push_back(ImageSpan{
+                    static_cast<int32_t>(i),
+                    static_cast<int32_t>(i + expected),
+                    patch_cursor,
+                    span_soft_off
+                });
+            }
+            patch_cursor += g.n_patches;
             cur_pos += std::max(mh, mw);
             i += expected;
         } else {
@@ -320,6 +350,47 @@ inline bool build_qwen4_multimodal_plan(
         return false;
     }
     out_mrope_delta = cur_pos - static_cast<int32_t>(n);
+    return true;
+}
+
+// Filter images to only those whose <|image_pad|> span overlaps the uncached suffix [cached_prefix_len, prompt_len).
+// Any image with token_end <= cached_prefix_len is completely covered by the KV prefix cache and skipped.
+// Partially cached images (token_start < cached_prefix_len < token_end) are still encoded as whole images
+// (ViT attention is bidirectional over the image's patches), and only their uncached token positions
+// [cached_prefix_len, token_end) are mapped into the compacted active embedding array.
+inline bool build_active_vision_plan(
+    const std::vector<ImageSpan>& spans,
+    const std::vector<ZkviImageDesc>& grids,
+    size_t prompt_len,
+    int32_t cached_prefix_len,
+    ActiveVisionPlan& out
+) {
+    if (spans.size() != grids.size()) return false;
+    out.active_image_indices.clear();
+    out.remapped_vis_map.assign(prompt_len, -1);
+    out.total_active_soft = 0;
+    const int32_t clamped_cached = std::max<int32_t>(0, cached_prefix_len);
+
+    for (size_t idx = 0; idx < spans.size(); ++idx) {
+        const auto& sp = spans[idx];
+        const auto& g = grids[idx];
+        const int32_t n_soft = static_cast<int32_t>(g.n_soft_tokens);
+        if (sp.token_start < 0 || sp.token_end < sp.token_start ||
+            static_cast<size_t>(sp.token_end) > prompt_len ||
+            (sp.token_end - sp.token_start) != n_soft) {
+            return false;
+        }
+        if (sp.token_end <= clamped_cached) {
+            continue;
+        }
+        out.active_image_indices.push_back(static_cast<uint32_t>(idx));
+        const int32_t base_soft = out.total_active_soft;
+        const int32_t k_begin = (sp.token_start < clamped_cached) ? (clamped_cached - sp.token_start) : 0;
+        for (int32_t k = k_begin; k < n_soft; ++k) {
+            out.remapped_vis_map[static_cast<size_t>(sp.token_start + k)] = base_soft + k;
+        }
+        out.total_active_soft += n_soft;
+    }
     return true;
 }
 
@@ -377,6 +448,161 @@ inline void hash_zkvi_image_128(
     out_h0 = h0;
     out_h1 = h1;
 }
+
+// Position-independent 128-bit content hash for a single image in ZkviPayload.
+// Depends solely on (grid_h, grid_w, n_patches, n_soft_tokens, coords, patches_f32),
+// NOT on img_idx, so identical images at different positions share ViT cache entries.
+inline void hash_zkvi_image_content_128(
+    const ZkviPayload& payload,
+    uint32_t img_idx,
+    uint32_t patch_offset,
+    uint64_t& out_h0,
+    uint64_t& out_h1
+) {
+    const auto& g = payload.grids[img_idx];
+    uint64_t h0 = 14695981039346656037ULL;
+    uint64_t h1 = 0x243f6a8885a308d3ULL ^ (static_cast<uint64_t>(g.grid_h) << 32) ^ static_cast<uint64_t>(g.grid_w);
+    auto mix64 = [&](uint64_t v) {
+        h0 ^= v;
+        h0 *= 1099511628211ULL;
+        h1 ^= v + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2);
+        h1 *= 0xbf58476d1ce4e5b9ULL;
+    };
+    mix64((static_cast<uint64_t>(g.grid_h) << 32) | static_cast<uint64_t>(g.grid_w));
+    mix64((static_cast<uint64_t>(g.n_patches) << 32) | static_cast<uint64_t>(g.n_soft_tokens));
+    const size_t coord_base = static_cast<size_t>(patch_offset) * 2;
+    const size_t coord_end = std::min(payload.coords.size(), coord_base + static_cast<size_t>(g.n_patches) * 2);
+    for (size_t i = coord_base; i + 1 < coord_end; i += 2) {
+        uint64_t c = (static_cast<uint64_t>(static_cast<uint32_t>(payload.coords[i])) << 32) |
+                     static_cast<uint64_t>(static_cast<uint32_t>(payload.coords[i + 1]));
+        mix64(c);
+    }
+    const size_t p_base = static_cast<size_t>(patch_offset) * static_cast<size_t>(payload.patch_dim);
+    const size_t p_len = static_cast<size_t>(g.n_patches) * static_cast<size_t>(payload.patch_dim);
+    const size_t p_end = std::min(payload.patches_f32.size(), p_base + p_len);
+    size_t i = p_base;
+    for (; i + 1 < p_end; i += 2) {
+        uint32_t u0 = 0, u1 = 0;
+        float f0 = payload.patches_f32[i];
+        float f1 = payload.patches_f32[i + 1];
+        if (f0 == 0.0f) f0 = 0.0f;
+        if (f1 == 0.0f) f1 = 0.0f;
+        std::memcpy(&u0, &f0, sizeof(uint32_t));
+        std::memcpy(&u1, &f1, sizeof(uint32_t));
+        mix64((static_cast<uint64_t>(u0) << 32) | static_cast<uint64_t>(u1));
+    }
+    if (i < p_end) {
+        uint32_t u0 = 0;
+        float f0 = payload.patches_f32[i];
+        if (f0 == 0.0f) f0 = 0.0f;
+        std::memcpy(&u0, &f0, sizeof(uint32_t));
+        mix64(static_cast<uint64_t>(u0));
+    }
+    out_h0 = h0;
+    out_h1 = h1;
+}
+
+struct ImageEmbCacheKey {
+    uint64_t h0 = 0;
+    uint64_t h1 = 0;
+    uint32_t grid_h = 0;
+    uint32_t grid_w = 0;
+    uint32_t n_patches = 0;
+    uint32_t n_soft_tokens = 0;
+
+    bool operator==(const ImageEmbCacheKey& o) const {
+        return h0 == o.h0 && h1 == o.h1 &&
+               grid_h == o.grid_h && grid_w == o.grid_w &&
+               n_patches == o.n_patches && n_soft_tokens == o.n_soft_tokens;
+    }
+};
+
+struct ImageEmbCacheKeyHash {
+    size_t operator()(const ImageEmbCacheKey& k) const {
+        uint64_t x = k.h0 ^ (k.h1 * 0x9e3779b97f4a7c15ULL);
+        x ^= (static_cast<uint64_t>(k.grid_h) << 32) | static_cast<uint64_t>(k.grid_w);
+        x ^= (static_cast<uint64_t>(k.n_patches) << 16) ^ static_cast<uint64_t>(k.n_soft_tokens);
+        return static_cast<size_t>(x ^ (x >> 33));
+    }
+};
+
+// Bounded host-RAM LRU cache of ViT output embeddings ([n_soft_tokens, Q4VIS_OUT_DIM] BF16 as uint16_t).
+class ImageEmbeddingCache {
+public:
+    explicit ImageEmbeddingCache(size_t max_bytes = 128ULL * 1024ULL * 1024ULL)
+        : max_bytes_(max_bytes) {}
+
+    void set_max_bytes(size_t max_bytes) {
+        max_bytes_ = max_bytes;
+        evict_to_budget();
+    }
+
+    size_t max_bytes() const { return max_bytes_; }
+
+    void clear() {
+        lru_.clear();
+        index_.clear();
+        cur_bytes_ = 0;
+    }
+
+    const std::vector<uint16_t>* lookup(const ImageEmbCacheKey& key) {
+        if (max_bytes_ == 0) return nullptr;
+        auto it = index_.find(key);
+        if (it == index_.end()) {
+            misses_++;
+            return nullptr;
+        }
+        lru_.splice(lru_.begin(), lru_, it->second);
+        hits_++;
+        return &it->second->bf16_emb;
+    }
+
+    void insert(const ImageEmbCacheKey& key, std::vector<uint16_t> bf16_emb) {
+        if (max_bytes_ == 0) return;
+        const size_t bytes = bf16_emb.size() * sizeof(uint16_t);
+        if (bytes == 0 || bytes > max_bytes_) return;
+        auto it = index_.find(key);
+        if (it != index_.end()) {
+            cur_bytes_ -= it->second->bf16_emb.size() * sizeof(uint16_t);
+            it->second->bf16_emb = std::move(bf16_emb);
+            cur_bytes_ += bytes;
+            lru_.splice(lru_.begin(), lru_, it->second);
+            evict_to_budget();
+            return;
+        }
+        lru_.push_front(Entry{key, std::move(bf16_emb)});
+        index_.emplace(key, lru_.begin());
+        cur_bytes_ += bytes;
+        evict_to_budget();
+    }
+
+    size_t size() const { return lru_.size(); }
+    size_t bytes() const { return cur_bytes_; }
+    uint64_t hits() const { return hits_; }
+    uint64_t misses() const { return misses_; }
+
+private:
+    struct Entry {
+        ImageEmbCacheKey key;
+        std::vector<uint16_t> bf16_emb;
+    };
+
+    void evict_to_budget() {
+        while (cur_bytes_ > max_bytes_ && !lru_.empty()) {
+            const auto& back = lru_.back();
+            cur_bytes_ -= back.bf16_emb.size() * sizeof(uint16_t);
+            index_.erase(back.key);
+            lru_.pop_back();
+        }
+    }
+
+    size_t max_bytes_ = 0;
+    size_t cur_bytes_ = 0;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+    std::list<Entry> lru_;
+    std::unordered_map<ImageEmbCacheKey, std::list<Entry>::iterator, ImageEmbCacheKeyHash> index_;
+};
 
 inline bool build_qwen4_cache_key_ids(
     const std::vector<int64_t>& prompt_ids,
@@ -733,6 +959,7 @@ public:
     float* d_mm0_b = nullptr;
     __nv_bfloat16* d_mm2_w = nullptr;
     float* d_mm2_b = nullptr;
+    mutable ImageEmbeddingCache emb_cache;
 
     ~Qwen4VisionEncoder() { unload(); }
 
@@ -750,6 +977,7 @@ public:
         cf(d_post_ln_w); cf(d_post_ln_b);
         cf(d_mm0_w); cf(d_mm0_b);
         cf(d_mm2_w); cf(d_mm2_b);
+        emb_cache.clear();
         loaded = false;
     }
 
@@ -843,34 +1071,76 @@ public:
             return false;
         }
         loaded = true;
-        fprintf(stderr, "[q4vis] Loaded Qwen4 27L ViT + 2x2 merger from %s (%zu tensors)\n",
-                q4vis_path.c_str(), hdr.tensors.size());
+        if (const char* env_mb = std::getenv("ZAKO_VIT_CACHE_MB")) {
+            long long mb = std::strtoll(env_mb, nullptr, 10);
+            if (mb >= 0) emb_cache.set_max_bytes(static_cast<size_t>(mb) * 1024ULL * 1024ULL);
+        }
+        fprintf(stderr, "[q4vis] Loaded Qwen4 27L ViT + 2x2 merger from %s (%zu tensors, emb_cache=%zu MiB)\n",
+                q4vis_path.c_str(), hdr.tensors.size(), emb_cache.max_bytes() / (1024ULL * 1024ULL));
         return true;
     }
 
-    // Encode all images in `payload` into newly allocated device buffer `*d_out_emb` ([total_soft, 2048] BF16).
+    // Encode a selected subset of images in `payload` (specified by `image_indices`) into newly allocated
+    // device buffer `*d_out_emb` ([total_active_soft, 2048] BF16). Uses host-RAM LRU `emb_cache` keyed by
+    // 128-bit image content hash to skip ViT compute on repeated/straddling images.
     // Caller owns `*d_out_emb` and must `cudaFree` it after prefill completes.
-    bool encode(
+    bool encode_subset(
         const ZkviPayload& payload,
+        const std::vector<uint32_t>& image_indices,
         cublasHandle_t cublas,
         cudaStream_t stream,
         __nv_bfloat16** d_out_emb,
         int* out_total_soft
     ) const {
-        if (!loaded || payload.grids.empty()) return false;
-        int total_soft = 0;
-        int max_P = 0;
-        for (const auto& g : payload.grids) {
-            total_soft += static_cast<int>(g.n_soft_tokens);
-            max_P = std::max(max_P, static_cast<int>(g.n_patches));
+        if (!loaded || payload.grids.empty() || image_indices.empty()) return false;
+
+        std::vector<uint32_t> patch_offsets(payload.grids.size(), 0);
+        uint32_t p_acc = 0;
+        for (size_t i = 0; i < payload.grids.size(); ++i) {
+            patch_offsets[i] = p_acc;
+            p_acc += payload.grids[i].n_patches;
         }
-        if (total_soft <= 0 || max_P <= 0) return false;
+
+        struct WorkItem {
+            uint32_t img_idx = 0;
+            uint32_t patch_off = 0;
+            int soft_off = 0;
+            ImageEmbCacheKey key{};
+            const std::vector<uint16_t>* cached = nullptr;
+        };
+        std::vector<WorkItem> items;
+        items.reserve(image_indices.size());
+
+        int total_soft = 0;
+        int max_miss_P = 0;
+        for (uint32_t idx : image_indices) {
+            if (idx >= payload.grids.size()) return false;
+            const auto& g = payload.grids[idx];
+            if (g.n_soft_tokens == 0 || g.n_patches == 0) return false;
+            WorkItem wi;
+            wi.img_idx = idx;
+            wi.patch_off = patch_offsets[idx];
+            wi.soft_off = total_soft;
+            wi.key.grid_h = g.grid_h;
+            wi.key.grid_w = g.grid_w;
+            wi.key.n_patches = g.n_patches;
+            wi.key.n_soft_tokens = g.n_soft_tokens;
+            if (emb_cache.max_bytes() > 0) {
+                hash_zkvi_image_content_128(payload, idx, wi.patch_off, wi.key.h0, wi.key.h1);
+                wi.cached = emb_cache.lookup(wi.key);
+            }
+            if (!wi.cached) {
+                max_miss_P = std::max(max_miss_P, static_cast<int>(g.n_patches));
+            }
+            total_soft += static_cast<int>(g.n_soft_tokens);
+            items.push_back(wi);
+        }
+        if (total_soft <= 0) return false;
 
         __nv_bfloat16* d_out = nullptr;
         if (cudaMalloc(&d_out, (size_t)total_soft * Q4VIS_OUT_DIM * sizeof(__nv_bfloat16)) != cudaSuccess) return false;
 
-        // Reusable per-image scratch buffers sized to max_P
-        int max_S = max_P / 4;
+        // Reusable per-image scratch buffers allocated lazily only if at least one active image misses emb_cache.
         __nv_bfloat16 *d_patches = nullptr, *d_x = nullptr, *d_norm = nullptr, *d_qkv = nullptr;
         __nv_bfloat16 *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_attn = nullptr;
         __nv_bfloat16 *d_proj = nullptr, *d_ffn = nullptr, *d_mm = nullptr;
@@ -891,21 +1161,25 @@ public:
             if (d_coords) cudaFree(d_coords);
         };
 
-        if (cudaMalloc(&d_patches, (size_t)max_P * Q4VIS_PATCH_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-            cudaMalloc(&d_x,       (size_t)max_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-            cudaMalloc(&d_norm,    (size_t)max_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-            cudaMalloc(&d_qkv,     (size_t)max_P * 3 * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-            cudaMalloc(&d_q,       (size_t)max_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-            cudaMalloc(&d_k,       (size_t)max_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-            cudaMalloc(&d_v,       (size_t)max_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-            cudaMalloc(&d_attn,    (size_t)max_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-            cudaMalloc(&d_proj,    (size_t)max_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-            cudaMalloc(&d_ffn,     (size_t)max_P * Q4VIS_FFN_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-            cudaMalloc(&d_mm,      (size_t)max_S * Q4VIS_MERGE_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-            cudaMalloc(&d_coords,  (size_t)max_P * 2 * sizeof(int32_t)) != cudaSuccess) {
-            cleanup();
-            cudaFree(d_out);
-            return false;
+        if (max_miss_P > 0) {
+            int max_S = max_miss_P / 4;
+            if (cudaMalloc(&d_patches, (size_t)max_miss_P * Q4VIS_PATCH_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                cudaMalloc(&d_x,       (size_t)max_miss_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                cudaMalloc(&d_norm,    (size_t)max_miss_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                cudaMalloc(&d_qkv,     (size_t)max_miss_P * 3 * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                cudaMalloc(&d_q,       (size_t)max_miss_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                cudaMalloc(&d_k,       (size_t)max_miss_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                cudaMalloc(&d_v,       (size_t)max_miss_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                cudaMalloc(&d_attn,    (size_t)max_miss_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                cudaMalloc(&d_proj,    (size_t)max_miss_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                cudaMalloc(&d_ffn,     (size_t)max_miss_P * Q4VIS_FFN_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                cudaMalloc(&d_mm,      (size_t)max_S * Q4VIS_MERGE_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                cudaMalloc(&d_coords,  (size_t)max_miss_P * 2 * sizeof(int32_t)) != cudaSuccess) {
+                cleanup();
+                cudaFree(d_out);
+                return false;
+            }
+            cublasSetStream(cublas, stream);
         }
 
         // Row-major C[M, N] = A[M, K] @ B[N, K]^T  <=>  col-major C^T[N, M] = B^T[N, K] @ A^T[K, M]
@@ -923,21 +1197,33 @@ public:
             );
         };
 
-        cublasSetStream(cublas, stream);
-        size_t patch_off = 0;
-        int soft_off = 0;
+        struct PendingCacheInsert {
+            ImageEmbCacheKey key;
+            std::vector<uint16_t> host_bf16;
+        };
+        std::vector<PendingCacheInsert> pending_inserts;
         std::vector<uint16_t> h_bf16;
 
-        for (const auto& g : payload.grids) {
+        for (const auto& wi : items) {
+            const auto& g = payload.grids[wi.img_idx];
             const int P = static_cast<int>(g.n_patches);
             const int S = static_cast<int>(g.n_soft_tokens);
+            __nv_bfloat16* dst_img = d_out + (size_t)wi.soft_off * Q4VIS_OUT_DIM;
+
+            if (wi.cached) {
+                cudaMemcpyAsync(dst_img, wi.cached->data(),
+                                (size_t)S * Q4VIS_OUT_DIM * sizeof(uint16_t),
+                                cudaMemcpyHostToDevice, stream);
+                continue;
+            }
+
             const size_t n_pe = (size_t)P * Q4VIS_PATCH_DIM;
             h_bf16.resize(n_pe);
-            const float* src_p = payload.patches_f32.data() + patch_off * Q4VIS_PATCH_DIM;
+            const float* src_p = payload.patches_f32.data() + (size_t)wi.patch_off * Q4VIS_PATCH_DIM;
             for (size_t i = 0; i < n_pe; ++i) h_bf16[i] = f32_to_bf16_bits(src_p[i]);
 
             cudaMemcpyAsync(d_patches, h_bf16.data(), n_pe * sizeof(uint16_t), cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(d_coords, payload.coords.data() + patch_off * 2,
+            cudaMemcpyAsync(d_coords, payload.coords.data() + (size_t)wi.patch_off * 2,
                             (size_t)P * 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
 
             // 1. Patch embedding + 2D learned pos embed
@@ -979,22 +1265,42 @@ public:
                 int tot = S * Q4VIS_MERGE_DIM;
                 k_q4vis_bias_gelu_tanh<<<(tot + 255) / 256, 256, 0, stream>>>(d_mm, d_mm0_b, S, Q4VIS_MERGE_DIM);
             }
-            __nv_bfloat16* dst_img = d_out + (size_t)soft_off * Q4VIS_OUT_DIM;
             gemm_nt(d_mm, d_mm2_w, dst_img, S, Q4VIS_OUT_DIM, Q4VIS_MERGE_DIM);
             {
                 int tot = S * Q4VIS_OUT_DIM;
                 k_q4vis_add_bias<<<(tot + 255) / 256, 256, 0, stream>>>(dst_img, d_mm2_b, S, Q4VIS_OUT_DIM);
             }
 
-            patch_off += static_cast<size_t>(P);
-            soft_off += S;
+            const size_t emb_elems = (size_t)S * Q4VIS_OUT_DIM;
+            if (emb_cache.max_bytes() >= emb_elems * sizeof(uint16_t)) {
+                pending_inserts.push_back(PendingCacheInsert{wi.key, std::vector<uint16_t>(emb_elems)});
+                cudaMemcpyAsync(pending_inserts.back().host_bf16.data(), dst_img,
+                                emb_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream);
+            }
         }
 
         cudaStreamSynchronize(stream);
+        for (auto& ins : pending_inserts) {
+            emb_cache.insert(ins.key, std::move(ins.host_bf16));
+        }
         cleanup();
         *d_out_emb = d_out;
         *out_total_soft = total_soft;
         return true;
+    }
+
+    // Encode all images in `payload` into newly allocated device buffer `*d_out_emb` ([total_soft, 2048] BF16).
+    // Caller owns `*d_out_emb` and must `cudaFree` it after prefill completes.
+    bool encode(
+        const ZkviPayload& payload,
+        cublasHandle_t cublas,
+        cudaStream_t stream,
+        __nv_bfloat16** d_out_emb,
+        int* out_total_soft
+    ) const {
+        std::vector<uint32_t> all_indices(payload.grids.size());
+        for (size_t i = 0; i < payload.grids.size(); ++i) all_indices[i] = static_cast<uint32_t>(i);
+        return encode_subset(payload, all_indices, cublas, stream, d_out_emb, out_total_soft);
     }
 };
 

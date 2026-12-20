@@ -1055,7 +1055,8 @@ struct Qwen4IQEngine {
         std::vector<int64_t>& out_cache_key_ids,
         int& out_delta,
         int& out_last_image_end,
-        std::string* err = nullptr
+        std::string* err = nullptr,
+        std::vector<q4vis::ImageSpan>* out_spans = nullptr
     ) {
         if (!vision_enc.loaded) {
             if (err) *err = "vision_not_loaded";
@@ -1063,7 +1064,7 @@ struct Qwen4IQEngine {
         }
         if (!q4vis::read_zkvi_shm(vis_shm, out_payload, err)) return false;
         int32_t delta = 0;
-        if (!q4vis::build_qwen4_multimodal_plan(prompt_ids, out_payload.grids, out_mrope_pos, out_vis_map, delta, err)) {
+        if (!q4vis::build_qwen4_multimodal_plan(prompt_ids, out_payload.grids, out_mrope_pos, out_vis_map, delta, err, out_spans)) {
             return false;
         }
         if (!q4vis::build_qwen4_cache_key_ids(prompt_ids, out_payload, out_cache_key_ids, out_last_image_end, err)) {
@@ -1080,13 +1081,36 @@ struct Qwen4IQEngine {
         __nv_bfloat16** out_emb,
         int32_t** out_map,
         int3** out_mrope,
-        std::string* err = nullptr
+        std::string* err = nullptr,
+        int cached_prefix_len = 0,
+        const std::vector<q4vis::ImageSpan>* spans = nullptr
     ) {
         __nv_bfloat16* d_emb = nullptr;
         int n_soft = 0;
-        if (!vision_enc.encode(payload, cublas_h, stream, &d_emb, &n_soft)) {
-            if (err) *err = "vision_encode_failed";
-            return false;
+        q4vis::ActiveVisionPlan active_plan;
+        const std::vector<int32_t>* eff_vis_map = &vis_map;
+
+        if (spans != nullptr && cached_prefix_len > 0) {
+            if (!q4vis::build_active_vision_plan(*spans, payload.grids, mrope_pos.size(), cached_prefix_len, active_plan)) {
+                if (err) *err = "vision_active_plan_failed";
+                return false;
+            }
+            if (active_plan.active_image_indices.empty()) {
+                *out_emb = nullptr;
+                *out_map = nullptr;
+                *out_mrope = nullptr;
+                return true;
+            }
+            if (!vision_enc.encode_subset(payload, active_plan.active_image_indices, cublas_h, stream, &d_emb, &n_soft)) {
+                if (err) *err = "vision_encode_failed";
+                return false;
+            }
+            eff_vis_map = &active_plan.remapped_vis_map;
+        } else {
+            if (!vision_enc.encode(payload, cublas_h, stream, &d_emb, &n_soft)) {
+                if (err) *err = "vision_encode_failed";
+                return false;
+            }
         }
         int32_t* d_map = nullptr;
         int3* d_mrope = nullptr;
@@ -1101,7 +1125,7 @@ struct Qwen4IQEngine {
         }
         std::vector<int3> h_mrope(n);
         for (size_t i = 0; i < n; ++i) h_mrope[i] = make_int3(mrope_pos[i][0], mrope_pos[i][1], mrope_pos[i][2]);
-        cudaMemcpyAsync(d_map, vis_map.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_map, eff_vis_map->data(), n * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(d_mrope, h_mrope.data(), n * sizeof(int3), cudaMemcpyHostToDevice, stream);
         cudaStreamSynchronize(stream);
         *out_emb = d_emb;

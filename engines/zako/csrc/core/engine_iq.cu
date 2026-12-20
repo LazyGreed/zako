@@ -1269,12 +1269,13 @@ int main(int argc, char** argv) {
                 q4vis::ZkviPayload vis_payload;
                 std::vector<std::array<int32_t, 3>> vis_mrope_pos;
                 std::vector<int32_t> vis_map;
+                std::vector<q4vis::ImageSpan> vis_spans;
                 if (!next_r.vis_shm.empty()) {
                     std::string vis_err;
                     if (!eng.prepare_vision_plan_cpu(
                             next_r.vis_shm, next_r.prompt,
                             vis_payload, vis_mrope_pos, vis_map, next_r.cache_key_ids,
-                            next_r.mrope_delta, next_r.last_image_end, &vis_err)) {
+                            next_r.mrope_delta, next_r.last_image_end, &vis_err, &vis_spans)) {
                         if (ipc_any) ipc_error(next_r.id, std::string("vision_error: ") + vis_err);
                         else proto_writer.push(fmt_proto("ERR %s vision_error %s\n", next_r.id.c_str(), vis_err.c_str()));
                         eng.slot_scheduler.release_slot(free_sl);
@@ -1345,12 +1346,13 @@ int main(int argc, char** argv) {
                     next_r.matched_prefix_idx = -1;
                 }
 
-                // Only run the 27L ViT encoder when uncached prefix still overlaps at least one image token!
+                // Only run the 27L ViT encoder on images whose token spans extend past the matched KV prefix (img_end > pf_off).
                 if (!next_r.vis_shm.empty() && next_r.pf_off < next_r.last_image_end) {
                     std::string vis_err;
                     if (!eng.upload_and_encode_vision(
                             vis_payload, vis_mrope_pos, vis_map,
-                            &next_r.d_vis_emb, &next_r.d_vis_map, &next_r.d_mrope_pos, &vis_err)) {
+                            &next_r.d_vis_emb, &next_r.d_vis_map, &next_r.d_mrope_pos, &vis_err,
+                            next_r.pf_off, &vis_spans)) {
                         if (ipc_any) ipc_error(next_r.id, std::string("vision_error: ") + vis_err);
                         else proto_writer.push(fmt_proto("ERR %s vision_error %s\n", next_r.id.c_str(), vis_err.c_str()));
                         eng.release_slot_kv_pages(free_sl);
