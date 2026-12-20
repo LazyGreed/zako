@@ -27,8 +27,9 @@ pub use error::{MmError, Result};
 pub use payload::{
     allow_remote_image_urls, decode_image_url, decode_input_audio,
     extract_multimodal_from_messages, extract_multimodal_from_messages_with_native_audio,
-    has_multimodal_blocks, AudioPayload, ExtractedMultimodal, ImagePayload,
-    MAX_IMAGES_PER_REQUEST, MAX_IMAGE_BYTES,
+    decode_video_url, has_multimodal_blocks, AudioPayload, ExtractedMultimodal, ImagePayload,
+    VideoPayload, MAX_IMAGES_PER_REQUEST, MAX_IMAGE_BYTES, MAX_VIDEOS_PER_REQUEST,
+    MAX_VIDEO_BYTES, VIDEO_PLACEHOLDER_STR,
 };
 pub use shm::{
     is_safe_shm_name, parse_zkvi_bytes, read_vision_shm, serialize_zkvi_bytes, unlink_vision_shm,
@@ -46,7 +47,9 @@ pub use tokens::{
 };
 pub use vision::{
     compute_gemma4_grid, compute_gemma4_grid_with, f32_to_bf16_rne, patchify_rgb8,
-    preprocess_gemma4_image, compute_glimmer_grid, compute_qwen4_grid, preprocess_glimmer_image, preprocess_qwen4_image, GLIMMER_DEFAULT_MAX_SOFT_TOKENS, GLIMMER_MAX_SOFT_TOKENS, GLIMMER_PATCH_DIM, GLIMMER_PATCH_SIZE, GLIMMER_SPATIAL_MERGE, GLIMMER_TEMPORAL_PATCH, QWEN4_DEFAULT_MAX_SOFT_TOKENS, QWEN4_MAX_SOFT_TOKENS, preprocess_gemma4_image_with, Gemma4Grid, ProcessedImage,
+    preprocess_gemma4_image, compute_glimmer_grid, compute_glimmer_video_grid, compute_qwen4_grid,
+    preprocess_glimmer_image, preprocess_glimmer_video, preprocess_glimmer_video_frame_pair,
+    GLIMMER_VIDEO_DEFAULT_FPS, GLIMMER_VIDEO_MAX_FRAMES, GLIMMER_VIDEO_MAX_FRAME_TOKENS, preprocess_qwen4_image, GLIMMER_DEFAULT_MAX_SOFT_TOKENS, GLIMMER_MAX_SOFT_TOKENS, GLIMMER_PATCH_DIM, GLIMMER_PATCH_SIZE, GLIMMER_SPATIAL_MERGE, GLIMMER_TEMPORAL_PATCH, QWEN4_DEFAULT_MAX_SOFT_TOKENS, QWEN4_MAX_SOFT_TOKENS, preprocess_gemma4_image_with, Gemma4Grid, ProcessedImage,
     VisionProfileNs, GEMMA4_MAX_SOFT_TOKENS, GEMMA4_MAX_SUPPORTED_SOFT_TOKENS, GEMMA4_PATCH_DIM,
     GEMMA4_PATCH_SIZE, GEMMA4_POOLING_KERNEL, U8_TO_F32_LUT,
 };

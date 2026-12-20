@@ -1597,7 +1597,7 @@ public:
                                 vision.encode_image(
                                     p_ptr, static_cast<int>(img.grid_h), static_cast<int>(img.grid_w),
                                     d_vis_embeds + static_cast<size_t>(soft_off) * cfg.hidden_size,
-                                    cublas, stream);
+                                    cublas, stream, static_cast<int>(img.n_soft_tokens));
                                 patch_off += img.n_patches;
                                 soft_off  += static_cast<int>(img.n_soft_tokens);
                             }

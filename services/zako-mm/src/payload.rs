@@ -13,6 +13,19 @@ use crate::tokens::IMAGE_PLACEHOLDER_STR;
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum images permitted in a single chat request.
 pub const MAX_IMAGES_PER_REQUEST: usize = 16;
+/// Maximum decoded video byte size (100 MiB).
+pub const MAX_VIDEO_BYTES: usize = 100 * 1024 * 1024;
+/// Maximum videos permitted in a single chat request.
+pub const MAX_VIDEOS_PER_REQUEST: usize = 4;
+/// Placeholder string inserted for each video block before model-specific expansion.
+pub const VIDEO_PLACEHOLDER_STR: &str = "<|video|>";
+
+/// Decoded raw video bytes extracted from a chat message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoPayload {
+    pub data: Vec<u8>,
+    pub mime_type: String,
+}
 
 /// Decoded raw image bytes extracted from a chat message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +49,7 @@ pub struct AudioPayload {
 pub struct ExtractedMultimodal {
     pub messages: Vec<Value>,
     pub images: Vec<ImagePayload>,
+    pub videos: Vec<VideoPayload>,
     pub audio_clips: Vec<AudioPayload>,
 }
 
@@ -58,7 +72,7 @@ pub fn has_multimodal_blocks(messages: &[Value]) -> bool {
         };
         for block in content {
             if let Some(btype) = block.get("type").and_then(Value::as_str) {
-                if matches!(btype, "image_url" | "input_image" | "image" | "input_audio") {
+                if matches!(btype, "image_url" | "input_image" | "image" | "video_url" | "input_video" | "video" | "input_audio") {
                     return true;
                 }
             }
@@ -282,6 +296,60 @@ pub fn decode_input_audio(audio_obj: &Value) -> Result<AudioPayload> {
 /// - Image blocks are replaced with `<|image|>` placeholders in order.
 /// - Audio blocks are optionally transcribed via `transcribe_fn` and spliced as
 ///   `[Audio transcript]: <text>`.
+
+/// Decode a `video_url` (`data:video/...;base64,...` or remote URL if allowed) into raw video bytes.
+pub fn decode_video_url(
+    url: &str,
+    allow_remote_urls: bool,
+    remote_fetcher: Option<&dyn Fn(&str) -> Result<(Vec<u8>, String)>>,
+) -> Result<VideoPayload> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(MmError::invalid_image_data("Empty video_url"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        let Some((header, b64_part)) = rest.split_once(',') else {
+            return Err(MmError::invalid_image_data("Malformed video data URL"));
+        };
+        let mime = header
+            .split(';')
+            .next()
+            .unwrap_or("video/mp4")
+            .trim()
+            .to_ascii_lowercase();
+        let cleaned = strip_ascii_whitespace(b64_part);
+        let data = BASE64_STANDARD
+            .decode(cleaned.as_bytes())
+            .map_err(|e| MmError::invalid_image_data(format!("Invalid video base64: {e}")))?;
+        if data.is_empty() {
+            return Err(MmError::invalid_image_data("Empty video payload"));
+        }
+        if data.len() > MAX_VIDEO_BYTES {
+            return Err(MmError::invalid_image_data(format!(
+                "Video exceeds maximum size ({} bytes > {} bytes)",
+                data.len(),
+                MAX_VIDEO_BYTES
+            )));
+        }
+        return Ok(VideoPayload { data, mime_type: mime });
+    }
+    if !allow_remote_urls {
+        return Err(MmError::remote_image_url_disabled());
+    }
+    let Some(fetcher) = remote_fetcher else {
+        return Err(MmError::remote_image_url_disabled());
+    };
+    let (data, mime) = fetcher(trimmed)?;
+    if data.len() > MAX_VIDEO_BYTES {
+        return Err(MmError::invalid_image_data(format!(
+            "Remote video exceeds maximum size ({} bytes > {} bytes)",
+            data.len(),
+            MAX_VIDEO_BYTES
+        )));
+    }
+    Ok(VideoPayload { data, mime_type: mime })
+}
+
 pub fn extract_multimodal_from_messages(
     messages: &[Value],
     allow_remote_urls: Option<bool>,
@@ -307,6 +375,7 @@ pub fn extract_multimodal_from_messages_with_native_audio(
     let allow_remote = allow_remote_urls.unwrap_or_else(allow_remote_image_urls);
     let mut out_messages = Vec::with_capacity(messages.len());
     let mut images = Vec::new();
+    let mut videos = Vec::new();
     let mut audio_clips = Vec::new();
 
     for raw_msg in messages {
@@ -364,6 +433,23 @@ pub fn extract_multimodal_from_messages_with_native_audio(
                 let payload = decode_image_url(url, detail, allow_remote, remote_fetcher)?;
                 images.push(payload);
                 parts.push(IMAGE_PLACEHOLDER_STR.to_string());
+            } else if matches!(btype, Some("video_url" | "input_video" | "video")) {
+                let url = match block_obj.get("video_url") {
+                    Some(Value::Object(vid_obj)) => vid_obj
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    Some(Value::String(s)) => s.as_str(),
+                    _ => block_obj.get("url").and_then(Value::as_str).unwrap_or(""),
+                };
+                if videos.len() >= MAX_VIDEOS_PER_REQUEST {
+                    return Err(MmError::invalid_image_data(format!(
+                        "Too many videos in request (max {MAX_VIDEOS_PER_REQUEST})"
+                    )));
+                }
+                let payload = decode_video_url(url, allow_remote, remote_fetcher)?;
+                videos.push(payload);
+                parts.push(VIDEO_PLACEHOLDER_STR.to_string());
             } else if btype == Some("input_audio") {
                 let audio_val = match block_obj.get("input_audio") {
                     Some(v) if v.is_object() => v,
@@ -397,6 +483,7 @@ pub fn extract_multimodal_from_messages_with_native_audio(
     Ok(ExtractedMultimodal {
         messages: out_messages,
         images,
+        videos,
         audio_clips,
     })
 }

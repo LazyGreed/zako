@@ -226,6 +226,12 @@ pub fn find_ffmpeg_bin() -> Option<PathBuf> {
     if let Some(found) = find_in_path("ffmpeg") {
         return Some(found);
     }
+    if let Ok(home) = std::env::var("HOME") {
+        let local_ff = PathBuf::from(home).join(".local/bin/ffmpeg");
+        if is_executable_file(&local_ff) {
+            return Some(local_ff);
+        }
+    }
     for static_path in [
         "/usr/bin/ffmpeg",
         "/usr/local/bin/ffmpeg",

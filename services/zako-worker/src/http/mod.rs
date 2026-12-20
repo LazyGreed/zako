@@ -18,7 +18,9 @@ use zako_ipc::{AddRequest, DoneStats};
 use zako_mm::{
     expand_audio_tokens, expand_glimmer_image_tokens, expand_image_tokens, expand_qwen4_image_tokens,
     extract_multimodal_from_messages_with_native_audio, has_multimodal_blocks,
-    preprocess_gemma4_audio, preprocess_gemma4_image_with, preprocess_glimmer_image, preprocess_qwen4_image,
+    preprocess_gemma4_audio, preprocess_gemma4_image_with, preprocess_glimmer_image,
+    preprocess_glimmer_video, preprocess_qwen4_image, GLIMMER_VIDEO_DEFAULT_FPS,
+    GLIMMER_VIDEO_MAX_FRAMES, GLIMMER_VIDEO_MAX_FRAME_TOKENS, VIDEO_PLACEHOLDER_STR,
     IMAGE_PLACEHOLDER_STR,
     validate_wav_bytes, write_audio_shm_with, write_vision_shm_with, AudioShmHandle, SttBackend,
     VisionShmHandle, GEMMA4_AUDIO_FRAME_DIM, GEMMA4_PATCH_DIM, GEMMA4_PATCH_SIZE,
@@ -472,7 +474,7 @@ fn detect_multimodal_needs(raw_msgs: &[serde_json::Value]) -> (bool, bool) {
             for part in parts {
                 if let Some(btype) = part.get("type").and_then(|v| v.as_str()) {
                     match btype {
-                        "image_url" | "image" => needs_vision = true,
+                        "image_url" | "input_image" | "image" | "video_url" | "input_video" | "video" => needs_vision = true,
                         "input_audio" => needs_audio = true,
                         _ => {}
                     }
@@ -518,6 +520,46 @@ fn prepare_multimodal(
         None,
     )?;
 
+    if !extracted.videos.is_empty() && !is_glimmer {
+        return Err(WorkerError::BadRequest(
+            "Video input is currently supported on Muse Glimmer 1.5 models".to_string(),
+        ));
+    }
+
+    // Preprocess images and videos up front, then weave them in exact placeholder order
+    // so `processed` aligns 1-to-1 with every visual placeholder token in `cleaned_messages`.
+    let mut pre_images = Vec::with_capacity(extracted.images.len());
+    for img in &extracted.images {
+        if is_gemma4 {
+            pre_images.push(preprocess_gemma4_image_with(
+                &img.data,
+                GEMMA4_PATCH_SIZE,
+                GEMMA4_POOLING_KERNEL,
+                560,
+            )?);
+        } else if is_glimmer {
+            pre_images.push(preprocess_glimmer_image(
+                &img.data,
+                GLIMMER_DEFAULT_MAX_SOFT_TOKENS,
+            )?);
+        } else {
+            pre_images.push(preprocess_qwen4_image(&img.data, 1024)?);
+        }
+    }
+    let mut pre_videos = Vec::with_capacity(extracted.videos.len());
+    for vid in &extracted.videos {
+        pre_videos.push(preprocess_glimmer_video(
+            &vid.data,
+            GLIMMER_VIDEO_DEFAULT_FPS,
+            GLIMMER_VIDEO_MAX_FRAMES,
+            GLIMMER_VIDEO_MAX_FRAME_TOKENS,
+        )?);
+    }
+
+    let mut img_iter = pre_images.into_iter();
+    let mut vid_iter = pre_videos.into_iter();
+    let mut processed = Vec::new();
+
     let cleaned_messages: Vec<ChatMessage> = extracted
         .messages
         .into_iter()
@@ -527,14 +569,54 @@ fn prepare_multimodal(
                 .get("content")
                 .cloned()
                 .unwrap_or(serde_json::Value::String(String::new()));
-            if !is_gemma4 {
-                if let Some(s) = content.as_str() {
-                    if s.contains(IMAGE_PLACEHOLDER_STR) {
-                        let repl = if is_glimmer { "<|patch|>" } else { "<|image_pad|>" };
-                        content = serde_json::Value::String(
-                            s.replace(IMAGE_PLACEHOLDER_STR, repl),
-                        );
+            if let Some(s) = content.as_str() {
+                if s.contains(IMAGE_PLACEHOLDER_STR) || s.contains(VIDEO_PLACEHOLDER_STR) {
+                    let img_repl = if is_gemma4 {
+                        IMAGE_PLACEHOLDER_STR
+                    } else if is_glimmer {
+                        "<|patch|>"
+                    } else {
+                        "<|image_pad|>"
+                    };
+                    let mut out = String::with_capacity(s.len() + 64);
+                    let mut rest = s;
+                    while !rest.is_empty() {
+                        let next_img = rest.find(IMAGE_PLACEHOLDER_STR);
+                        let next_vid = rest.find(VIDEO_PLACEHOLDER_STR);
+                        match (next_img, next_vid) {
+                            (Some(i), Some(v_pos)) if i <= v_pos => {
+                                out.push_str(&rest[..i]);
+                                out.push_str(img_repl);
+                                if let Some(im) = img_iter.next() {
+                                    processed.push(im);
+                                }
+                                rest = &rest[i + IMAGE_PLACEHOLDER_STR.len()..];
+                            }
+                            (Some(i), None) => {
+                                out.push_str(&rest[..i]);
+                                out.push_str(img_repl);
+                                if let Some(im) = img_iter.next() {
+                                    processed.push(im);
+                                }
+                                rest = &rest[i + IMAGE_PLACEHOLDER_STR.len()..];
+                            }
+                            (_, Some(v_pos)) => {
+                                out.push_str(&rest[..v_pos]);
+                                if let Some(pairs) = vid_iter.next() {
+                                    for (pair_img, ts_sec) in pairs {
+                                        out.push_str(&format!("{ts_sec:.1}s<|patch|>"));
+                                        processed.push(pair_img);
+                                    }
+                                }
+                                rest = &rest[v_pos + VIDEO_PLACEHOLDER_STR.len()..];
+                            }
+                            (None, None) => {
+                                out.push_str(rest);
+                                break;
+                            }
+                        }
                     }
+                    content = serde_json::Value::String(out);
                 }
             }
             if let Some(serde_json::Value::Object(mut obj)) = raw_msgs.get(idx).cloned() {
@@ -560,28 +642,11 @@ fn prepare_multimodal(
             }
         })
         .collect();
+    for im in img_iter {
+        processed.push(im);
+    }
 
-    let (vis_handle, vis_soft_counts) = if !extracted.images.is_empty() {
-        let mut processed = Vec::with_capacity(extracted.images.len());
-        // Use 560 soft tokens (2x pixel area vs 280 default, within Gemma 4's 1120 native cap)
-        // for sharper OCR on dense scripts (e.g. Khmer stacked subscripts) while keeping encode <20ms.
-        for img in &extracted.images {
-            if is_gemma4 {
-                processed.push(preprocess_gemma4_image_with(
-                    &img.data,
-                    GEMMA4_PATCH_SIZE,
-                    GEMMA4_POOLING_KERNEL,
-                    560,
-                )?);
-            } else if is_glimmer {
-                processed.push(preprocess_glimmer_image(
-                    &img.data,
-                    GLIMMER_DEFAULT_MAX_SOFT_TOKENS,
-                )?);
-            } else {
-                processed.push(preprocess_qwen4_image(&img.data, 1024)?);
-            }
-        }
+    let (vis_handle, vis_soft_counts) = if !processed.is_empty() {
         let patch_dim = if is_glimmer {
             GLIMMER_PATCH_DIM
         } else {

@@ -437,6 +437,31 @@ __global__ void glimmer_vis_perception_rmsnorm_kernel(
 // ============================================================================
 // GlimmerVisionEncoder
 // ============================================================================
+
+// 2x2 spatial average pool over [H_m, W_m, D] -> [H_m/2, W_m/2, D] for Muse Glimmer video_compression_ratio=4
+__global__ void glimmer_vis_video_pool2x2_kernel(
+    const float* __restrict__ src,
+    float*       __restrict__ dst,
+    int H_m, int W_m, int D)
+{
+    int out_idx = blockIdx.x;
+    int W_o = W_m >> 1;
+    int oy = out_idx / W_o;
+    int ox = out_idx % W_o;
+    int r00 = (2 * oy)     * W_m + (2 * ox);
+    int r01 = (2 * oy)     * W_m + (2 * ox + 1);
+    int r10 = (2 * oy + 1) * W_m + (2 * ox);
+    int r11 = (2 * oy + 1) * W_m + (2 * ox + 1);
+    const float* s00 = src + static_cast<int64_t>(r00) * D;
+    const float* s01 = src + static_cast<int64_t>(r01) * D;
+    const float* s10 = src + static_cast<int64_t>(r10) * D;
+    const float* s11 = src + static_cast<int64_t>(r11) * D;
+    float* out = dst + static_cast<int64_t>(out_idx) * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        out[d] = 0.25f * (s00[d] + s01[d] + s10[d] + s11[d]);
+    }
+}
+
 class GlimmerVisionEncoder {
 public:
     static constexpr int kNumLayers  = 50;
@@ -482,7 +507,8 @@ public:
     __nv_bfloat16* d_merged   = nullptr;
     __nv_bfloat16* d_ad1      = nullptr;
     __nv_bfloat16* d_ad2      = nullptr;
-    __nv_bfloat16* d_out_bf16 = nullptr;
+    __nv_bfloat16* d_out_bf16     = nullptr;
+    float*         d_out_unpooled = nullptr;
     int*           d_win_idx  = nullptr;
     int*           d_rev_idx  = nullptr;
     int*           d_pos_wh   = nullptr;
@@ -580,6 +606,7 @@ public:
         d_ad1      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(M) * kProjDim * 2));
         d_ad2      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(M) * kProjDim * 2));
         d_out_bf16 = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(M) * kTextDim * 2));
+        d_out_unpooled = static_cast<float*>(alloc(static_cast<size_t>(M) * kTextDim * sizeof(float)));
         d_win_idx  = static_cast<int*>(alloc(static_cast<size_t>(cap_patches) * 4));
         d_rev_idx  = static_cast<int*>(alloc(static_cast<size_t>(cap_patches) * 4));
         d_pos_wh   = static_cast<int*>(alloc(static_cast<size_t>(cap_patches) * 2 * 4));
@@ -606,7 +633,8 @@ public:
 
     // Encode one image [H_p * W_p, 1176] BF16 -> [(H_p/2)*(W_p/2), 6656] FP32 in d_out_fp32
     void encode_image(const __nv_bfloat16* h_patches, int H_p, int W_p,
-                      float* d_out_fp32, cublasHandle_t cublas, cudaStream_t stream) {
+                      float* d_out_fp32, cublasHandle_t cublas, cudaStream_t stream,
+                      int target_soft_tokens = -1) {
         int N = H_p * W_p;
         int M = (H_p / 2) * (W_p / 2);
         ensure_scratch(N);
@@ -708,7 +736,13 @@ public:
         glimmer_vis_add_bias_gelu_kernel<<<blk_ad, 256, 0, stream>>>(d_ad2, nullptr, M, kProjDim);
         gemm_bf16(cublas, d_ad2, proj_w, d_out_bf16, M, kTextDim, kProjDim);
 
-        glimmer_vis_perception_rmsnorm_kernel<<<M, 256, 0, stream>>>(d_out_bf16, d_out_fp32, M, kTextDim, kEps);
+        if (target_soft_tokens > 0 && target_soft_tokens * 4 == M && (H_p % 4 == 0) && (W_p % 4 == 0)) {
+            glimmer_vis_perception_rmsnorm_kernel<<<M, 256, 0, stream>>>(d_out_bf16, d_out_unpooled, M, kTextDim, kEps);
+            glimmer_vis_video_pool2x2_kernel<<<target_soft_tokens, 256, 0, stream>>>(
+                d_out_unpooled, d_out_fp32, H_p / 2, W_p / 2, kTextDim);
+        } else {
+            glimmer_vis_perception_rmsnorm_kernel<<<M, 256, 0, stream>>>(d_out_bf16, d_out_fp32, M, kTextDim, kEps);
+        }
     }
 };
 

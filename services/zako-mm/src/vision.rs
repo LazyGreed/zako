@@ -769,6 +769,221 @@ pub fn preprocess_qwen4_image(image_bytes: &[u8], max_soft_tokens: u32) -> Resul
     })
 }
 
+
+/// Muse Glimmer 1.5 default video sampling rate (2.0 fps per `processor_config.json`).
+pub const GLIMMER_VIDEO_DEFAULT_FPS: f32 = 2.0;
+/// Muse Glimmer 1.5 hard frame cap (`num_frames: 600` per `processor_config.json`).
+pub const GLIMMER_VIDEO_MAX_FRAMES: usize = 600;
+/// Muse Glimmer 1.5 per-frame-pair compressed visual token cap (`max_video_frame_tokens: 256`).
+pub const GLIMMER_VIDEO_MAX_FRAME_TOKENS: u32 = 256;
+
+/// Compute aspect-preserving `56px`-aligned grid dimensions for Muse Glimmer video frame pairs
+/// (`patch=14, merge=2, video_compression_ratio=4` -> `4x4` patch cells = `56px` stride).
+pub fn compute_glimmer_video_grid(
+    orig_h: u32,
+    orig_w: u32,
+    max_soft_tokens: u32,
+) -> Result<Gemma4Grid> {
+    if orig_h == 0 || orig_w == 0 {
+        return Err(MmError::invalid_image_data("Video frame has zero width or height"));
+    }
+    let stride = GLIMMER_PATCH_SIZE * GLIMMER_SPATIAL_MERGE * 2; // 56px
+    let cap_u32 = max_soft_tokens.clamp(1, GLIMMER_VIDEO_MAX_FRAME_TOKENS);
+    let cap = cap_u32 as f64;
+    let max_pixels = cap * (stride as f64) * (stride as f64);
+    let orig_pixels = (orig_h as f64) * (orig_w as f64);
+    let scale = if orig_pixels > max_pixels {
+        (max_pixels / orig_pixels).sqrt()
+    } else {
+        1.0
+    };
+    let mut cell_h = ((orig_h as f64 * scale) / stride as f64).round().max(1.0) as u32;
+    let mut cell_w = ((orig_w as f64 * scale) / stride as f64).round().max(1.0) as u32;
+    while cell_h.saturating_mul(cell_w) > cap_u32 {
+        if cell_h >= cell_w && cell_h > 1 {
+            cell_h -= 1;
+        } else if cell_w > 1 {
+            cell_w -= 1;
+        } else {
+            break;
+        }
+    }
+    let grid_h = cell_h * 4;
+    let grid_w = cell_w * 4;
+    Ok(Gemma4Grid {
+        target_h: grid_h * GLIMMER_PATCH_SIZE,
+        target_w: grid_w * GLIMMER_PATCH_SIZE,
+        grid_h,
+        grid_w,
+        n_soft_tokens: cell_h * cell_w,
+    })
+}
+
+/// Preprocess a 2-frame video pair for Muse Glimmer 1.5 Vision (`t=0` from frame0, `t=1` from frame1,
+/// `56px` cell alignment, `n_soft_tokens = (grid_h/4)*(grid_w/4)` for 2x2 post-ViT spatial pooling).
+pub fn preprocess_glimmer_video_frame_pair(
+    frame0_bytes: &[u8],
+    frame1_bytes: &[u8],
+    max_soft_tokens: u32,
+) -> Result<ProcessedImage> {
+    let t0 = Instant::now();
+    let img0 = decode_image_bounded(frame0_bytes)?.to_rgb8();
+    let img1 = decode_image_bounded(frame1_bytes)?.to_rgb8();
+    let t_dec = Instant::now();
+
+    let (orig_w, orig_h) = img0.dimensions();
+    check_decoded_image_dimensions(orig_w, orig_h)?;
+    let grid = compute_glimmer_video_grid(orig_h, orig_w, max_soft_tokens)?;
+
+    let resize_one = |img: image::RgbImage| -> Result<Vec<u8>> {
+        let (w, h) = img.dimensions();
+        let src = Image::from_vec_u8(w, h, img.into_raw(), PixelType::U8x3)
+            .map_err(|e| MmError::invalid_image_data(format!("Invalid video RGB buffer: {e}")))?;
+        let mut dst = Image::new(grid.target_w, grid.target_h, PixelType::U8x3);
+        let mut resizer = Resizer::new();
+        let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom));
+        resizer
+            .resize(&src, &mut dst, Some(&opts))
+            .map_err(|e| MmError::invalid_image_data(format!("Video frame resize failed: {e}")))?;
+        Ok(dst.into_vec())
+    };
+    let rgb0 = resize_one(img0)?;
+    let rgb1 = resize_one(img1)?;
+    let t_res = Instant::now();
+
+    let w = grid.target_w as usize;
+    let gh = grid.grid_h as usize;
+    let gw = grid.grid_w as usize;
+    let ps = GLIMMER_PATCH_SIZE as usize; // 14
+    let plane = ps * ps; // 196
+    let frame_dim = 3 * plane; // 588
+    let patch_dim = GLIMMER_PATCH_DIM as usize; // 1176
+    let n_patches = gh * gw;
+    let mut patches_f32 = vec![0.0f32; n_patches * patch_dim];
+    let mut coords_i32 = vec![[0i32; 2]; n_patches];
+
+    let mut p_idx = 0usize;
+    for py in 0..gh {
+        for px in 0..gw {
+            coords_i32[p_idx] = [py as i32, px as i32];
+            let dst_off = p_idx * patch_dim;
+            for y in 0..ps {
+                let row_off = ((py * ps + y) * w + px * ps) * 3;
+                for x in 0..ps {
+                    let s = row_off + x * 3;
+                    let pix = y * ps + x;
+                    // t = 0 (frame0)
+                    patches_f32[dst_off + pix] = (rgb0[s] as f32) * (1.0 / 127.5) - 1.0;
+                    patches_f32[dst_off + plane + pix] = (rgb0[s + 1] as f32) * (1.0 / 127.5) - 1.0;
+                    patches_f32[dst_off + 2 * plane + pix] = (rgb0[s + 2] as f32) * (1.0 / 127.5) - 1.0;
+                    // t = 1 (frame1)
+                    patches_f32[dst_off + frame_dim + pix] = (rgb1[s] as f32) * (1.0 / 127.5) - 1.0;
+                    patches_f32[dst_off + frame_dim + plane + pix] = (rgb1[s + 1] as f32) * (1.0 / 127.5) - 1.0;
+                    patches_f32[dst_off + frame_dim + 2 * plane + pix] = (rgb1[s + 2] as f32) * (1.0 / 127.5) - 1.0;
+                }
+            }
+            p_idx += 1;
+        }
+    }
+    let t_end = Instant::now();
+    Ok(ProcessedImage {
+        patches_f32,
+        coords_i32,
+        grid_h: grid.grid_h,
+        grid_w: grid.grid_w,
+        n_patches: n_patches as u32,
+        n_soft_tokens: grid.n_soft_tokens,
+        patch_dim: GLIMMER_PATCH_DIM,
+        profile_ns: VisionProfileNs {
+            decode_ns: (t_dec - t0).as_nanos() as u64,
+            resize_ns: (t_res - t_dec).as_nanos() as u64,
+            patchify_ns: (t_end - t_res).as_nanos() as u64,
+            total_ns: (t_end - t0).as_nanos() as u64,
+        },
+    })
+}
+
+/// Decode an MP4/WebM video via `ffmpeg` at `fps` (default 2.0, max 600 frames), pair consecutive
+/// frames `(2k, 2k+1)` with timestamps, and return preprocessed `ProcessedImage` grids.
+pub fn preprocess_glimmer_video(
+    video_bytes: &[u8],
+    fps: f32,
+    max_frames: usize,
+    max_soft_tokens: u32,
+) -> Result<Vec<(ProcessedImage, f32)>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static VID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let ffmpeg = crate::audio::find_ffmpeg_bin().ok_or_else(|| {
+        MmError::invalid_image_data("ffmpeg binary not found (install to ~/.local/bin/ffmpeg or set ZAKO_FFMPEG_BIN)")
+    })?;
+    let fps = if fps > 0.0 && fps.is_finite() { fps } else { GLIMMER_VIDEO_DEFAULT_FPS };
+    let cap = max_frames.clamp(1, GLIMMER_VIDEO_MAX_FRAMES);
+
+    let seq = VID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::path::PathBuf::from(format!("/dev/shm/zako_vid_{}_{}", std::process::id(), seq));
+    struct TmpDirGuard(std::path::PathBuf);
+    impl Drop for TmpDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| MmError::invalid_image_data(format!("Failed to create video temp dir: {e}")))?;
+    let _guard = TmpDirGuard(tmp_dir.clone());
+
+    let in_path = tmp_dir.join("input.bin");
+    std::fs::write(&in_path, video_bytes)
+        .map_err(|e| MmError::invalid_image_data(format!("Failed to write temp video: {e}")))?;
+    let out_pattern = tmp_dir.join("frame_%04d.png");
+
+    let output = std::process::Command::new(&ffmpeg)
+        .args([
+            "-v", "error",
+            "-i", &in_path.to_string_lossy(),
+            "-vf", &format!("fps={fps}"),
+            "-frames:v", &cap.to_string(),
+            &out_pattern.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|e| MmError::invalid_image_data(format!("Failed to launch ffmpeg: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(MmError::invalid_image_data(format!(
+            "ffmpeg video decode failed: {}",
+            stderr.trim()
+        )));
+    }
+
+    let mut frame_paths: Vec<std::path::PathBuf> = std::fs::read_dir(&tmp_dir)
+        .map_err(|e| MmError::invalid_image_data(format!("Failed to read extracted frames: {e}")))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
+        .collect();
+    frame_paths.sort();
+    if frame_paths.is_empty() {
+        return Err(MmError::invalid_image_data("ffmpeg extracted zero video frames"));
+    }
+
+    let mut pairs = Vec::with_capacity((frame_paths.len() + 1) / 2);
+    let mut idx = 0usize;
+    while idx < frame_paths.len() {
+        let f0 = std::fs::read(&frame_paths[idx])
+            .map_err(|e| MmError::invalid_image_data(format!("Failed to read frame {idx}: {e}")))?;
+        let f1 = if idx + 1 < frame_paths.len() {
+            std::fs::read(&frame_paths[idx + 1])
+                .map_err(|e| MmError::invalid_image_data(format!("Failed to read frame {}: {e}", idx + 1)))?
+        } else {
+            f0.clone()
+        };
+        let ts_sec = (idx as f32) / fps;
+        let proc_img = preprocess_glimmer_video_frame_pair(&f0, &f1, max_soft_tokens)?;
+        pairs.push((proc_img, ts_sec));
+        idx += 2;
+    }
+    Ok(pairs)
+}
+
 #[cfg(test)]
 mod qwen4_vision_tests {
     use super::*;
