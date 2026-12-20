@@ -107,11 +107,20 @@ inline void Qwen4IQEngine::init(
             }
         }
     }
-    ple_on_demand = (ram_cap_mb <= 30000) || hw_profile.unified_memory;
+    const bool high_ram_unified = hw_profile.unified_memory && host_avail_ram_mb >= 48000 &&
+                                  !(std::getenv("ZAKO_RAM_CAP_MB") || std::getenv("BW_RAM_CAP_MB"));
+    if (high_ram_unified) {
+        ram_cap_mb = std::max(ram_cap_mb, 49152);
+        alloc_ledger.configure_caps(std::max(hw_profile.max_vram_cap_mb, 49152), ram_cap_mb, true);
+    }
+    ple_on_demand = (ram_cap_mb <= 30000) || (hw_profile.unified_memory && !high_ram_unified);
     embed_on_demand = (ram_cap_mb <= 22000) && !hw_profile.unified_memory;
     if (const char* e = std::getenv("BW_EMBED_ON_DEMAND")) embed_on_demand = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_PLE_ON_DEMAND")) {
-        if (ram_cap_mb > 22000 && !hw_profile.unified_memory) ple_on_demand = (atoi(e) != 0);
+        if (ram_cap_mb > 22000 && (!hw_profile.unified_memory || high_ram_unified)) ple_on_demand = (atoi(e) != 0);
+    }
+    if (high_ram_unified && !ple_on_demand) {
+        use_batch_cudagraph = true;
     }
     if (const char* e = std::getenv("BW_STAGE_DECODE_CACHE")) use_stage_decode_cache = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_NVME_OVERLAP")) use_nvme_overlap = (atoi(e) != 0);
@@ -724,7 +733,7 @@ inline void Qwen4IQEngine::init(
     }
     {
         int hard_vcap_mb = hw_profile.unified_memory
-            ? std::max(hw_profile.default_vram_mb, hw_profile.max_vram_cap_mb - 1024)
+            ? std::max(hw_profile.default_vram_mb, std::max(hw_profile.max_vram_cap_mb, ram_cap_mb) - 1024)
             : hw_profile.default_vram_mb;
         const bool allow_overcap = (std::getenv("ZAKO_ALLOW_OVERCAP_VRAM") && atoi(std::getenv("ZAKO_ALLOW_OVERCAP_VRAM")) != 0);
         const int phys_max_mb = (int)(total_b >> 20) - std::max(256, vram_reserve_mb);

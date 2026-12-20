@@ -164,7 +164,11 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     const half* __restrict__ Vs_tail = nullptr,
     const uint8_t* __restrict__ d_tree_anc_mask = nullptr,
     int tree_base_pos = 0,
-    int tree_vt = 0
+    int tree_vt = 0,
+    const void* const* __restrict__ k_page_ptrs = nullptr,
+    const void* const* __restrict__ v_page_ptrs = nullptr,
+    const half* const* __restrict__ ks_page_ptrs = nullptr,
+    const half* const* __restrict__ vs_page_ptrs = nullptr
 ) {
     int b  = blockIdx.x;
     int kh = blockIdx.y;
@@ -246,11 +250,19 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
             int kt = idx >> 5, c = (idx & 31) * 8;
             int pos = s_pos[kt];
             if (pos >= 0) {
-                size_t kv_base = (size_t)pos * 2 + kh;
+                const bool tl = (K_tail != nullptr && s_tail[kt] != 0);
+                const bool use_pp = (!tl && k_page_ptrs != nullptr && slot_page_table != nullptr);
+                const int phys_pg = use_pp ? (pos >> 8) : 0;
+                const int tok_p   = use_pp ? (pos & 255) : pos;
+                const void* K_src  = use_pp ? k_page_ptrs[phys_pg] : K_cache;
+                const void* V_src  = use_pp ? v_page_ptrs[phys_pg] : V_cache;
+                const half* Ks_src = (use_pp && ks_page_ptrs != nullptr) ? ks_page_ptrs[phys_pg] : K_scales;
+                const half* Vs_src = (use_pp && vs_page_ptrs != nullptr) ? vs_page_ptrs[phys_pg] : V_scales;
+                size_t kv_base = (size_t)tok_p * 2 + kh;
                 half2 hk[4], hv[4];
                 if constexpr (KV_MODE == 0) {
-                    uint4 ku = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(K_cache) + kv_base * 256 + c);
-                    uint4 vu = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(V_cache) + kv_base * 256 + c);
+                    uint4 ku = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(K_src) + kv_base * 256 + c);
+                    uint4 vu = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(V_src) + kv_base * 256 + c);
                     const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&ku);
                     const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vu);
                     #pragma unroll
@@ -261,10 +273,10 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
                     }
                 } else if constexpr (KV_MODE == 1) {
                     int blk32 = c >> 5;
-                    float ksc = __half2float(K_scales[kv_base * 8 + blk32]);
-                    float vsc = __half2float(V_scales[kv_base * 8 + blk32]);
-                    uint2 ku = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(K_cache) + kv_base * 256 + c);
-                    uint2 vu = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(V_cache) + kv_base * 256 + c);
+                    float ksc = __half2float(Ks_src[kv_base * 8 + blk32]);
+                    float vsc = __half2float(Vs_src[kv_base * 8 + blk32]);
+                    uint2 ku = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(K_src) + kv_base * 256 + c);
+                    uint2 vu = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(V_src) + kv_base * 256 + c);
                     const int8_t* kp = reinterpret_cast<const int8_t*>(&ku);
                     const int8_t* vp = reinterpret_cast<const int8_t*>(&vu);
                     #pragma unroll
@@ -274,11 +286,10 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
                     }
                 } else {
                     int blk32 = c >> 5;
-                    const bool tl = (K_tail != nullptr && s_tail[kt] != 0);
-                    const half* Ksc_p = tl ? Ks_tail : K_scales;
-                    const half* Vsc_p = tl ? Vs_tail : V_scales;
-                    const uint8_t* Kc_p = reinterpret_cast<const uint8_t*>(tl ? K_tail : K_cache);
-                    const uint8_t* Vc_p = reinterpret_cast<const uint8_t*>(tl ? V_tail : V_cache);
+                    const half* Ksc_p = tl ? Ks_tail : Ks_src;
+                    const half* Vsc_p = tl ? Vs_tail : Vs_src;
+                    const uint8_t* Kc_p = reinterpret_cast<const uint8_t*>(tl ? K_tail : K_src);
+                    const uint8_t* Vc_p = reinterpret_cast<const uint8_t*>(tl ? V_tail : V_src);
                     float ksc = __half2float(Ksc_p[kv_base * 8 + blk32]);
                     float vsc = __half2float(Vsc_p[kv_base * 8 + blk32]);
                     uint32_t kw = *reinterpret_cast<const uint32_t*>(Kc_p + kv_base * 128 + (c >> 1));
@@ -395,7 +406,11 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_qt_iq(
     float* __restrict__ part_m,
     float* __restrict__ part_l,
     const int* __restrict__ d_base_pos, int base_pos_imm, int B,
-    const int* __restrict__ slot_page_table = nullptr
+    const int* __restrict__ slot_page_table = nullptr,
+    const void* const* __restrict__ k_page_ptrs = nullptr,
+    const void* const* __restrict__ v_page_ptrs = nullptr,
+    const half* const* __restrict__ ks_page_ptrs = nullptr,
+    const half* const* __restrict__ vs_page_ptrs = nullptr
 ) {
     int b0 = blockIdx.x * QT;
     int kh = blockIdx.y;
@@ -452,11 +467,17 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_qt_iq(
 
     int d_base = wid * 64;
 
+    const bool use_pp = (k_page_ptrs != nullptr && slot_page_table != nullptr);
     for (int ii = 0; ii < max_valid; ii += 16) {
+        const int tile_phys_pg = use_pp ? slot_page_table[ii >> 8] : 0;
+        const void* K_src  = use_pp ? k_page_ptrs[tile_phys_pg] : K_cache;
+        const void* V_src  = use_pp ? v_page_ptrs[tile_phys_pg] : V_cache;
+        const half* Ks_src = (use_pp && ks_page_ptrs != nullptr) ? ks_page_ptrs[tile_phys_pg] : K_scales;
+        const half* Vs_src = (use_pp && vs_page_ptrs != nullptr) ? vs_page_ptrs[tile_phys_pg] : V_scales;
         if (tid < 16) {
             int pos = ii + tid;
             int phys_pos = (pos < max_valid)
-                ? ((slot_page_table != nullptr) ? ((slot_page_table[pos >> 8] << 8) | (pos & 255)) : pos)
+                ? (use_pp ? (pos & 255) : ((slot_page_table != nullptr) ? ((slot_page_table[pos >> 8] << 8) | (pos & 255)) : pos))
                 : -1;
             s_pos[tid] = phys_pos;
         }
@@ -469,8 +490,8 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_qt_iq(
                 size_t kv_base = (size_t)pos * 2 + kh;
                 half2 hk[4], hv[4];
                 if constexpr (KV_MODE == 0) {
-                    uint4 ku = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(K_cache) + kv_base * 256 + c);
-                    uint4 vu = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(V_cache) + kv_base * 256 + c);
+                    uint4 ku = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(K_src) + kv_base * 256 + c);
+                    uint4 vu = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(V_src) + kv_base * 256 + c);
                     const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&ku);
                     const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vu);
                     #pragma unroll
@@ -481,10 +502,10 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_qt_iq(
                     }
                 } else if constexpr (KV_MODE == 1) {
                     int blk32 = c >> 5;
-                    float ksc = __half2float(K_scales[kv_base * 8 + blk32]);
-                    float vsc = __half2float(V_scales[kv_base * 8 + blk32]);
-                    uint2 ku = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(K_cache) + kv_base * 256 + c);
-                    uint2 vu = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(V_cache) + kv_base * 256 + c);
+                    float ksc = __half2float(Ks_src[kv_base * 8 + blk32]);
+                    float vsc = __half2float(Vs_src[kv_base * 8 + blk32]);
+                    uint2 ku = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(K_src) + kv_base * 256 + c);
+                    uint2 vu = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(V_src) + kv_base * 256 + c);
                     const int8_t* kp = reinterpret_cast<const int8_t*>(&ku);
                     const int8_t* vp = reinterpret_cast<const int8_t*>(&vu);
                     #pragma unroll
@@ -494,10 +515,10 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_qt_iq(
                     }
                 } else {
                     int blk32 = c >> 5;
-                    float ksc = __half2float(K_scales[kv_base * 8 + blk32]);
-                    float vsc = __half2float(V_scales[kv_base * 8 + blk32]);
-                    uint32_t kw = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(K_cache) + kv_base * 128 + (c >> 1));
-                    uint32_t vw = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(V_cache) + kv_base * 128 + (c >> 1));
+                    float ksc = __half2float(Ks_src[kv_base * 8 + blk32]);
+                    float vsc = __half2float(Vs_src[kv_base * 8 + blk32]);
+                    uint32_t kw = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(K_src) + kv_base * 128 + (c >> 1));
+                    uint32_t vw = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(V_src) + kv_base * 128 + (c >> 1));
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         uint8_t kb = (uint8_t)((kw >> (j * 8)) & 0xFFu);
