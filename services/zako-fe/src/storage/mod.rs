@@ -294,7 +294,9 @@ impl AccessStore {
 
     pub fn list_settings(&self) -> Result<Vec<SettingRecord>, StorageError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT key, value FROM settings ORDER BY key ASC")?;
+            let mut stmt = conn.prepare(
+                "SELECT key, value FROM settings WHERE key NOT LIKE '\\_%' ESCAPE '\\' AND key != 'session_secret' ORDER BY key ASC",
+            )?;
             let rows = stmt.query_map([], |r| {
                 Ok(SettingRecord {
                     key: r.get(0)?,

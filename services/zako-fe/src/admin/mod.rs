@@ -216,40 +216,89 @@ pub fn handle_consume_pi_setup(token: &str) -> Response<RespBody> {
     }
 }
 
-const CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; img-src 'self' data:; connect-src 'self'; font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net; frame-ancestors 'none'";
+const CSP_HEADER: &str = "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; img-src 'self' data:; connect-src 'self'; font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 const LOGIN_WINDOW_SECS: f64 = 300.0;
 const LOGIN_MAX_FAILURES: usize = 10;
+const LOGIN_MAX_ENTRIES: usize = 10_000;
 static LOGIN_FAILURES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<f64>>>> = std::sync::OnceLock::new();
 
-fn login_rate_limit_key(headers: &HeaderMap, ident: &str, trust_proxy: bool) -> String {
+fn is_valid_role(role: &str) -> bool {
+    matches!(role, "user" | "admin" | "super_admin")
+}
+
+fn is_internal_setting_key(key: &str) -> bool {
+    key.starts_with('_') || key == "session_secret"
+}
+
+fn login_rate_limit_key(
+    headers: &HeaderMap,
+    ident: &str,
+    trust_proxy: bool,
+    peer_ip: Option<std::net::IpAddr>,
+) -> String {
+    let peer_str = peer_ip.map(|ip| ip.to_string());
     let ip = if trust_proxy {
-        headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("direct")
-    } else {
         headers
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                headers
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.split(',').rev().map(str::trim).find(|p| !p.is_empty()))
+            })
+            .or(peer_str.as_deref())
             .unwrap_or("direct")
+    } else {
+        peer_str.as_deref().unwrap_or("direct")
     };
     format!("{}|{}", ip, ident.to_ascii_lowercase())
+}
+
+fn prune_login_failures(
+    map: &mut std::collections::HashMap<String, Vec<f64>>,
+    now: f64,
+) {
+    let cutoff = now - LOGIN_WINDOW_SECS;
+    map.retain(|_, ts| {
+        ts.retain(|t| *t > cutoff);
+        !ts.is_empty()
+    });
+}
+
+fn record_login_failure_in(
+    map: &mut std::collections::HashMap<String, Vec<f64>>,
+    key: &str,
+    now: f64,
+    max_entries: usize,
+) {
+    prune_login_failures(map, now);
+    if !map.contains_key(key) && map.len() >= max_entries {
+        if let Some(evict_key) = map
+            .iter()
+            .min_by(|a, b| {
+                let a_last = a.1.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let b_last = b.1.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                a_last.partial_cmp(&b_last).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&evict_key);
+        }
+    }
+    let entry = map.entry(key.to_string()).or_default();
+    if entry.len() < LOGIN_MAX_FAILURES {
+        entry.push(now);
+    }
 }
 
 fn check_login_rate_limit(key: &str, now: f64) -> Option<u64> {
     let map = LOGIN_FAILURES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let Ok(mut guard) = map.lock() else { return None };
-    let cutoff = now - LOGIN_WINDOW_SECS;
-    guard.retain(|_, ts| {
-        ts.retain(|t| *t > cutoff);
-        !ts.is_empty()
-    });
+    prune_login_failures(&mut guard, now);
     if let Some(ts) = guard.get(key) {
         if ts.len() >= LOGIN_MAX_FAILURES {
             let oldest = ts.iter().copied().fold(f64::INFINITY, f64::min);
@@ -263,10 +312,7 @@ fn check_login_rate_limit(key: &str, now: f64) -> Option<u64> {
 fn record_login_failure(key: &str, now: f64) {
     let map = LOGIN_FAILURES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     if let Ok(mut guard) = map.lock() {
-        let cutoff = now - LOGIN_WINDOW_SECS;
-        let entry = guard.entry(key.to_string()).or_default();
-        entry.retain(|t| *t > cutoff);
-        entry.push(now);
+        record_login_failure_in(&mut guard, key, now, LOGIN_MAX_ENTRIES);
     }
 }
 
@@ -883,6 +929,18 @@ pub fn handle_admin_route(
     headers: &HeaderMap,
     body_bytes: &Bytes,
 ) -> Option<Response<RespBody>> {
+    handle_admin_route_with_peer(state, method, path, uri, headers, body_bytes, None)
+}
+
+pub fn handle_admin_route_with_peer(
+    state: Arc<FeState>,
+    method: &Method,
+    path: &str,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body_bytes: &Bytes,
+    peer_ip: Option<std::net::IpAddr>,
+) -> Option<Response<RespBody>> {
     // Only handle UI assets if request is GET/HEAD.
     if *method == Method::GET || *method == Method::HEAD {
         if let Some(asset_resp) = serve_ui_asset(&state, path, uri, headers) {
@@ -929,7 +987,7 @@ pub fn handle_admin_route(
         if ident.is_empty() || password.is_empty() {
             return Some(bad_req("username and password required"));
         }
-        let rl_key = login_rate_limit_key(headers, ident, state.config.trust_proxy);
+        let rl_key = login_rate_limit_key(headers, ident, state.config.trust_proxy, peer_ip);
         let now_rl = unix_now_f64();
         if let Some(retry_after) = check_login_rate_limit(&rl_key, now_rl) {
             return Some(
@@ -963,12 +1021,6 @@ pub fn handle_admin_route(
             }
             Err(_) => return Some(err_500("Unable to look up account")),
         };
-        if !user.enabled {
-            return Some(json_response(
-                StatusCode::FORBIDDEN,
-                json!({"error": {"message": "account disabled", "type": "auth_error", "param": null, "code": "account_disabled"}}).to_string(),
-            ));
-        }
         let pw_ok = user
             .password_hash
             .as_deref()
@@ -981,6 +1033,12 @@ pub fn handle_admin_route(
                 json!({"error": {"message": "invalid credentials", "type": "auth_error", "param": null, "code": "invalid_credentials"}}).to_string(),
             ));
         }
+        if !user.enabled {
+            return Some(json_response(
+                StatusCode::FORBIDDEN,
+                json!({"error": {"message": "account disabled", "type": "auth_error", "param": null, "code": "account_disabled"}}).to_string(),
+            ));
+        }
         if user.totp_enabled {
             let code = body.get("totp_code").and_then(Value::as_str).unwrap_or("");
             let secret = user.totp_secret.as_deref().unwrap_or("");
@@ -988,6 +1046,7 @@ pub fn handle_admin_route(
             match verify_and_consume_totp(store, &user.id, secret, code, now.max(0) as u64) {
                 Ok(_) => {}
                 Err(AuthError::Unauthorized(_)) => {
+                    record_login_failure(&rl_key, now_rl);
                     return Some(json_response(
                         StatusCode::UNAUTHORIZED,
                         json!({"error": {
@@ -1528,6 +1587,9 @@ pub fn handle_admin_route(
             return Some(bad_req("username required"));
         }
         let requested_role = body.get("role").and_then(Value::as_str).unwrap_or("user");
+        if !is_valid_role(requested_role) {
+            return Some(bad_req("invalid role; expected user, admin, or super_admin"));
+        }
         if ctx.role != "super_admin" && requested_role == "super_admin" {
             return Some(forbidden("Super-admin access required."));
         }
@@ -1578,10 +1640,13 @@ pub fn handle_admin_route(
                     return Some(bad_req("Invalid user identifier"));
                 };
                 if ctx.role != "super_admin" {
-                    if let Ok(Some(target)) = store.get_user_by_id(&uid) {
-                        if target.role == "super_admin" {
+                    match store.get_user_by_id(&uid) {
+                        Ok(Some(target)) if target.role == "super_admin" => {
                             return Some(forbidden("Super-admin access required."));
                         }
+                        Ok(Some(_)) => {}
+                        Ok(None) => return Some(not_found("user not found")),
+                        Err(_) => return Some(err_500("Unable to look up target user")),
                     }
                 }
                 let new_pw = body.get("password").and_then(Value::as_str).unwrap_or("");
@@ -1592,14 +1657,20 @@ pub fn handle_admin_route(
                     Ok(h) => h,
                     Err(e) => return Some(err_500(e.to_string())),
                 };
-                let _ = store.with_conn(|conn| {
-                    conn.execute(
+                let changed = match store.with_conn(|conn| {
+                    let n = conn.execute(
                         "UPDATE users SET password_hash = ?1, must_change_password = 1 WHERE id = ?2",
                         params![hashed, uid],
                     )?;
                     conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![uid])?;
-                    Ok(())
-                });
+                    Ok(n)
+                }) {
+                    Ok(n) => n,
+                    Err(e) => return Some(err_500(e.to_string())),
+                };
+                if changed == 0 {
+                    return Some(not_found("user not found"));
+                }
                 log_audit_event(&state, "password_reset", &ctx, "user", &uid, json!({}));
                 return Some(ok_json(json!({"status": "ok", "id": uid})));
             }
@@ -1607,21 +1678,31 @@ pub fn handle_admin_route(
             let Some(uid) = decode_segment(rest) else {
                 return Some(bad_req("Invalid user identifier"));
             };
+            let new_role = match body.get("role") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(r)) if is_valid_role(r.as_str()) => Some(r.as_str()),
+                Some(_) => {
+                    return Some(bad_req("invalid role; expected user, admin, or super_admin"));
+                }
+            };
+            let target = match store.get_user_by_id(&uid) {
+                Ok(Some(t)) => t,
+                Ok(None) => return Some(not_found("user not found")),
+                Err(_) => return Some(err_500("Unable to look up target user")),
+            };
             if ctx.role != "super_admin" {
-                if body.get("role").and_then(Value::as_str) == Some("super_admin") {
+                if new_role == Some("super_admin") || target.role == "super_admin" {
                     return Some(forbidden("Super-admin access required."));
                 }
-                if let Ok(Some(target)) = store.get_user_by_id(&uid) {
-                    if target.role == "super_admin" {
-                        return Some(forbidden("Super-admin access required."));
-                    }
-                }
             }
-            let _ = store.with_conn(|conn| {
-                if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+            let new_enabled = body.get("enabled").and_then(Value::as_bool);
+            let revoke_sessions = new_enabled == Some(false)
+                || new_role.is_some_and(|r| r != target.role);
+            if let Err(e) = store.with_conn(|conn| {
+                if let Some(enabled) = new_enabled {
                     conn.execute("UPDATE users SET enabled = ?1 WHERE id = ?2", params![enabled as i64, uid])?;
                 }
-                if let Some(role) = body.get("role").and_then(Value::as_str) {
+                if let Some(role) = new_role {
                     conn.execute("UPDATE users SET role = ?1 WHERE id = ?2", params![role, uid])?;
                 }
                 if let Some(am) = body.get("allowed_models") {
@@ -1639,8 +1720,13 @@ pub fn handle_admin_route(
                 if let Some(v) = body.get("max_concurrent").and_then(Value::as_i64) {
                     conn.execute("UPDATE users SET max_concurrent = ?1 WHERE id = ?2", params![v, uid])?;
                 }
+                if revoke_sessions {
+                    conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![uid])?;
+                }
                 Ok(())
-            });
+            }) {
+                return Some(err_500(e.to_string()));
+            }
             log_audit_event(&state, "user_updated", &ctx, "user", &uid, body);
             return Some(ok_json(json!({"status": "updated", "id": uid})));
         } else if *method == Method::DELETE {
@@ -1648,15 +1734,21 @@ pub fn handle_admin_route(
                 return Some(bad_req("Invalid user identifier"));
             };
             if ctx.role != "super_admin" {
-                if let Ok(Some(target)) = store.get_user_by_id(&uid) {
-                    if target.role == "super_admin" {
+                match store.get_user_by_id(&uid) {
+                    Ok(Some(target)) if target.role == "super_admin" => {
                         return Some(forbidden("Super-admin access required."));
                     }
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Some(not_found("user not found")),
+                    Err(_) => return Some(err_500("Unable to look up target user")),
                 }
             }
-            let deleted = store
+            let deleted = match store
                 .with_conn(|conn| Ok(conn.execute("DELETE FROM users WHERE id = ?1", params![uid])? > 0))
-                .unwrap_or(false);
+            {
+                Ok(d) => d,
+                Err(e) => return Some(err_500(e.to_string())),
+            };
             log_audit_event(&state, "user_deleted", &ctx, "user", &uid, json!({}));
             return if deleted {
                 Some(ok_json(json!({"status": "deleted", "id": uid})))
@@ -1677,10 +1769,13 @@ pub fn handle_admin_route(
             .unwrap_or(&ctx.user_id)
             .to_string();
         if ctx.role != "super_admin" {
-            if let Ok(Some(target)) = store.get_user_by_id(&user_id) {
-                if target.role == "super_admin" {
+            match store.get_user_by_id(&user_id) {
+                Ok(Some(target)) if target.role == "super_admin" => {
                     return Some(forbidden("Super-admin access required."));
                 }
+                Ok(Some(_)) => {}
+                Ok(None) => return Some(not_found("user not found")),
+                Err(_) => return Some(err_500("Unable to look up target user")),
             }
         }
         let policy_json = match parse_and_validate_key_policy(&body) {
@@ -1715,12 +1810,18 @@ pub fn handle_admin_route(
     }
     if let Some(raw_kid) = path.strip_prefix("/admin/api/keys/") {
         if *method == Method::DELETE {
+            if ctx.role != "super_admin" {
+                return Some(forbidden("Super-admin access required."));
+            }
             let Some(kid) = decode_segment(raw_kid) else {
                 return Some(bad_req("Invalid API key identifier"));
             };
-            let deleted = store
+            let deleted = match store
                 .with_conn(|conn| Ok(conn.execute("DELETE FROM api_keys WHERE id = ?1", params![kid])? > 0))
-                .unwrap_or(false);
+            {
+                Ok(d) => d,
+                Err(e) => return Some(err_500(e.to_string())),
+            };
             log_audit_event(&state, "key_deleted", &ctx, "api_key", &kid, json!({}));
             return if deleted {
                 Some(ok_json(json!({"status": "deleted", "id": kid})))
@@ -1730,22 +1831,39 @@ pub fn handle_admin_route(
         }
     }
 
-    // Settings
+    // Settings (super_admin only; internal keys excluded by list_settings & rejected on PATCH)
     if path == "/admin/api/settings" && *method == Method::GET {
-        return Some(ok_json(json!({"settings": store.list_settings().unwrap_or_default()})));
+        if ctx.role != "super_admin" {
+            return Some(forbidden("Super-admin access required."));
+        }
+        return Some(match store.list_settings() {
+            Ok(settings) => ok_json(json!({"settings": settings})),
+            Err(e) => err_500(e.to_string()),
+        });
     }
     if path == "/admin/api/settings" && *method == Method::PATCH {
+        if ctx.role != "super_admin" {
+            return Some(forbidden("Super-admin access required."));
+        }
         if let Some(obj) = body.as_object() {
+            if let Some(bad_key) = obj.keys().find(|k| is_internal_setting_key(k)) {
+                return Some(bad_req(format!("internal setting '{bad_key}' cannot be modified")));
+            }
             for (k, v) in obj {
                 let s = match v {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                let _ = store.set_setting(k, &s);
+                if let Err(e) = store.set_setting(k, &s) {
+                    return Some(err_500(e.to_string()));
+                }
             }
         }
         log_operator_event(&state, &ctx, method.as_str(), path, 200);
-        return Some(ok_json(json!({"settings": store.list_settings().unwrap_or_default()})));
+        return Some(match store.list_settings() {
+            Ok(settings) => ok_json(json!({"settings": settings})),
+            Err(e) => err_500(e.to_string()),
+        });
     }
 
     // Model configs
@@ -3324,5 +3442,200 @@ mod tests {
         assert_eq!(patch_body["policy"]["hold"], true);
         assert_eq!(patch_body["policy"]["weight"], 2.5);
         assert_eq!(patch_body["policy"]["tier"], "primary");
+    }
+
+    #[test]
+    fn login_rate_limit_key_ignores_spoofed_headers_and_caps_map() {
+        let mut h = HeaderMap::new();
+        h.insert("x-real-ip", "1.2.3.4".parse().unwrap());
+        h.insert("x-forwarded-for", "9.9.9.9, 8.8.8.8".parse().unwrap());
+        let peer: std::net::IpAddr = "198.51.100.7".parse().unwrap();
+
+        // When trust_proxy=false, spoofed headers are completely ignored.
+        assert_eq!(
+            login_rate_limit_key(&h, "Alice", false, Some(peer)),
+            "198.51.100.7|alice"
+        );
+        // When trust_proxy=true, x-real-ip wins over x-forwarded-for.
+        assert_eq!(
+            login_rate_limit_key(&h, "Alice", true, Some(peer)),
+            "1.2.3.4|alice"
+        );
+        // Without x-real-ip and trust_proxy=true, rightmost x-forwarded-for hop wins.
+        h.remove("x-real-ip");
+        assert_eq!(
+            login_rate_limit_key(&h, "Alice", true, Some(peer)),
+            "8.8.8.8|alice"
+        );
+        // Map cap + pruning expired entries.
+        let mut map = std::collections::HashMap::new();
+        record_login_failure_in(&mut map, "expired|u", 10.0, 3);
+        record_login_failure_in(&mut map, "k1|u", 500.0, 3);
+        record_login_failure_in(&mut map, "k2|u", 501.0, 3);
+        record_login_failure_in(&mut map, "k3|u", 502.0, 3);
+        assert!(!map.contains_key("expired|u"));
+        assert_eq!(map.len(), 3);
+        record_login_failure_in(&mut map, "k4|u", 503.0, 3);
+        assert_eq!(map.len(), 3);
+        assert!(!map.contains_key("k1|u"));
+        assert!(map.contains_key("k4|u"));
+
+        // Tightened CSP directives.
+        assert!(CSP_HEADER.contains("object-src 'none'"));
+        assert!(CSP_HEADER.contains("base-uri 'self'"));
+        assert!(CSP_HEADER.contains("form-action 'self'"));
+        assert!(!CSP_HEADER.contains("script-src 'self' 'unsafe-inline'"));
+    }
+
+    #[tokio::test]
+    async fn settings_secrets_keys_rbac_and_disabled_login_enumeration() {
+        let store = Arc::new(AccessStore::open_in_memory().unwrap());
+        let now = unix_now_f64();
+        let pw_hash = hash_password("correct-password").unwrap();
+        let make_user = |id: &str, name: &str, role: &str, enabled: bool, pw: Option<String>| UserRecord {
+            id: id.into(),
+            username: name.into(),
+            role: role.into(),
+            enabled,
+            max_ctx: Some(8192),
+            max_tokens: Some(1024),
+            max_rpm: Some(60),
+            max_concurrent: Some(4),
+            allowed_models: r#"["*"]"#.into(),
+            total_requests: 0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            created_at: now,
+            last_seen_at: None,
+            email: None,
+            password_hash: pw,
+            must_change_password: false,
+            total_errors: 0,
+            total_latency_ms: 0.0,
+            max_latency_ms: 0.0,
+            totp_secret: None,
+            totp_enabled: false,
+            totp_pending_secret: None,
+            totp_last_step: -1,
+        };
+        store.insert_user(&make_user("usr_sa", "sa", "super_admin", true, None)).unwrap();
+        store.insert_user(&make_user("usr_adm", "adm", "admin", true, None)).unwrap();
+        store.insert_user(&make_user("usr_dis", "dis", "user", false, Some(pw_hash))).unwrap();
+        store.set_setting("_session_secret", "top-secret-hex").unwrap();
+        store.set_setting("session_secret", "legacy-secret").unwrap();
+        store.set_setting("auth_enabled", "true").unwrap();
+
+        let mut fe = FeState::new(crate::config::FeConfig::default());
+        let secret = fe.session_secret_bytes();
+        fe.auth = Some(Arc::new(crate::auth::Authenticator::new(
+            Arc::clone(&store),
+            secret.clone(),
+            None,
+            None,
+        )));
+        fe.store = Some(Arc::clone(&store));
+        let state = Arc::new(fe);
+
+        let exp = now as i64 + 3600;
+        let cookie_for = |sid: &str, uid: &str, role: &str| {
+            store.insert_session(&SessionRecord {
+                id: sid.into(),
+                user_id: uid.into(),
+                expires_at: exp,
+            }).unwrap();
+            let tok = sign_session_token(
+                &secret,
+                &SessionPayload {
+                    uid: uid.into(),
+                    role: role.into(),
+                    sid: sid.into(),
+                    iat: now as i64,
+                    exp,
+                },
+            ).unwrap();
+            let mut h = HeaderMap::new();
+            h.insert(
+                hyper::header::COOKIE,
+                format!("{}={tok}", crate::auth::session::SESSION_COOKIE_NAME).parse().unwrap(),
+            );
+            h
+        };
+        let sa_h = cookie_for("s_sa", "usr_sa", "super_admin");
+        let adm_h = cookie_for("s_adm", "usr_adm", "admin");
+        let call = |method: Method, path: &str, h: &HeaderMap, body: Value| {
+            let uri: Uri = path.parse().unwrap();
+            let bytes = if body.is_null() { Bytes::new() } else { Bytes::from(body.to_string()) };
+            handle_admin_route(Arc::clone(&state), &method, uri.path(), &uri, h, &bytes).unwrap()
+        };
+
+        // Regular admin gets 403 on GET/PATCH /admin/api/settings and DELETE /admin/api/keys/<kid>.
+        assert_eq!(call(Method::GET, "/admin/api/settings", &adm_h, Value::Null).status(), StatusCode::FORBIDDEN);
+        assert_eq!(call(Method::PATCH, "/admin/api/settings", &adm_h, json!({"auth_enabled": false})).status(), StatusCode::FORBIDDEN);
+        assert_eq!(call(Method::DELETE, "/admin/api/keys/key_missing", &adm_h, Value::Null).status(), StatusCode::FORBIDDEN);
+
+        // Super-admin GET /admin/api/settings never leaks _session_secret or legacy session_secret.
+        let s_resp = call(Method::GET, "/admin/api/settings", &sa_h, Value::Null);
+        assert_eq!(s_resp.status(), StatusCode::OK);
+        let s_body = String::from_utf8(s_resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(!s_body.contains("top-secret-hex"));
+        assert!(!s_body.contains("legacy-secret"));
+        assert!(!s_body.contains("_session_secret"));
+        assert!(s_body.contains("auth_enabled"));
+        assert_eq!(call(Method::PATCH, "/admin/api/settings", &sa_h, json!({"_session_secret": "x"})).status(), StatusCode::BAD_REQUEST);
+
+        // Invalid role rejected on POST/PATCH /admin/api/users.
+        assert_eq!(call(Method::POST, "/admin/api/users", &sa_h, json!({"username": "badrole", "role": "owner"})).status(), StatusCode::BAD_REQUEST);
+        assert_eq!(call(Method::PATCH, "/admin/api/users/usr_adm", &sa_h, json!({"role": "root"})).status(), StatusCode::BAD_REQUEST);
+
+        // Role change / disable revokes existing sessions.
+        let _u_h = cookie_for("s_rev", "usr_adm", "admin");
+        assert!(store.has_active_session("s_rev", "usr_adm", now as i64).unwrap());
+        assert_eq!(call(Method::PATCH, "/admin/api/users/usr_adm", &sa_h, json!({"role": "user"})).status(), StatusCode::OK);
+        assert!(!store.has_active_session("s_rev", "usr_adm", now as i64).unwrap());
+
+        // Disabled user with wrong password returns 401 (not 403); correct password returns 403.
+        assert_eq!(
+            call(Method::POST, "/auth/login", &HeaderMap::new(), json!({"username": "dis", "password": "wrong"})).status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(Method::POST, "/auth/login", &HeaderMap::new(), json!({"username": "dis", "password": "correct-password"})).status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn totp_failure_records_rate_limit() {
+        let state = login_fixture();
+        let store = state.store.as_ref().unwrap();
+        store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE users SET totp_enabled = 1, totp_secret = 'JBSWY3DPEHPK3PXP' WHERE username = 'https_user'",
+                [],
+            )?;
+            Ok(())
+        }).unwrap();
+        let uri: Uri = "/auth/login".parse().unwrap();
+        let body = Bytes::from(json!({"username": "https_user", "password": "correct-horse-battery", "totp_code": "000000"}).to_string());
+        let peer: std::net::IpAddr = "203.0.113.55".parse().unwrap();
+        let mut saw_429 = false;
+        for _ in 0..(LOGIN_MAX_FAILURES + 1) {
+            let resp = handle_admin_route_with_peer(
+                Arc::clone(&state),
+                &Method::POST,
+                "/auth/login",
+                &uri,
+                &HeaderMap::new(),
+                &body,
+                Some(peer),
+            )
+            .unwrap();
+            if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                saw_429 = true;
+                break;
+            }
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert!(saw_429, "repeated TOTP failures must trigger 429 rate limit");
     }
 }

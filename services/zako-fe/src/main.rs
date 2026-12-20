@@ -64,8 +64,12 @@ async fn main() {
     if let Some(h) = watchdog_handle {
         h.abort();
     }
-    eprintln!("[zako-fe] shutdown signal received, draining (timeout={}s)", cfg.drain_timeout_secs);
+    eprintln!(
+        "[zako-fe] shutdown signal received, pre-drain grace 2s then draining (timeout={}s)",
+        cfg.drain_timeout_secs
+    );
     state.draining.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let _ = shutdown_tx.send(true);
     let _ = server_handle.await;
     if let Some(h) = probe_handle {

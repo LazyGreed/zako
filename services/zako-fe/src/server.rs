@@ -11,16 +11,17 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rand::RngCore;
 use serde::Serialize;
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 
-use crate::admin::handle_admin_route;
-use crate::auth::Authenticator;
+use crate::admin::handle_admin_route_with_peer;
+use crate::auth::{AuthError, Authenticator};
 use crate::cluster::ClusterState;
 use crate::config::FeConfig;
 use crate::proxy::{
@@ -34,6 +35,102 @@ use crate::storage::AccessStore;
 
 pub type RespBody = BoxBody<Bytes, hyper::Error>;
 
+const HIST_BUCKETS_SECS: &[f64] = &[
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
+];
+
+pub struct LatencyHistogram {
+    buckets: [AtomicU64; 13],
+    inf: AtomicU64,
+    count: AtomicU64,
+    sum_micros: AtomicU64,
+}
+
+impl Default for LatencyHistogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LatencyHistogram {
+    pub fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            inf: AtomicU64::new(0),
+            count: AtomicU64::new(0),
+            sum_micros: AtomicU64::new(0),
+        }
+    }
+
+    pub fn observe(&self, d: Duration) {
+        let secs = d.as_secs_f64();
+        let micros = d.as_micros().min(u64::MAX as u128) as u64;
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_micros.fetch_add(micros, Ordering::Relaxed);
+        for (i, &bound) in HIST_BUCKETS_SECS.iter().enumerate() {
+            if secs <= bound {
+                self.buckets[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.inf.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn render_prometheus(&self, out: &mut String, name: &str, help: &str) {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} histogram\n"));
+        for (i, &bound) in HIST_BUCKETS_SECS.iter().enumerate() {
+            let c = self.buckets[i].load(Ordering::Relaxed);
+            out.push_str(&format!("{name}_bucket{{le=\"{bound}\"}} {c}\n"));
+        }
+        let inf = self.inf.load(Ordering::Relaxed);
+        out.push_str(&format!("{name}_bucket{{le=\"+Inf\"}} {inf}\n"));
+        let sum = self.sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        let count = self.count.load(Ordering::Relaxed);
+        out.push_str(&format!("{name}_sum {sum:.6}\n"));
+        out.push_str(&format!("{name}_count {count}\n"));
+    }
+}
+
+pub struct FeMetrics {
+    upstream_duration: LatencyHistogram,
+    upstream_ttft: LatencyHistogram,
+}
+
+impl Default for FeMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FeMetrics {
+    pub fn new() -> Self {
+        Self {
+            upstream_duration: LatencyHistogram::new(),
+            upstream_ttft: LatencyHistogram::new(),
+        }
+    }
+
+    pub fn observe_upstream_duration(&self, d: Duration) {
+        self.upstream_duration.observe(d);
+    }
+
+    pub fn observe_upstream_ttft(&self, d: Duration) {
+        self.upstream_ttft.observe(d);
+    }
+
+    pub fn render_prometheus(&self, out: &mut String) {
+        self.upstream_duration.render_prometheus(
+            out,
+            "zako_fe_upstream_request_duration_seconds",
+            "End-to-end upstream request duration observed by zako-fe.",
+        );
+        self.upstream_ttft.render_prometheus(
+            out,
+            "zako_fe_upstream_ttft_seconds",
+            "Time to first upstream response chunk/headers observed by zako-fe.",
+        );
+    }
+}
+
 pub struct FeState {
     pub config: FeConfig,
     pub decode_pool: WorkerPool,
@@ -46,6 +143,7 @@ pub struct FeState {
     pub client: Client<HttpConnector, Full<Bytes>>,
     pub draining: AtomicBool,
     pub active_connections: AtomicUsize,
+    pub metrics: Arc<FeMetrics>,
 }
 
 impl FeState {
@@ -73,6 +171,7 @@ impl FeState {
             client,
             draining: AtomicBool::new(false),
             active_connections: AtomicUsize::new(0),
+            metrics: Arc::new(FeMetrics::new()),
         }
     }
 
@@ -190,18 +289,51 @@ fn prom_escape(s: &str) -> String {
     out
 }
 
-fn ops_authorized(req: &Request<Incoming>, state: &FeState) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpsAuth {
+    Authorized,
+    Forbidden,
+    Unauthorized,
+}
+
+fn ops_auth(req: &Request<Incoming>, state: &FeState) -> OpsAuth {
     if let Some(ref auth) = state.auth {
         if let Some(ref ws) = state.config.worker_secret {
             if let Some(hdr) = req.headers().get("x-zako-worker-secret").and_then(|v| v.to_str().ok()) {
                 if crate::auth::crypto::constant_time_eq_str(hdr.trim(), ws.trim()) {
-                    return true;
+                    return OpsAuth::Authorized;
                 }
             }
         }
-        return crate::proxy::authenticate_request(auth, req.headers(), crate::auth::AuthRequirements::default()).is_ok();
+        let reqs = crate::auth::AuthRequirements {
+            require_admin: true,
+            ..Default::default()
+        };
+        return match crate::proxy::authenticate_request(auth, req.headers(), reqs) {
+            Ok(_) => OpsAuth::Authorized,
+            Err(AuthError::Forbidden(_)) => OpsAuth::Forbidden,
+            Err(_) => OpsAuth::Unauthorized,
+        };
     }
-    check_auth(req, &state.config.api_key)
+    if check_auth(req, &state.config.api_key) {
+        OpsAuth::Authorized
+    } else {
+        OpsAuth::Unauthorized
+    }
+}
+
+fn is_api_cors_path(path: &str) -> bool {
+    path.starts_with("/v1/")
+        || path == "/v1"
+        || path.starts_with("/v1beta/")
+        || path == "/models"
+        || path == "/audio/transcriptions"
+}
+
+fn apply_cors_headers(resp: &mut Response<RespBody>) {
+    resp.headers_mut()
+        .entry("access-control-allow-origin")
+        .or_insert(HeaderValue::from_static("*"));
 }
 
 fn check_auth(req: &Request<Incoming>, expected: &Option<String>) -> bool {
@@ -247,6 +379,20 @@ where
 async fn handle_request(
     req: Request<Incoming>,
     state: Arc<FeState>,
+    peer_ip: IpAddr,
+) -> Result<Response<RespBody>, hyper::Error> {
+    let path = req.uri().path().to_string();
+    let mut resp = handle_request_inner(req, state, peer_ip).await?;
+    if is_api_cors_path(&path) {
+        apply_cors_headers(&mut resp);
+    }
+    Ok(resp)
+}
+
+async fn handle_request_inner(
+    req: Request<Incoming>,
+    state: Arc<FeState>,
+    peer_ip: IpAddr,
 ) -> Result<Response<RespBody>, hyper::Error> {
     let method = req.method().clone();
     let uri = req.uri().clone();
@@ -278,7 +424,7 @@ async fn handle_request(
     if method == Method::GET && path == "/healthz" {
         let draining = state.draining.load(Ordering::Acquire);
         let auth_configured = state.auth.is_some() || state.config.api_key.is_some();
-        if auth_configured && !ops_authorized(&req, &state) {
+        if auth_configured && ops_auth(&req, &state) != OpsAuth::Authorized {
             let status = state.cluster.status();
             let is_ok = !draining && (status.healthy_count >= 1 || status.node_count == 0);
             let body = serde_json::json!({
@@ -308,11 +454,22 @@ async fn handle_request(
 
     if method == Method::GET && path == "/metrics" {
         let auth_configured = state.auth.is_some() || state.config.api_key.is_some();
-        if auth_configured && !ops_authorized(&req, &state) {
-            return Ok(json_response(
-                StatusCode::UNAUTHORIZED,
-                r#"{"error":{"message":"unauthorized","type":"auth_error","param":null,"code":"unauthorized"}}"#.to_string(),
-            ));
+        if auth_configured {
+            match ops_auth(&req, &state) {
+                OpsAuth::Authorized => {}
+                OpsAuth::Forbidden => {
+                    return Ok(json_response(
+                        StatusCode::FORBIDDEN,
+                        r#"{"error":{"message":"admin role required","type":"auth_error","param":null,"code":"forbidden"}}"#.to_string(),
+                    ));
+                }
+                OpsAuth::Unauthorized => {
+                    return Ok(json_response(
+                        StatusCode::UNAUTHORIZED,
+                        r#"{"error":{"message":"unauthorized","type":"auth_error","param":null,"code":"unauthorized"}}"#.to_string(),
+                    ));
+                }
+            }
         }
         let mut out = String::new();
         let cstatus = state.cluster.status();
@@ -345,10 +502,17 @@ async fn handle_request(
                 out.push_str(&format!("zako_fe_bytes_streamed_total{{pool=\"{pool_name}\",worker=\"{wu}\"}} {}\n", w.total_bytes_streamed));
             }
         }
+        state.metrics.render_prometheus(&mut out);
         return Ok(text_response(StatusCode::OK, out));
     }
 
     let is_cors_preflight = method == Method::OPTIONS;
+    if is_cors_preflight && !is_api_cors_path(&path) {
+        return Ok(json_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            r#"{"error":{"message":"method not allowed","type":"invalid_request_error","param":null,"code":"method_not_allowed"}}"#.to_string(),
+        ));
+    }
 
     // Gateway mode (`access_store` configured): handle native `/health`, web UI, auth, admin, cluster, and translated protocol APIs.
     if state.store.is_some() {
@@ -357,7 +521,8 @@ async fn handle_request(
                 .status(StatusCode::NO_CONTENT)
                 .header("access-control-allow-origin", "*")
                 .header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-                .header("access-control-allow-headers", "authorization, content-type, x-api-key, x-goog-api-key, x-zako-routing-group")
+                .header("access-control-allow-headers", "authorization, content-type, x-api-key, x-goog-api-key, anthropic-version, x-zako-routing-group")
+                .header("access-control-max-age", "86400")
                 .body(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
                 .expect("valid cors response"));
         }
@@ -367,7 +532,7 @@ async fn handle_request(
             let healthy_nodes = status.healthy_count;
             let total_nodes = status.node_count;
             let is_ok = !draining && (healthy_nodes >= 1 || total_nodes == 0);
-            let authorized = ops_authorized(&req, &state);
+            let authorized = ops_auth(&req, &state) == OpsAuth::Authorized;
             let body = if authorized {
                 serde_json::json!({
                     "status": if draining { "draining" } else if is_ok { "ok" } else { "degraded" },
@@ -429,21 +594,14 @@ async fn handle_request(
         if method == Method::POST && path == "/internal/cluster/deregister" {
             return Ok(handle_cluster_deregister(state, &orig_headers, body_bytes).await);
         }
-        let add_cors = |mut resp: Response<RespBody>| -> Response<RespBody> {
-            resp.headers_mut()
-                .entry("access-control-allow-origin")
-                .or_insert(hyper::header::HeaderValue::from_static("*"));
-            resp
-        };
-
         if method == Method::GET && (path == "/v1/models" || path == "/models") {
-            return Ok(add_cors(handle_list_models(state, &orig_headers)));
+            return Ok(handle_list_models(state, &orig_headers));
         }
 
         if method == Method::POST
             && (path == "/v1/audio/transcriptions" || path == "/audio/transcriptions")
         {
-            return Ok(add_cors(handle_audio_transcription(state, orig_headers, body_bytes).await));
+            return Ok(handle_audio_transcription(state, orig_headers, body_bytes).await);
         }
 
         if method == Method::POST
@@ -452,10 +610,10 @@ async fn handle_request(
                 "/v1/chat/completions" | "/v1/completions" | "/v1/messages" | "/v1/responses"
             ) || path.starts_with("/v1beta/models/"))
         {
-            return Ok(add_cors(
+            return Ok(
                 handle_inference(state, method, &path, &path_and_query, orig_headers, body_bytes)
                     .await,
-            ));
+            );
         }
 
         if method == Method::POST && path.starts_with("/admin/api/cluster/nodes/")
@@ -464,9 +622,15 @@ async fn handle_request(
             return Ok(crate::admin::handle_model_control(&state, &path, &orig_headers).await);
         }
 
-        if let Some(admin_resp) =
-            handle_admin_route(state, &method, &path, &uri, &orig_headers, &body_bytes)
-        {
+        if let Some(admin_resp) = handle_admin_route_with_peer(
+            state,
+            &method,
+            &path,
+            &uri,
+            &orig_headers,
+            &body_bytes,
+            Some(peer_ip),
+        ) {
             return Ok(admin_resp);
         }
 
@@ -562,8 +726,11 @@ async fn handle_request(
             }
         };
 
-        match state.client.request(upstream_req).await {
-            Ok(upstream_resp) => {
+        let upstream_started = Instant::now();
+        let upstream_timeout = Duration::from_secs(state.config.upstream_timeout_secs.max(1));
+        let upstream_res = tokio::time::timeout(upstream_timeout, state.client.request(upstream_req)).await;
+        match upstream_res {
+            Ok(Ok(upstream_resp)) => {
                 lease.worker().record_success();
                 let status = upstream_resp.status();
                 let resp_headers = upstream_resp.headers().clone();
@@ -587,16 +754,27 @@ async fn handle_request(
                     out_builder = out_builder
                         .header(CACHE_CONTROL, HeaderValue::from_static("no-cache"))
                         .header("x-accel-buffering", HeaderValue::from_static("no"));
+                } else {
+                    state.metrics.observe_upstream_ttft(upstream_started.elapsed());
                 }
 
-                let passthrough = SsePassThroughBody::new(upstream_resp.into_body(), lease);
+                let passthrough = SsePassThroughBody::new(upstream_resp.into_body(), lease)
+                    .with_metrics(Arc::clone(&state.metrics), upstream_started);
                 return Ok(out_builder
                     .body(passthrough.boxed())
                     .expect("valid proxied response"));
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 lease.worker().record_failure();
                 last_err = format!("upstream {} failed: {e}", lease.base_url());
+            }
+            Err(_) => {
+                lease.worker().record_failure();
+                last_err = format!(
+                    "upstream {} timed out after {}s",
+                    lease.base_url(),
+                    upstream_timeout.as_secs()
+                );
             }
         }
     }
@@ -638,9 +816,10 @@ pub async fn spawn_server_with_shutdown(
                     break;
                 }
                 accept_res = listener.accept() => {
-                    let Ok((stream, _peer)) = accept_res else {
+                    let Ok((stream, peer)) = accept_res else {
                         continue;
                     };
+                    let peer_ip = peer.ip();
                     let _ = stream.set_nodelay(true);
                     let io = TokioIo::new(stream);
                     let st = Arc::clone(&state);
@@ -654,10 +833,12 @@ pub async fn spawn_server_with_shutdown(
                     st.active_connections.fetch_add(1, Ordering::AcqRel);
                     tokio::spawn(async move {
                         let _guard = ActiveConnGuard(Arc::clone(&st));
-                        let svc = service_fn(move |req| handle_request(req, Arc::clone(&st)));
+                        let svc = service_fn(move |req| handle_request(req, Arc::clone(&st), peer_ip));
                         let mut conn = Box::pin(
                             http1::Builder::new()
                                 .keep_alive(true)
+                                .timer(TokioTimer::new())
+                                .header_read_timeout(Duration::from_secs(30))
                                 .serve_connection(io, svc),
                         );
                         let wait_shutdown = async {
@@ -673,7 +854,7 @@ pub async fn spawn_server_with_shutdown(
                             _ = &mut conn => {}
                             _ = wait_shutdown => {
                                 conn.as_mut().graceful_shutdown();
-                                let _ = conn.await;
+                                let _ = tokio::time::timeout(drain_timeout, conn).await;
                             }
                         }
                     });
@@ -708,5 +889,150 @@ mod tests {
             .expect("no hyper error")
             .expect_err("over limit must return 413 response");
         assert_eq!(err_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn ops_rbac_redaction_histograms_and_cors_boundaries() {
+        use crate::auth::crypto::{generate_raw_api_key, hash_api_key, key_prefix};
+        use crate::storage::schema::{ApiKeyRecord, UserRecord};
+
+        let store = Arc::new(AccessStore::open_in_memory().expect("in-memory store"));
+        let make_user = |id: &str, name: &str, role: &str| UserRecord {
+            id: id.into(),
+            username: name.into(),
+            role: role.into(),
+            enabled: true,
+            max_ctx: Some(8192),
+            max_tokens: Some(1024),
+            max_rpm: Some(60),
+            max_concurrent: Some(4),
+            allowed_models: r#"["*"]"#.into(),
+            total_requests: 0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            created_at: 100.0,
+            last_seen_at: None,
+            email: None,
+            password_hash: None,
+            must_change_password: false,
+            total_errors: 0,
+            total_latency_ms: 0.0,
+            max_latency_ms: 0.0,
+            totp_secret: None,
+            totp_enabled: false,
+            totp_pending_secret: None,
+            totp_last_step: -1,
+        };
+        store.insert_user(&make_user("u_user", "alice", "user")).unwrap();
+        store.insert_user(&make_user("u_admin", "bob", "admin")).unwrap();
+
+        let make_key = |id: &str, uid: &str| {
+            let raw = generate_raw_api_key();
+            store
+                .insert_api_key(&ApiKeyRecord {
+                    id: id.into(),
+                    user_id: uid.into(),
+                    name: id.into(),
+                    key_hash: hash_api_key(&raw),
+                    key_prefix: key_prefix(&raw),
+                    enabled: true,
+                    created_at: 100.0,
+                    expires_at: None,
+                    last_used_at: None,
+                    total_requests: 0,
+                    policy_json: None,
+                    total_prompt_tokens: 0,
+                    total_completion_tokens: 0,
+                    total_errors: 0,
+                    total_latency_ms: 0.0,
+                    max_latency_ms: 0.0,
+                })
+                .unwrap();
+            raw
+        };
+        let user_key = make_key("k_user", "u_user");
+        let admin_key = make_key("k_admin", "u_admin");
+
+        let cfg = FeConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            workers: vec!["http://127.0.0.1:9999".into()],
+            pd_threshold_tokens: 4096,
+            ..FeConfig::default()
+        };
+        let mut fe = FeState::new(cfg);
+        fe.cluster.apply_heartbeat(
+            "secret-node-1",
+            &serde_json::json!({"url": "http://10.0.0.9:8989", "ready": true, "free_slots": 4}),
+            crate::cluster::unix_now_f64(),
+        );
+        fe.metrics.observe_upstream_duration(Duration::from_millis(120));
+        fe.metrics.observe_upstream_ttft(Duration::from_millis(35));
+        let secret = fe.session_secret_bytes();
+        fe.auth = Some(Arc::new(Authenticator::new(
+            Arc::clone(&store),
+            secret,
+            None,
+            None,
+        )));
+        fe.store = Some(store);
+        let state = Arc::new(fe);
+        let (addr, handle) = spawn_server(state).await.unwrap();
+        let client: Client<HttpConnector, Full<Bytes>> =
+            Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+
+        let get_with_key = |path: &str, key: Option<&str>| {
+            let mut b = Request::builder()
+                .method(Method::GET)
+                .uri(format!("http://{addr}{path}"));
+            if let Some(k) = key {
+                b = b.header(AUTHORIZATION, format!("Bearer {k}"));
+            }
+            b.body(Full::new(Bytes::new())).unwrap()
+        };
+
+        // /metrics: unauth -> 401, regular user -> 403, admin -> 200 with histograms
+        assert_eq!(client.request(get_with_key("/metrics", None)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(client.request(get_with_key("/metrics", Some(&user_key))).await.unwrap().status(), StatusCode::FORBIDDEN);
+        let m_resp = client.request(get_with_key("/metrics", Some(&admin_key))).await.unwrap();
+        assert_eq!(m_resp.status(), StatusCode::OK);
+        let m_text = String::from_utf8(m_resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(m_text.contains("zako_fe_upstream_request_duration_seconds_count 1"));
+        assert!(m_text.contains("zako_fe_upstream_ttft_seconds_count 1"));
+        assert!(m_text.contains("secret-node-1"));
+
+        // /healthz & /health: unauth and regular user do NOT get topology or pd_threshold_tokens
+        for path in ["/healthz", "/health"] {
+            for key in [None, Some(user_key.as_str())] {
+                let r = client.request(get_with_key(path, key)).await.unwrap();
+                let b = String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+                assert!(!b.contains("127.0.0.1:9999"), "{path} leaked worker url: {b}");
+                assert!(!b.contains("secret-node-1"), "{path} leaked node name: {b}");
+                assert!(!b.contains("pd_threshold_tokens"), "{path} leaked threshold: {b}");
+            }
+            let r_adm = client.request(get_with_key(path, Some(&admin_key))).await.unwrap();
+            let b_adm = String::from_utf8(r_adm.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+            assert!(
+                b_adm.contains("secret-node-1") || b_adm.contains("127.0.0.1:9999"),
+                "{path} missing topology for admin: {b_adm}"
+            );
+        }
+
+        // Outer CORS: early 404 on /v1/* still gets ACAO: *; OPTIONS on /admin/*, /auth/*, /internal/* returns 405 without ACAO
+        let v1_404 = client.request(get_with_key("/v1/nonexistent", None)).await.unwrap();
+        assert_eq!(v1_404.status(), StatusCode::NOT_FOUND);
+        assert_eq!(v1_404.headers().get("access-control-allow-origin").and_then(|v| v.to_str().ok()), Some("*"));
+
+        for blocked in ["/admin/api/users", "/auth/login", "/internal/cluster/heartbeat"] {
+            let opt_req = Request::builder()
+                .method(Method::OPTIONS)
+                .uri(format!("http://{addr}{blocked}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let opt_resp = client.request(opt_req).await.unwrap();
+            assert_eq!(opt_resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{blocked}");
+            assert!(opt_resp.headers().get("access-control-allow-origin").is_none(), "{blocked}");
+        }
+
+        handle.abort();
     }
 }

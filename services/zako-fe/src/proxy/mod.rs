@@ -1,6 +1,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full};
@@ -25,16 +26,65 @@ use crate::protocol::responses::{
     openai_to_responses_response, responses_to_openai_request, ResponsesStreamTranslator,
 };
 use crate::protocol::SseEvent;
-use crate::server::{is_hop_by_hop, json_response, FeState, RespBody};
+use crate::server::{is_hop_by_hop, json_response, FeMetrics, FeState, RespBody};
 use crate::storage::usage::UsageEvent;
 
+const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+fn error_envelope(message: impl Into<String>, err_type: &str, param: Option<&str>, code: &str) -> String {
+    json!({
+        "error": {
+            "message": message.into(),
+            "type": err_type,
+            "param": param,
+            "code": code,
+        }
+    })
+    .to_string()
+}
+
 fn dispatch_error(error: DispatchError) -> Response<RespBody> {
-    let (status, message) = match error {
-        DispatchError::Full => (StatusCode::TOO_MANY_REQUESTS, "inference queue full"),
-        DispatchError::Timeout => (StatusCode::SERVICE_UNAVAILABLE, "inference queue timed out"),
-        DispatchError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "no eligible worker"),
+    let (status, message, err_type, code, retry_after) = match error {
+        DispatchError::Full => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "inference queue full",
+            "rate_limit_error",
+            "rate_limit_exceeded",
+            Some(1u64),
+        ),
+        DispatchError::Timeout => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "inference queue timed out",
+            "server_error",
+            "queue_timeout",
+            None,
+        ),
+        DispatchError::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no eligible worker",
+            "server_error",
+            "service_unavailable",
+            None,
+        ),
     };
-    json_response(status, json!({"error": {"message": message}}).to_string())
+    let mut resp = json_response(status, error_envelope(message, err_type, None, code));
+    if let Some(secs) = retry_after {
+        if let Ok(hv) = hyper::header::HeaderValue::from_str(&secs.to_string()) {
+            resp.headers_mut().insert("retry-after", hv);
+        }
+    }
+    resp
+}
+
+async fn collect_with_timeout(
+    body: hyper::body::Incoming,
+    timeout: Duration,
+) -> Result<Bytes, String> {
+    match tokio::time::timeout(timeout, body.collect()).await {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(e)) => Err(format!("upstream body read failed: {e}")),
+        Err(_) => Err(format!("upstream body timed out after {}s", timeout.as_secs())),
+    }
 }
 
 /// Extract API key or session cookie and authenticate against `AccessStore`.
@@ -75,16 +125,13 @@ fn is_forwardable_header(name: &hyper::header::HeaderName) -> bool {
 }
 
 fn auth_err_response(err: AuthError) -> Response<RespBody> {
-    let (status, code) = match &err {
-        AuthError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
-        AuthError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
-        AuthError::InvalidInput(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    let (status, err_type, code) = match &err {
+        AuthError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "auth_error", "unauthorized"),
+        AuthError::Forbidden(_) => (StatusCode::FORBIDDEN, "auth_error", "forbidden"),
+        AuthError::InvalidInput(_) => (StatusCode::BAD_REQUEST, "invalid_request_error", "invalid_request"),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal_error"),
     };
-    json_response(
-        status,
-        json!({"error": {"message": err.to_string(), "type": code}}).to_string(),
-    )
+    json_response(status, error_envelope(err.to_string(), err_type, None, code))
 }
 
 pub fn is_model_allowed(ctx: &AuthContext, model: &str) -> bool {
@@ -131,7 +178,7 @@ pub async fn handle_cluster_heartbeat(
         if !auth.verify_worker_header(provided) {
             return json_response(
                 StatusCode::UNAUTHORIZED,
-                json!({"error": {"message": "invalid worker secret"}}).to_string(),
+                error_envelope("invalid worker secret", "auth_error", None, "invalid_worker_secret"),
             );
         }
     }
@@ -174,7 +221,7 @@ pub async fn handle_cluster_drain(
         if !auth.verify_worker_header(provided) {
             return json_response(
                 StatusCode::UNAUTHORIZED,
-                json!({"error": {"message": "invalid worker secret"}}).to_string(),
+                error_envelope("invalid worker secret", "auth_error", None, "invalid_worker_secret"),
             );
         }
     }
@@ -188,7 +235,7 @@ pub async fn handle_cluster_drain(
     else {
         return json_response(
             StatusCode::BAD_REQUEST,
-            json!({"error": {"message": "Field 'name' is required"}}).to_string(),
+            error_envelope("Field 'name' is required", "invalid_request_error", Some("name"), "missing_parameter"),
         );
     };
     let draining = payload
@@ -210,7 +257,7 @@ pub async fn handle_cluster_drain(
         ),
         None => json_response(
             StatusCode::NOT_FOUND,
-            json!({"error": {"message": format!("Node '{name}' not found")}}).to_string(),
+            error_envelope(format!("Node '{name}' not found"), "invalid_request_error", Some("name"), "not_found"),
         ),
     }
 }
@@ -228,7 +275,7 @@ pub async fn handle_cluster_deregister(
         if !auth.verify_worker_header(provided) {
             return json_response(
                 StatusCode::UNAUTHORIZED,
-                json!({"error": {"message": "invalid worker secret"}}).to_string(),
+                error_envelope("invalid worker secret", "auth_error", None, "invalid_worker_secret"),
             );
         }
     }
@@ -242,7 +289,7 @@ pub async fn handle_cluster_deregister(
     else {
         return json_response(
             StatusCode::BAD_REQUEST,
-            json!({"error": {"message": "Field 'name' is required"}}).to_string(),
+            error_envelope("Field 'name' is required", "invalid_request_error", Some("name"), "missing_parameter"),
         );
     };
     let removed = state.cluster.delete_node(name);
@@ -673,9 +720,11 @@ pub async fn handle_inference(
             }
         };
 
-        let upstream_header_timeout = state.config.upstream_timeout_secs;
+        let upstream_header_timeout = state.config.upstream_timeout_secs.max(1);
+        let upstream_timeout = Duration::from_secs(upstream_header_timeout);
+        let upstream_started = Instant::now();
         let upstream_res = match tokio::time::timeout(
-            std::time::Duration::from_secs(upstream_header_timeout),
+            upstream_timeout,
             state.client.request(upstream_req),
         )
         .await
@@ -702,12 +751,10 @@ pub async fn handle_inference(
                     .unwrap_or(false);
 
                 if !status.is_success() {
-                    let body = upstream_resp
-                        .into_body()
-                        .collect()
+                    let body = collect_with_timeout(upstream_resp.into_body(), upstream_timeout)
                         .await
-                        .map(|b| b.to_bytes())
                         .unwrap_or_default();
+                    state.metrics.observe_upstream_duration(upstream_started.elapsed());
                     if is_context_length_exceeded(status, &body) && attempt + 1 < max_attempts {
                         if let Some(node_ctx) = node.model_max_seq(model_ref) {
                             min_ctx_tokens = min_ctx_tokens.max(node_ctx.saturating_add(1));
@@ -766,15 +813,35 @@ pub async fn handle_inference(
                             ctx,
                             model_ref.to_string(),
                         )
-                        .with_quota(quota.take());
+                        .with_quota(quota.take())
+                        .with_metrics(Arc::clone(&state.metrics), upstream_started);
                         return out_builder.body(body.boxed()).expect("valid sse response");
                     }
-                    let body_bytes = upstream_resp
-                        .into_body()
-                        .collect()
-                        .await
-                        .map(|b| b.to_bytes())
-                        .unwrap_or_default();
+                    state.metrics.observe_upstream_ttft(upstream_started.elapsed());
+                    let body_bytes = match collect_with_timeout(upstream_resp.into_body(), upstream_timeout).await {
+                        Ok(b) => b,
+                        Err(err) => {
+                            state.metrics.observe_upstream_duration(upstream_started.elapsed());
+                            settle_quota(quota.take(), None);
+                            if let (Some(buf), Some(c)) = (&state.usage_buffer, &ctx) {
+                                buf.record(UsageEvent {
+                                    user_id: c.user_id.clone(),
+                                    key_id: if c.key_id.is_empty() { None } else { Some(c.key_id.clone()) },
+                                    model: model_ref.to_string(),
+                                    prompt_tokens: 0,
+                                    completion_tokens: 0,
+                                    error: true,
+                                    latency_ms: lease.elapsed_ms(),
+                                    timestamp: unix_now_f64(),
+                                });
+                            }
+                            return json_response(
+                                StatusCode::GATEWAY_TIMEOUT,
+                                error_envelope(err, "server_error", None, "upstream_timeout"),
+                            );
+                        }
+                    };
+                    state.metrics.observe_upstream_duration(upstream_started.elapsed());
                     record_usage_from_json(
                         &state.usage_buffer,
                         &ctx,
@@ -813,7 +880,8 @@ pub async fn handle_inference(
                         ctx,
                         model_ref.to_string(),
                     )
-                    .with_quota(quota.take());
+                    .with_quota(quota.take())
+                    .with_metrics(Arc::clone(&state.metrics), upstream_started);
                     return Response::builder()
                         .status(StatusCode::OK)
                         .header(CONTENT_TYPE, "text/event-stream")
@@ -824,12 +892,31 @@ pub async fn handle_inference(
                         .expect("valid translated sse response");
                 }
 
-                let raw = upstream_resp
-                    .into_body()
-                    .collect()
-                    .await
-                    .map(|b| b.to_bytes())
-                    .unwrap_or_default();
+                state.metrics.observe_upstream_ttft(upstream_started.elapsed());
+                let raw = match collect_with_timeout(upstream_resp.into_body(), upstream_timeout).await {
+                    Ok(b) => b,
+                    Err(err) => {
+                        state.metrics.observe_upstream_duration(upstream_started.elapsed());
+                        settle_quota(quota.take(), None);
+                        if let (Some(buf), Some(c)) = (&state.usage_buffer, &ctx) {
+                            buf.record(UsageEvent {
+                                user_id: c.user_id.clone(),
+                                key_id: if c.key_id.is_empty() { None } else { Some(c.key_id.clone()) },
+                                model: model_ref.to_string(),
+                                prompt_tokens: 0,
+                                completion_tokens: 0,
+                                error: true,
+                                latency_ms: lease.elapsed_ms(),
+                                timestamp: unix_now_f64(),
+                            });
+                        }
+                        return json_response(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            error_envelope(err, "server_error", None, "upstream_timeout"),
+                        );
+                    }
+                };
+                state.metrics.observe_upstream_duration(upstream_started.elapsed());
                 let oai_resp: Value = serde_json::from_slice(&raw).map(|val: Value| {
                     if val.is_object() && val["error"].is_null() {
                         lease.success();
@@ -887,7 +974,12 @@ pub async fn handle_inference(
 
     json_response(
         StatusCode::BAD_GATEWAY,
-        json!({"error": {"message": format!("all upstream nodes failed: {last_err}")}}).to_string(),
+        error_envelope(
+            format!("all upstream nodes failed: {last_err}"),
+            "server_error",
+            None,
+            "upstream_unavailable",
+        ),
     )
 }
 
@@ -922,7 +1014,7 @@ pub async fn handle_audio_transcription(
         Err(e) => {
             return json_response(
                 StatusCode::BAD_REQUEST,
-                json!({"error": {"message": e.to_string()}}).to_string(),
+                error_envelope(e.to_string(), "invalid_request_error", None, "invalid_request"),
             );
         }
     };
@@ -932,8 +1024,12 @@ pub async fn handle_audio_transcription(
         if !model_ref.is_empty() && !is_model_allowed(c, model_ref) {
             return json_response(
                 StatusCode::FORBIDDEN,
-                json!({"error": {"message": format!("model '{model_ref}' not allowed for this key")}})
-                    .to_string(),
+                error_envelope(
+                    format!("model '{model_ref}' not allowed for this key"),
+                    "auth_error",
+                    Some("model"),
+                    "model_not_allowed",
+                ),
             );
         }
         let canonical = state.cluster.serial_model(model_ref);
@@ -949,10 +1045,21 @@ pub async fn handle_audio_transcription(
         if !decision.allowed {
             let status = StatusCode::from_u16(decision.status_code)
                 .unwrap_or(StatusCode::TOO_MANY_REQUESTS);
-            return json_response(
+            let (err_type, err_code) = if status == StatusCode::TOO_MANY_REQUESTS {
+                ("rate_limit_error", "rate_limit_exceeded")
+            } else {
+                ("policy_error", "policy_denied")
+            };
+            let mut resp = json_response(
                 status,
-                json!({"error": {"message": decision.message, "type": "policy_error"}}).to_string(),
+                error_envelope(decision.message, err_type, None, err_code),
             );
+            if let Some(secs) = decision.retry_after_s.filter(|&s| s > 0) {
+                if let Ok(hv) = hyper::header::HeaderValue::from_str(&secs.to_string()) {
+                    resp.headers_mut().insert("retry-after", hv);
+                }
+            }
+            return resp;
         }
     }
 
@@ -969,7 +1076,7 @@ pub async fn handle_audio_transcription(
         Err(DispatchError::Unavailable) if !state.cluster.is_serial(&parsed.model) => {
             return json_response(
                 StatusCode::BAD_GATEWAY,
-                json!({"error": {"message": "no healthy audio node available"}}).to_string(),
+                error_envelope("no healthy audio node available", "server_error", None, "upstream_unavailable"),
             );
         }
         Err(err) => return dispatch_error(err),
@@ -980,7 +1087,7 @@ pub async fn handle_audio_transcription(
     let Ok(uri) = format!("{}/v1/audio/transcriptions", node.base_url).parse::<Uri>() else {
         return json_response(
             StatusCode::BAD_GATEWAY,
-            json!({"error": {"message": "invalid upstream audio URI"}}).to_string(),
+            error_envelope("invalid upstream audio URI", "server_error", None, "invalid_upstream"),
         );
     };
     let mut builder = Request::builder()
@@ -995,18 +1102,26 @@ pub async fn handle_audio_transcription(
     let Ok(req) = builder.body(Full::new(body_bytes)) else {
         return json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            json!({"error": {"message": "failed to build upstream audio request"}}).to_string(),
+            error_envelope("failed to build upstream audio request", "server_error", None, "internal_error"),
         );
     };
-    match state.client.request(req).await {
-        Ok(resp) => {
+    let upstream_timeout = Duration::from_secs(state.config.upstream_timeout_secs.max(1));
+    let upstream_started = Instant::now();
+    match tokio::time::timeout(upstream_timeout, state.client.request(req)).await {
+        Ok(Ok(resp)) => {
             let status = resp.status();
-            let raw = resp
-                .into_body()
-                .collect()
-                .await
-                .map(|b| b.to_bytes())
-                .unwrap_or_default();
+            state.metrics.observe_upstream_ttft(upstream_started.elapsed());
+            let raw = match collect_with_timeout(resp.into_body(), upstream_timeout).await {
+                Ok(b) => b,
+                Err(err) => {
+                    state.metrics.observe_upstream_duration(upstream_started.elapsed());
+                    return json_response(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        error_envelope(err, "server_error", None, "upstream_timeout"),
+                    );
+                }
+            };
+            state.metrics.observe_upstream_duration(upstream_started.elapsed());
             if status.is_success() {
                 lease.success();
             }
@@ -1028,10 +1143,25 @@ pub async fn handle_audio_transcription(
                 .body(Full::new(raw).map_err(|n| match n {}).boxed())
                 .expect("valid audio response")
         }
-        Err(e) => json_response(
-            StatusCode::BAD_GATEWAY,
-            json!({"error": {"message": e.to_string()}}).to_string(),
-        ),
+        Ok(Err(e)) => {
+            state.metrics.observe_upstream_duration(upstream_started.elapsed());
+            json_response(
+                StatusCode::BAD_GATEWAY,
+                error_envelope(e.to_string(), "server_error", None, "upstream_unavailable"),
+            )
+        }
+        Err(_) => {
+            state.metrics.observe_upstream_duration(upstream_started.elapsed());
+            json_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                error_envelope(
+                    format!("upstream audio request timed out after {}s", upstream_timeout.as_secs()),
+                    "server_error",
+                    None,
+                    "upstream_timeout",
+                ),
+            )
+        }
     }
 }
 
@@ -1132,6 +1262,7 @@ struct TranslatedSseBody<B> {
     finished: bool,
     saw_done: bool,
     saw_error: bool,
+    max_line_bytes: usize,
     lease: Option<NodeLease>,
     usage_buffer: Option<Arc<crate::storage::usage::UsageBuffer>>,
     ctx: Option<AuthContext>,
@@ -1139,6 +1270,8 @@ struct TranslatedSseBody<B> {
     prompt_tokens: i64,
     completion_tokens: i64,
     quota: Option<QuotaReservation>,
+    metrics: Option<(Arc<FeMetrics>, Instant)>,
+    ttft_recorded: bool,
 }
 
 impl<B> TranslatedSseBody<B> {
@@ -1154,6 +1287,7 @@ impl<B> TranslatedSseBody<B> {
             translator: None,
             saw_done: false,
             saw_error: false,
+            max_line_bytes: MAX_SSE_LINE_BYTES,
             line_buf: BytesMut::new(),
             pending_out: BytesMut::new(),
             finished: false,
@@ -1164,11 +1298,18 @@ impl<B> TranslatedSseBody<B> {
             prompt_tokens: 0,
             completion_tokens: 0,
             quota: None,
+            metrics: None,
+            ttft_recorded: false,
         }
     }
 
     fn with_quota(mut self, quota: Option<QuotaReservation>) -> Self {
         self.quota = quota;
+        self
+    }
+
+    fn with_metrics(mut self, metrics: Arc<FeMetrics>, started_at: Instant) -> Self {
+        self.metrics = Some((metrics, started_at));
         self
     }
 
@@ -1187,6 +1328,11 @@ impl<B> TranslatedSseBody<B> {
 
     fn flush_usage(&mut self) {
         let lease = self.lease.take();
+        if lease.is_some() {
+            if let Some((ref m, started)) = self.metrics {
+                m.observe_upstream_duration(started.elapsed());
+            }
+        }
         let now = unix_now_f64();
         let tokens = (self.prompt_tokens.max(0) + self.completion_tokens.max(0)) as u64;
         // Settle before publishing usage to the buffer so a concurrent
@@ -1212,43 +1358,70 @@ impl<B> TranslatedSseBody<B> {
         }
     }
 
-    fn process_sse_bytes(&mut self, data: &[u8]) {
-        self.line_buf.extend_from_slice(data);
-        while let Some(pos) = self.line_buf.iter().position(|&b| b == b'\n') {
-            let line = self.line_buf.split_to(pos + 1);
-            let Ok(text) = std::str::from_utf8(&line) else {
-                continue;
-            };
-            let trimmed = text.trim();
-            if let Some(payload_str) = trimmed.strip_prefix("data:") {
-                let payload_str = payload_str.trim();
-                if payload_str == "[DONE]" {
-                    self.saw_done = true;
-                    if let Some(ref mut tr) = self.translator {
-                        for ev in tr.finish() {
-                            self.pending_out.extend_from_slice(ev.to_sse_frame().as_bytes());
-                        }
-                    }
-                    continue;
+    fn process_sse_line(&mut self, line: &[u8]) {
+        let Ok(text) = std::str::from_utf8(line) else {
+            return;
+        };
+        let trimmed = text.trim();
+        let Some(payload_str) = trimmed.strip_prefix("data:") else {
+            return;
+        };
+        let payload_str = payload_str.trim();
+        if payload_str == "[DONE]" {
+            self.saw_done = true;
+            if let Some(ref mut tr) = self.translator {
+                for ev in tr.finish() {
+                    self.pending_out.extend_from_slice(ev.to_sse_frame().as_bytes());
                 }
-                if let Ok(val) = serde_json::from_str::<Value>(payload_str) {
-                    self.saw_error |= !val["error"].is_null();
-                    if let Some(u) = val.get("usage") {
-                        if let Some(pt) = u.get("prompt_tokens").and_then(Value::as_i64) {
-                            self.prompt_tokens = self.prompt_tokens.max(pt);
-                        }
-                        if let Some(ct) = u.get("completion_tokens").and_then(Value::as_i64) {
-                            self.completion_tokens = self.completion_tokens.max(ct);
-                        }
-                    }
-                    if let Some(ref mut tr) = self.translator {
-                        for ev in tr.feed(&val) {
-                            self.pending_out.extend_from_slice(ev.to_sse_frame().as_bytes());
-                        }
-                    }
+            }
+            return;
+        }
+        // In passthrough mode, skip JSON parsing unless the chunk might carry error or usage fields.
+        if self.translator.is_none() {
+            let need_usage = self.usage_buffer.is_some() || self.quota.is_some();
+            if !payload_str.contains("\"error\"") && !(need_usage && payload_str.contains("\"usage\"")) {
+                return;
+            }
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(payload_str) {
+            self.saw_error |= !val["error"].is_null();
+            if let Some(u) = val.get("usage") {
+                if let Some(pt) = u.get("prompt_tokens").and_then(Value::as_i64) {
+                    self.prompt_tokens = self.prompt_tokens.max(pt);
+                }
+                if let Some(ct) = u.get("completion_tokens").and_then(Value::as_i64) {
+                    self.completion_tokens = self.completion_tokens.max(ct);
+                }
+            }
+            if let Some(ref mut tr) = self.translator {
+                for ev in tr.feed(&val) {
+                    self.pending_out.extend_from_slice(ev.to_sse_frame().as_bytes());
                 }
             }
         }
+    }
+
+    /// Returns `false` if a single SSE line exceeds `max_line_bytes`.
+    fn process_sse_bytes(&mut self, data: &[u8]) -> bool {
+        for seg in data.split_inclusive(|&b| b == b'\n') {
+            if self.line_buf.is_empty() && seg.ends_with(b"\n") {
+                if seg.len() > self.max_line_bytes {
+                    return false;
+                }
+                self.process_sse_line(seg);
+            } else {
+                if self.line_buf.len().saturating_add(seg.len()) > self.max_line_bytes {
+                    self.line_buf.clear();
+                    return false;
+                }
+                self.line_buf.extend_from_slice(seg);
+                if seg.ends_with(b"\n") {
+                    let line = self.line_buf.split();
+                    self.process_sse_line(&line);
+                }
+            }
+        }
+        true
     }
 }
 
@@ -1272,15 +1445,25 @@ impl<B: Body<Data = Bytes> + Unpin> Body for TranslatedSseBody<B> {
             match Pin::new(&mut self.inner).poll_frame(cx) {
                 Poll::Ready(Some(Ok(frame))) => {
                     if let Some(data) = frame.data_ref() {
+                        if !data.is_empty() && !self.ttft_recorded {
+                            self.ttft_recorded = true;
+                            if let Some((ref m, started)) = self.metrics {
+                                m.observe_upstream_ttft(started.elapsed());
+                            }
+                        }
+                        if !self.process_sse_bytes(data) {
+                            self.saw_error = true;
+                            self.finished = true;
+                            self.flush_usage();
+                            return Poll::Ready(None);
+                        }
                         if self.translator.is_some() {
-                            self.process_sse_bytes(data);
                             if !self.pending_out.is_empty() {
                                 let out = self.pending_out.split().freeze();
                                 return Poll::Ready(Some(Ok(Frame::data(out))));
                             }
                             continue;
                         } else {
-                            self.process_sse_bytes(data);
                             return Poll::Ready(Some(Ok(frame)));
                         }
                     }
@@ -1294,6 +1477,10 @@ impl<B: Body<Data = Bytes> + Unpin> Body for TranslatedSseBody<B> {
                 }
                 Poll::Ready(None) => {
                     self.finished = true;
+                    if !self.line_buf.is_empty() {
+                        let tail = self.line_buf.split();
+                        self.process_sse_line(&tail);
+                    }
                     if let Some(ref mut tr) = self.translator {
                         for ev in tr.finish() {
                             self.pending_out.extend_from_slice(ev.to_sse_frame().as_bytes());
@@ -1784,5 +1971,74 @@ mod tests {
         }))
         .unwrap();
         assert!(crate::router::estimate_prompt_tokens_from_json(&payload) >= 2000);
+    }
+
+    #[tokio::test]
+    async fn dispatch_and_auth_errors_use_openai_envelope_with_retry_after() {
+        let full = dispatch_error(DispatchError::Full);
+        assert_eq!(full.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(full.headers().get("retry-after").and_then(|v| v.to_str().ok()), Some("1"));
+        let b: Value = serde_json::from_slice(&full.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(b["error"]["type"], "rate_limit_error");
+        assert_eq!(b["error"]["code"], "rate_limit_exceeded");
+        assert!(b["error"]["param"].is_null());
+
+        let auth = auth_err_response(AuthError::Unauthorized("bad".into()));
+        let ab: Value = serde_json::from_slice(&auth.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(ab["error"]["type"], "auth_error");
+        assert_eq!(ab["error"]["code"], "unauthorized");
+        assert!(ab["error"]["param"].is_null());
+    }
+
+    #[tokio::test]
+    async fn translated_sse_body_caps_line_buf_and_flushes_eof_tail() {
+        use crate::cluster::ClusterState;
+
+        struct VecBody(std::collections::VecDeque<Bytes>);
+        impl Body for VecBody {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                Poll::Ready(self.0.pop_front().map(|b| Ok(Frame::data(b))))
+            }
+        }
+
+        let cluster = ClusterState::new(&[], &[]);
+        cluster.apply_heartbeat("n1", &json!({"url": "http://127.0.0.1:9999", "ready": true, "free_slots": 2}), unix_now_f64());
+        let (_, lease) = cluster.reserve("", None, &[], None, &[]).await.unwrap();
+        let buf = Arc::new(crate::storage::usage::UsageBuffer::new());
+        let mut body = TranslatedSseBody::passthrough(
+            VecBody(std::collections::VecDeque::from([
+                Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n"),
+                // Unterminated final line carrying usage:
+                Bytes::from_static(b"data: {\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}"),
+            ])),
+            lease,
+            Some(Arc::clone(&buf)),
+            None,
+            "m1".into(),
+        );
+        let collected = BodyExt::collect(&mut body).await.unwrap().to_bytes();
+        assert!(collected.windows(16).any(|w| w == b"\"prompt_tokens\":"));
+        assert_eq!(body.prompt_tokens, 7);
+        assert_eq!(body.completion_tokens, 3);
+
+        // Overflow line_buf cap: terminates cleanly and marks saw_error.
+        let (_, lease2) = cluster.reserve("", None, &[], None, &[]).await.unwrap();
+        let mut over = TranslatedSseBody::passthrough(
+            VecBody(std::collections::VecDeque::from([Bytes::from(vec![b'a'; 128])])),
+            lease2,
+            None,
+            None,
+            "m1".into(),
+        );
+        over.max_line_bytes = 64;
+        let out = BodyExt::collect(&mut over).await.unwrap().to_bytes();
+        assert!(out.is_empty());
+        assert!(over.saw_error);
+        assert!(over.finished);
     }
 }
