@@ -47,8 +47,9 @@ cargo build --manifest-path services/Cargo.toml --release -p zako-fe -p zako-wor
 ```
 
 ```bash
-./services/target/release/zako-worker --pool-config pool.json --listen 0.0.0.0:8989
-./services/target/release/zako-fe --listen 0.0.0.0:8990 --workers http://127.0.0.1:8989
+export ZAKO_WORKER_SECRET="$(openssl rand -hex 24)"  # or pass --allow-unauthenticated for local dev only
+./services/target/release/zako-worker --pool-config pool.json --listen 127.0.0.1:8989
+./services/target/release/zako-fe --listen 127.0.0.1:8990 --workers http://127.0.0.1:8989
 ```
 
 ```bash

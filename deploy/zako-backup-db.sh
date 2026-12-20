@@ -18,7 +18,14 @@ tmp="$(mktemp "$BACKUP_DIR/.access-${ts}.XXXXXX.tmp")"
 rm -f "$tmp"
 trap 'rm -f "$tmp"' EXIT
 
-sqlite3 -cmd ".timeout 5000" "$DB_PATH" "VACUUM INTO '$tmp';"
+case "$tmp" in
+  *$'\n'*|*$'\r'*)
+    echo "[zako-backup-db] unsafe backup path containing newline" >&2
+    exit 1
+    ;;
+esac
+sql_tmp="${tmp//\'/\'\'}"
+sqlite3 -cmd ".timeout 5000" "$DB_PATH" "VACUUM INTO '$sql_tmp';"
 check="$(sqlite3 "$tmp" "PRAGMA integrity_check;")"
 if [ "$check" != "ok" ]; then
   echo "[zako-backup-db] integrity check failed: $check" >&2

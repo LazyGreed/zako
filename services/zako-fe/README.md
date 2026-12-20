@@ -17,22 +17,30 @@ CLI flags override environment variables.
 | CLI Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--listen HOST:PORT` | `ZAKO_FE_LISTEN` | `127.0.0.1:8080` | Bind address (`deploy/zako-fe.service` sets `0.0.0.0:8990`). |
-| `--workers URL1,URL2` | `ZAKO_FE_WORKERS` | `http://127.0.0.1:8001` | Comma-separated upstream worker URLs (`deploy/zako-fe.service` sets `http://127.0.0.1:18990`). |
+| `--workers URL1,URL2` | `ZAKO_FE_WORKERS` | `http://127.0.0.1:8001` | Comma-separated upstream worker URLs (`deploy/zako-fe.service` sets `http://127.0.0.1:8989`). |
 | `--prefill-workers URL1,...` | `ZAKO_FE_PREFILL_WORKERS` | *(empty)* | Optional comma-separated prefill worker URLs for PD disaggregation. |
-| `--pd-threshold-tokens N` | `ZAKO_FE_PD_THRESHOLD_TOKENS` | `8192` | Estimated prompt token threshold to tag `x-zako-pd-route: prefill-disagg` (`deploy/zako-fe.service` sets `ZAKO_FE_PD_THRESHOLD=16384`). |
+| `--pd-threshold-tokens N` | `ZAKO_FE_PD_THRESHOLD_TOKENS` | `8192` | Estimated prompt token threshold to tag `x-zako-pd-route: prefill-disagg` (`deploy/zako-fe.service` defaults to `ZAKO_FE_PD_THRESHOLD_TOKENS=16384`). |
 | `--api-key KEY` | `ZAKO_FE_API_KEY` | *(none)* | Optional edge Bearer token check in proxy mode. Leave unset when using `--access-db` RBAC. |
 | `--access-db PATH` | `ZAKO_ACCESS_DB` | *(none)* | SQLite WAL path for centralized RBAC, API keys, and usage accounting (enables gateway mode). |
 | `--session-secret SEC` | `ZAKO_SESSION_SECRET` | *(none)* | HMAC secret for signed browser session cookies in gateway mode. |
 | `--worker-secret SEC` | `ZAKO_WORKER_SECRET` | *(none)* | Shared secret for `X-Zako-Worker-Secret` gateway-to-worker auth. |
 | `--web-dir DIR` | `ZAKO_WEB_DIR` | *(none)* | Directory containing static web UI assets (`/chat`, `/admin`, `/account`, `/docs`). |
 | `--probe-interval-secs N` | `ZAKO_PROBE_INTERVAL_SECS` | `15` | Cluster worker health probe cadence in seconds (`0` disables). |
+| `--trust-proxy` | `ZAKO_FE_TRUST_PROXY` | `false` | Trust reverse-proxy forwarding headers (also accepts `ZAKO_TRUST_PROXY`). Enable when running behind Tailscale Serve/Funnel or another trusted proxy. |
+| `--drain-timeout-secs N` | `ZAKO_FE_DRAIN_TIMEOUT_SECS` | `120` | Graceful shutdown drain timeout in seconds (alias `--drain-timeout`, also accepts `ZAKO_DRAIN_TIMEOUT_SECS`). |
+| *(env only)* | `ZAKO_FE_UPSTREAM_TIMEOUT_SECS` | `120` | Per-request upstream worker timeout in seconds. |
 
 ## Routes
 
-- `GET /healthz` — JSON status, `pd_threshold_tokens`, and per-worker pool snapshots (unauthenticated).
-- `GET /metrics` — Prometheus text metrics (`zako_fe_worker_in_flight`, `zako_fe_worker_requests_total`, `zako_fe_sse_chunks_total`, `zako_fe_bytes_streamed_total`).
+- `GET /live` — Liveness probe (`200 {"status":"alive"}`).
+- `GET /ready` — Readiness probe (`200` when not draining and `>= 1` healthy worker, else `503`).
+- `GET /health`, `GET /v1/health` — Gateway cluster health snapshot (unauthenticated callers receive a redacted summary when auth is configured).
+- `GET /healthz` — JSON status, `pd_threshold_tokens`, and per-worker pool snapshots (when auth is configured, unauthenticated callers receive only `{status, draining, healthy_nodes, total_nodes}`; pass `X-Zako-Worker-Secret` or valid credentials for full details).
+- `GET /metrics` — Prometheus text metrics (`zako_fe_cluster_*`, `zako_fe_node_*`, `zako_fe_worker_in_flight`, `zako_fe_worker_requests_total`, `zako_fe_sse_chunks_total`, `zako_fe_bytes_streamed_total`). Returns `401` when auth is configured unless authorized with `X-Zako-Worker-Secret` or valid credentials. Note: latency histograms are exposed on `zako-worker` `/metrics`, not `zako-fe`.
 - `GET /v1/models` — Lists available models (account-filtered in gateway mode, proxied in proxy mode).
 - `POST /v1/chat/completions`, `POST /v1/completions` — Proxied with zero-copy SSE pass-through and `x-zako-worker` / `x-zako-pd-route` response headers.
+- `POST /v1/messages`, `POST /v1/responses`, `POST /v1beta/models/*` — Anthropic Messages, OpenAI Responses, and Gemini compatibility endpoints (SSE streaming supported).
+- `POST /v1/audio/transcriptions` — Audio transcription endpoint (Whisper).
 - `GET /chat`, `GET /admin`, `GET /account`, `GET /docs` — Browser chat UI, admin console, self-service account portal, and built-in documentation (gateway mode).
 
 ## systemd User Service Setup
@@ -45,9 +53,10 @@ cp deploy/zako-fe.service ~/.config/systemd/user/zako-fe.service
 # (e.g., WorkingDirectory=%h/src/zako).
 
 cat <<'EOF' > ~/.config/zako/fe.env
-ZAKO_FE_LISTEN=0.0.0.0:8990
+ZAKO_FE_LISTEN=127.0.0.1:8990
 ZAKO_FE_WORKERS=http://127.0.0.1:8989
-ZAKO_FE_PD_THRESHOLD=16384
+ZAKO_FE_PD_THRESHOLD_TOKENS=16384
+ZAKO_FE_TRUST_PROXY=1
 ZAKO_ACCESS_DB=/path/to/access.db
 EOF
 chmod 0600 ~/.config/zako/fe.env

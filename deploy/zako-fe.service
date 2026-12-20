@@ -8,6 +8,14 @@
 #       --sha256 "$(sha256sum services/target/release/zako-fe | cut -d' ' -f1)"
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now zako-fe.service
+#
+# Notes:
+#   - WorkingDirectory and ZAKO_WEB_DIR default to %h/zako. Override via drop-in
+#     if your checkout lives elsewhere.
+#   - Recommended behind Tailscale Serve/Funnel (or any reverse proxy): set
+#     ZAKO_FE_LISTEN=127.0.0.1:8990 and enable ZAKO_FE_TRUST_PROXY=1 (or pass
+#     --trust-proxy in ZAKO_FE_EXTRA_ARGS) in ~/.config/zako/fe.env so the
+#     gateway is not exposed directly on all interfaces.
 
 [Unit]
 StartLimitIntervalSec=120
@@ -34,7 +42,8 @@ Environment=ZAKO_PROBE_INTERVAL_SECS=10
 Environment=ZAKO_FE_EXTRA_ARGS=
 EnvironmentFile=-%h/.config/zako/fe.env
 
-ExecStart=/bin/sh -c 'bin="${ZAKO_FE_DEPLOY_ROOT}/current/zako-fe"; [ -x "$bin" ] || bin="$PWD/services/target/release/zako-fe"; pd_args=""; if [ -n "${ZAKO_FE_PREFILL_WORKERS:-}" ]; then pd_args="--prefill-workers ${ZAKO_FE_PREFILL_WORKERS} --pd-threshold-tokens ${ZAKO_FE_PD_THRESHOLD_TOKENS:-16384}"; fi; exec "$bin" --listen "${ZAKO_FE_LISTEN}" --workers "${ZAKO_FE_WORKERS}" ${pd_args} ${ZAKO_FE_EXTRA_ARGS}'
+# $$ defers expansion to /bin/sh so fixed args stay quoted and only ZAKO_FE_EXTRA_ARGS splits (with globbing disabled).
+ExecStart=/bin/sh -c 'bin="$${ZAKO_FE_DEPLOY_ROOT}/current/zako-fe"; [ -x "$$bin" ] || bin="$$PWD/services/target/release/zako-fe"; set -- "$$bin" --listen "$${ZAKO_FE_LISTEN}" --workers "$${ZAKO_FE_WORKERS}"; if [ -n "$${ZAKO_FE_PREFILL_WORKERS:-}" ]; then set -- "$$@" --prefill-workers "$${ZAKO_FE_PREFILL_WORKERS}" --pd-threshold-tokens "$${ZAKO_FE_PD_THRESHOLD_TOKENS:-16384}"; fi; if [ -n "$${ZAKO_FE_EXTRA_ARGS:-}" ]; then set -f; exec "$$@" $${ZAKO_FE_EXTRA_ARGS}; fi; exec "$$@"'
 
 NoNewPrivileges=yes
 PrivateTmp=yes
@@ -50,7 +59,7 @@ LimitNOFILE=65536
 MemoryMax=4G
 RestartSec=5
 TimeoutStartSec=60
-TimeoutStopSec=135
+TimeoutStopSec=150
 KillMode=mixed
 StandardOutput=journal
 StandardError=journal

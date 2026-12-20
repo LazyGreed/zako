@@ -18,9 +18,16 @@ description: "OpenAI-compatible /v1 inference endpoints, SSE streaming, tool cal
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/v1/chat/completions` | Chat inference (non-streaming & SSE `stream: true`), tool calls, reasoning effort, JSON/grammar constraints |
+| `POST` | `/v1/completions` | Legacy text completions (non-streaming & SSE `stream: true`) |
+| `POST` | `/v1/messages` | Anthropic Messages-compatible chat inference & SSE streaming |
+| `POST` | `/v1/responses` | OpenAI Responses-compatible inference & SSE streaming |
+| `POST` | `/v1beta/models/*` | Gemini `generateContent` / `streamGenerateContent` compatibility endpoint |
+| `POST` | `/v1/audio/transcriptions` | Speech-to-text transcription (Whisper) |
 | `GET` | `/v1/models` | List active & lazy-loadable models across healthy workers |
-| `GET` | `/health` | Cluster health, healthy worker count, free slot totals, per-model residency |
-| `GET` | `/metrics` | Prometheus-style counters & latency histograms |
+| `GET` | `/live` | Liveness probe (`200 {"status":"alive"}`) |
+| `GET` | `/ready` | Readiness probe (`200` when not draining and `>= 1` healthy worker, else `503`) |
+| `GET` | `/health`, `/v1/health`, `/healthz` | Cluster health & worker residency (redacted summary when unauthenticated and auth is configured) |
+| `GET` | `/metrics` | Prometheus metrics: gateway exports cluster/node gauges & proxy counters (`zako_fe_*`, no latency histograms); worker exports `zako_worker_*` plus OTel GenAI latency histograms (`gen_ai_server_time_to_first_token_seconds`, `gen_ai_server_time_per_output_token_seconds`, `gen_ai_server_request_duration_seconds`) |
 
 ## `POST /v1/chat/completions`
 
@@ -46,9 +53,9 @@ description: "OpenAI-compatible /v1 inference endpoints, SSE streaming, tool cal
 - **`response_format`**:
   - `{"type": "json_object"}` — activates native JSON grammar constraint in `zako-worker`.
   - `{"type": "json_schema", "json_schema": {"name": "...", "schema": {...}}}` — passes schema keys to constrained decoding.
-- **`tools` / `tool_choice`**: OpenAI function-calling schema supported across Qwen 4 and Gemma 4 templates.
+- **`tools` / `tool_choice`**: OpenAI function-calling schema supported across Qwen 4 and Gemma 4 templates. Caveat: `tool_choice: "required"` and named-function objects currently enforce selection via a system prompt instruction only (no constrained decoding/grammar guarantee), and malformed object `tool_choice` values (e.g. missing `function.name`) return `400 Bad Request`.
 - **Multimodal (`gemma-4-*`)**: Accepts OpenAI `image_url` (`data:image/...;base64,...`) content parts routed to the native vision tower.
 
 ## `GET /health`
 
-Non-waking probe (never triggers lazy model loads). Returns cluster status (`ok` / `degraded`), healthy worker count, total free slots, and per-worker model states (`loaded`, `unloaded`, `active_requests`, `max_slots`, `available_slots`, `mem_gib`).
+Non-waking probe (never triggers lazy model loads). When auth is configured on `zako-fe`, unauthenticated requests receive only a redacted summary (`status`, `draining`, `healthy_nodes`, `total_nodes`). Authorized callers receive full cluster status (`ok` / `degraded`), healthy worker count, total free slots, and per-worker model states (`loaded`, `unloaded`, `active_requests`, `max_slots`, `available_slots`, `mem_gib`).

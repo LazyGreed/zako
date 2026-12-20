@@ -72,7 +72,7 @@ def build_readme() -> str:
         m["dual"],
         "```",
         "",
-        "Built-in web surfaces served by `zako-fe` (`:8990`): `/chat` (workbench), `/accounts` (keys & usage), `/admin` (cluster console), `/docs` (live handbook).",
+        "Built-in web surfaces served by `zako-fe` (`:8990`): `/chat` (workbench), `/account` (keys & usage), `/admin` (cluster console), `/docs` (live handbook).",
         "",
         "## Documentation",
         "",
