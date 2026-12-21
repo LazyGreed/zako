@@ -834,11 +834,14 @@ pub async fn handle_inference(
                             | StatusCode::BAD_GATEWAY
                             | StatusCode::SERVICE_UNAVAILABLE
                             | StatusCode::GATEWAY_TIMEOUT
-                    ) && attempt + 1 < max_attempts
-                    {
+                    ) {
                         last_err = format!("upstream {} returned {}", node.name, status.as_u16());
-                        state.cluster.record_probe_err(&node, last_err.clone(), unix_now_f64());
-                        continue;
+                        let now_err = unix_now_f64();
+                        state.cluster.record_upstream_error(&node.name, last_err.clone(), now_err);
+                        if attempt + 1 < max_attempts {
+                            state.cluster.record_probe_err(&node, last_err.clone(), now_err);
+                            continue;
+                        }
                     }
                     if let (Some(buf), Some(c)) = (&state.usage_buffer, &ctx) {
                         buf.record(UsageEvent {
@@ -858,6 +861,8 @@ pub async fn handle_inference(
                         .body(Full::new(body).map_err(|n| match n {}).boxed())
                         .expect("valid error response");
                 }
+
+                state.cluster.record_upstream_success(&node.name);
 
                 // Non-streaming translation or OpenAI passthrough.
                 if matches!(kind, ProtocolKind::OpenAi) {
@@ -1022,9 +1027,13 @@ pub async fn handle_inference(
                 return json_response(StatusCode::OK, translated.to_string());
             }
             Err(e) => {
+                let now_err = unix_now_f64();
                 state
                     .cluster
-                    .record_probe_err(&node, e.to_string(), unix_now_f64());
+                    .record_upstream_error(&node.name, e.to_string(), now_err);
+                state
+                    .cluster
+                    .record_probe_err(&node, e.to_string(), now_err);
                 last_err = format!("node {} failed: {e}", node.name);
             }
         }

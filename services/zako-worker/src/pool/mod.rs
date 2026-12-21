@@ -313,6 +313,9 @@ impl PoolInner {
 #[derive(Clone)]
 pub struct ModelPool {
     inner: Arc<Mutex<PoolInner>>,
+    /// Serializes engine subprocess spawns & GPU weight streaming per worker so two
+    /// concurrent cold loads never thrash the GPU/UMA bus or blow past VRAM headroom.
+    load_gate: Arc<Mutex<()>>,
 }
 
 impl ModelPool {
@@ -367,6 +370,7 @@ impl ModelPool {
         }
 
         Self {
+            load_gate: Arc::new(Mutex::new(())),
             inner: Arc::new(Mutex::new(PoolInner {
                 memory_budget_gib,
                 default_model,
@@ -710,6 +714,7 @@ impl ModelPool {
                     // caller disconnects, shutdown and load still finish and wake all waiters.
                     let pool = self.clone();
                     tokio::spawn(async move {
+                        let _load_guard = pool.load_gate.lock().await;
                         pool.complete_evictions(evict_handles).await;
                         if let Some(dead) = dead {
                             dead.shutdown().await;

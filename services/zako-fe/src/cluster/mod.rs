@@ -50,6 +50,8 @@ pub struct ClusterNode {
     pub last_probe_at: Option<f64>,
     pub last_error: Option<String>,
     pub consecutive_failures: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_open_until: Option<f64>,
     pub system_resources: Option<Value>,
 }
 
@@ -80,8 +82,13 @@ impl ClusterNode {
             last_probe_at: None,
             last_error: None,
             consecutive_failures: 0,
+            circuit_open_until: None,
             system_resources: None,
         }
+    }
+
+    pub fn is_circuit_open(&self, now_secs: f64) -> bool {
+        self.circuit_open_until.is_some_and(|until| now_secs < until)
     }
 
     fn acquire(&mut self) {
@@ -742,6 +749,7 @@ impl ClusterState {
         node.last_heartbeat = Some(now_secs);
         node.last_error = None;
         node.consecutive_failures = 0;
+        node.circuit_open_until = None;
 
         node.clone()
     }
@@ -1076,6 +1084,31 @@ impl ClusterState {
         }
     }
 
+    /// Records an upstream 5xx / transport error for `node_name`. After 3 consecutive
+    /// failures, trips the node's circuit breaker open for 30s to prevent retry storms.
+    pub fn record_upstream_error(&self, node_name: &str, err: String, now_secs: f64) {
+        const CIRCUIT_FAILURE_THRESHOLD: usize = 3;
+        const CIRCUIT_COOLDOWN_SECS: f64 = 30.0;
+        let Ok(mut inner) = self.update() else { return };
+        let Some(node) = inner.nodes.get_mut(node_name) else { return };
+        node.consecutive_failures = node.consecutive_failures.saturating_add(1);
+        node.last_error = Some(err);
+        if node.consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD {
+            node.circuit_open_until = Some(now_secs + CIRCUIT_COOLDOWN_SECS);
+        }
+    }
+
+    /// Resets a node's upstream failure streak and closes its circuit breaker on a 2xx response.
+    pub fn record_upstream_success(&self, node_name: &str) {
+        let Ok(mut inner) = self.update() else { return };
+        let Some(node) = inner.nodes.get_mut(node_name) else { return };
+        if node.consecutive_failures > 0 || node.circuit_open_until.is_some() {
+            node.consecutive_failures = 0;
+            node.circuit_open_until = None;
+            node.last_error = None;
+        }
+    }
+
     pub fn inc_active(&self, node_name: &str) {
         if let Ok(mut inner) = self.update() {
             if let Some(n) = inner.nodes.get_mut(node_name) {
@@ -1190,10 +1223,11 @@ impl ClusterState {
             (inner.nodes.keys().cloned().collect(), "least_loaded".into())
         };
 
+        let now_cb = unix_now_f64();
         let mut candidates: Vec<&ClusterNode> = ordered_names
             .iter()
             .filter_map(|name| inner.nodes.get(name))
-            .filter(|n| !n.base_url.is_empty() && n.role != "prefill")
+            .filter(|n| !n.base_url.is_empty() && n.role != "prefill" && !n.is_circuit_open(now_cb))
             .filter(|n| !exclude.iter().any(|e| e == &n.name))
             .filter(|n| n.routable_with_leases(inner.serial.count(&n.base_url)))
             .filter(|n| model_str.is_empty() || n.supports_model(model_str))
@@ -1240,7 +1274,7 @@ impl ClusterState {
             let mut fallback: Vec<&ClusterNode> = inner
                 .nodes
                 .values()
-                .filter(|n| n.consecutive_failures < 2 && !n.base_url.is_empty() && n.role != "prefill")
+                .filter(|n| n.consecutive_failures < 2 && !n.is_circuit_open(now_cb) && !n.base_url.is_empty() && n.role != "prefill")
                 .filter(|n| n.allows_dispatch(inner.serial.count(&n.base_url)))
                 .filter(|n| !exclude.iter().any(|e| e == &n.name))
                 .filter(|n| model_str.is_empty() || n.supports_model(model_str))
@@ -2752,5 +2786,23 @@ mod tests {
         );
         assert!(!node_has_transitioning_model(&node));
         assert!(!node_has_memory_for_warm(&node, "gemma-4-26b-a4b-it"));
+    }
+
+    #[test]
+    fn circuit_breaker_opens_blocks_and_recovers() {
+        let cluster = ClusterState::new(&["http://127.0.0.1:18989".into()], &[]);
+        cluster.record_upstream_error("worker-0", "502".into(), 1000.0);
+        cluster.record_upstream_error("worker-0", "502".into(), 1001.0);
+        assert!(!cluster.get_node("worker-0").unwrap().is_circuit_open(1001.5));
+
+        cluster.record_upstream_error("worker-0", "502".into(), 1002.0);
+        let n = cluster.get_node("worker-0").unwrap();
+        assert!(n.is_circuit_open(1010.0));
+        assert!(!n.is_circuit_open(1035.0));
+
+        cluster.record_upstream_success("worker-0");
+        let n2 = cluster.get_node("worker-0").unwrap();
+        assert_eq!(n2.consecutive_failures, 0);
+        assert!(!n2.is_circuit_open(1010.0));
     }
 }

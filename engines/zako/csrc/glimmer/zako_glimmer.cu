@@ -1,3 +1,5 @@
+#include <fcntl.h>
+#include <unistd.h>
 // zako-glimmer: Native Blackwell sm_121a NVFP4 Inference Engine for Muse Glimmer 1.5 (30B)
 // Exact 52L 3:1 SWA-2048/Global-NoPE hybrid forward pass + DFlash-2 5L speculative decoding,
 // ZKIP UDS server, prefix KV reuse, and ThinkLoopGuard.
@@ -142,6 +144,7 @@ public:
     __nv_bfloat16* final_norm = nullptr;
     std::vector<GlimmerLayerWeights> layers;
     std::vector<void*> gpu_allocs;
+    uint8_t* d_weight_slab = nullptr;
 
     std::vector<__nv_bfloat16*> k_caches; // alias to slot 0 for CLI compatibility
     std::vector<__nv_bfloat16*> v_caches;
@@ -239,11 +242,55 @@ public:
         return ptr;
     }
 
+    void stream_weight_slab(const gemma4::G4MmapFile& f) {
+        const uint64_t payload_sz = f.payload_size();
+        if (payload_sz == 0 || f.fd() < 0) return;
+
+        auto t_slab0 = std::chrono::steady_clock::now();
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_weight_slab, payload_sz));
+        gpu_allocs.push_back(d_weight_slab);
+
+        constexpr size_t kChunk = 64ULL * 1024ULL * 1024ULL;
+        const size_t stage_bytes = static_cast<size_t>(std::min<uint64_t>(kChunk, payload_sz));
+        void* h_stage = nullptr;
+        GLIMMER_CUDA_CHECK(cudaMallocHost(&h_stage, stage_bytes));
+
+        const int fd = f.fd();
+        const uint64_t data_start = f.header().data_start;
+        uint64_t copied = 0;
+        while (copied < payload_sz) {
+            const size_t to_read = static_cast<size_t>(std::min<uint64_t>(kChunk, payload_sz - copied));
+            size_t got = 0;
+            while (got < to_read) {
+                ssize_t r = ::pread(fd, static_cast<uint8_t*>(h_stage) + got,
+                                    to_read - got, static_cast<off_t>(data_start + copied + got));
+                if (r <= 0) {
+                    std::fprintf(stderr, "[zako-glimmer] pread failed at offset %llu\n",
+                                 static_cast<unsigned long long>(data_start + copied + got));
+                    cudaFreeHost(h_stage);
+                    std::exit(1);
+                }
+                got += static_cast<size_t>(r);
+            }
+            GLIMMER_CUDA_CHECK(cudaMemcpy(d_weight_slab + copied, h_stage, to_read, cudaMemcpyHostToDevice));
+            ::posix_fadvise(fd, static_cast<off_t>(data_start + copied), static_cast<off_t>(to_read),
+                            POSIX_FADV_DONTNEED);
+            copied += to_read;
+        }
+        GLIMMER_CUDA_CHECK(cudaFreeHost(h_stage));
+        double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_slab0).count();
+        std::fprintf(stderr, "[zako-glimmer] Streamed %.2f GiB weight slab to GPU in %.2fs\n",
+                     static_cast<double>(payload_sz) / (1024.0 * 1024.0 * 1024.0), sec);
+    }
+
     void* upload_tensor(const gemma4::G4MmapFile& f, const std::string& name) {
         auto tv = f.find(name);
         if (!tv.data) {
             std::fprintf(stderr, "[zako-glimmer] Missing tensor: %s\n", name.c_str());
             std::exit(1);
+        }
+        if (d_weight_slab != nullptr) {
+            return d_weight_slab + tv.rel_offset;
         }
         void* d_ptr = nullptr;
         GLIMMER_CUDA_CHECK(cudaMalloc(&d_ptr, tv.nbytes));
@@ -352,6 +399,8 @@ public:
         const int I = cfg.intermediate_size;
         const int Qdim = cfg.num_q_heads * cfg.head_dim;
         const int KVdim = cfg.num_kv_heads * cfg.head_dim;
+
+        stream_weight_slab(f);
 
         embed_tokens = load_nvfp4(f, "model.language_model.embed_tokens", cfg.vocab_size, D);
         lm_head      = load_nvfp4(f, "lm_head", cfg.vocab_size, D);
