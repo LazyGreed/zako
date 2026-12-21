@@ -16,7 +16,7 @@
 | `POST` | `/v1/completions` | Legacy text completions (non-streaming & SSE `stream: true`) |
 | `POST` | `/v1/messages` | Anthropic Messages-compatible chat inference & SSE streaming (strips Claude Code `x-anthropic-billing-header` for prefix-cache hits; normalizes `max_tokens: 0` → `1`) |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token-count preflight (`{"input_tokens": N}`) |
-| `POST` | `/v1/responses` | OpenAI Responses-compatible inference & SSE streaming |
+| `POST` | `/v1/responses` | OpenAI Responses-compatible inference & SSE streaming (`prompt_cache_key`, `reasoning.effort`, `text.format` JSON/schema, `reasoning` summary items, and `cached_tokens`/`reasoning_tokens` usage details) |
 | `POST` | `/v1beta/models/*` | Gemini `generateContent` / `streamGenerateContent` compatibility endpoint |
 | `POST` | `/v1/audio/transcriptions` | Speech-to-text transcription (Whisper) |
 | `GET` | `/v1/models` | List active & lazy-loadable models across healthy workers |

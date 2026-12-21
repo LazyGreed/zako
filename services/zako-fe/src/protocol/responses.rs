@@ -153,6 +153,10 @@ pub fn responses_to_openai_request(payload: &Value) -> Value {
                             }]
                         }));
                     }
+                    Some("reasoning") => {
+                        // Multi-turn Responses clients echo prior reasoning items; skip rather than turning into a user turn.
+                        continue;
+                    }
                     Some("function_call_output") => {
                         let out_str = match obj.get("output") {
                             Some(Value::String(s)) => s.clone(),
@@ -259,6 +263,61 @@ pub fn responses_to_openai_request(payload: &Value) -> Value {
         }
     }
 
+    if let Some(cache_key) = payload
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        openai_req.insert("prompt_cache_key".into(), json!(cache_key));
+    }
+
+    if let Some(effort) = payload
+        .get("reasoning")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("effort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        openai_req.insert("reasoning_effort".into(), json!(effort));
+    }
+
+    if let Some(fmt) = payload
+        .get("text")
+        .and_then(Value::as_object)
+        .and_then(|t| t.get("format"))
+        .and_then(Value::as_object)
+    {
+        match fmt.get("type").and_then(Value::as_str) {
+            Some("json_object") => {
+                openai_req.insert("response_format".into(), json!({ "type": "json_object" }));
+            }
+            Some("json_schema") => {
+                if let Some(nested) = fmt.get("json_schema").and_then(Value::as_object) {
+                    openai_req.insert(
+                        "response_format".into(),
+                        json!({ "type": "json_schema", "json_schema": nested }),
+                    );
+                } else {
+                    let mut schema_obj = Map::new();
+                    for key in ["name", "schema", "strict", "description"] {
+                        if let Some(val) = fmt.get(key).filter(|v| !v.is_null()) {
+                            schema_obj.insert(key.into(), val.clone());
+                        }
+                    }
+                    if !schema_obj.is_empty() {
+                        openai_req.insert(
+                            "response_format".into(),
+                            json!({ "type": "json_schema", "json_schema": schema_obj }),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     Value::Object(openai_req)
 }
 
@@ -282,7 +341,23 @@ pub fn openai_to_responses_response(resp: &Value, requested_model: Option<&str>)
         .and_then(|m| m.get("tool_calls"))
         .and_then(Value::as_array);
 
+    let reasoning = message
+        .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+
     let mut output: Vec<Value> = Vec::new();
+    if let Some(r) = reasoning {
+        output.push(json!({
+            "id": new_id("rs"),
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [{
+                "type": "summary_text",
+                "text": r
+            }]
+        }));
+    }
     let has_tools = tool_calls.is_some_and(|tc| !tc.is_empty());
     if !text.is_empty() || !has_tools {
         output.push(json!({
@@ -340,6 +415,27 @@ pub fn openai_to_responses_response(resp: &Value, requested_model: Option<&str>)
         .and_then(Value::as_i64)
         .unwrap_or_else(unix_now_secs);
 
+    let mut usage_obj = Map::new();
+    usage_obj.insert("input_tokens".into(), json!(input_tokens));
+    usage_obj.insert("output_tokens".into(), json!(output_tokens));
+    usage_obj.insert("total_tokens".into(), json!(total_tokens));
+    if let Some(cached) = usage
+        .and_then(|u| u.get("prompt_tokens_details"))
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_i64)
+    {
+        usage_obj.insert("input_tokens_details".into(), json!({ "cached_tokens": cached }));
+    }
+    if let Some(r_toks) = usage
+        .and_then(|u| u.get("completion_tokens_details"))
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(Value::as_i64)
+    {
+        usage_obj.insert("output_tokens_details".into(), json!({ "reasoning_tokens": r_toks }));
+    }
+
     json!({
         "id": coerce_id(resp.get("id"), "resp"),
         "object": "response",
@@ -348,11 +444,7 @@ pub fn openai_to_responses_response(resp: &Value, requested_model: Option<&str>)
         "model": requested_model.or_else(|| resp.get("model").and_then(Value::as_str)).unwrap_or(""),
         "output": output,
         "output_text": text,
-        "usage": {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "total_tokens": total_tokens
-        }
+        "usage": Value::Object(usage_obj)
     })
 }
 
@@ -369,14 +461,18 @@ pub struct ResponsesStreamTranslator {
     response_id: Option<String>,
     model: String,
     created_at: i64,
+    reasoning_item_id: String,
     msg_item_id: String,
     started: bool,
     finished: bool,
+    reasoning_parts: String,
     text_parts: String,
     tool_calls: BTreeMap<usize, PendingToolCall>,
     input_tokens: i64,
     output_tokens: i64,
     total_tokens: i64,
+    cached_tokens: Option<i64>,
+    reasoning_tokens: Option<i64>,
 }
 
 impl ResponsesStreamTranslator {
@@ -387,14 +483,18 @@ impl ResponsesStreamTranslator {
             response_id,
             model,
             created_at: unix_now_secs(),
+            reasoning_item_id: new_id("rs"),
             msg_item_id: new_id("msg"),
             started: false,
             finished: false,
+            reasoning_parts: String::new(),
             text_parts: String::new(),
             tool_calls: BTreeMap::new(),
             input_tokens: 0,
             output_tokens: 0,
             total_tokens: 0,
+            cached_tokens: None,
+            reasoning_tokens: None,
         }
     }
 
@@ -473,6 +573,22 @@ impl ResponsesStreamTranslator {
             } else {
                 self.total_tokens = self.input_tokens + self.output_tokens;
             }
+            if let Some(cached) = usage
+                .get("prompt_tokens_details")
+                .and_then(Value::as_object)
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_i64)
+            {
+                self.cached_tokens = Some(cached);
+            }
+            if let Some(rt) = usage
+                .get("completion_tokens_details")
+                .and_then(Value::as_object)
+                .and_then(|d| d.get("reasoning_tokens"))
+                .and_then(Value::as_i64)
+            {
+                self.reasoning_tokens = Some(rt);
+            }
         }
 
         self.ensure_started(&mut events, Some(chunk));
@@ -487,18 +603,38 @@ impl ResponsesStreamTranslator {
             return events;
         };
 
+        if let Some(reasoning) = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.reasoning_parts.push_str(reasoning);
+            events.push(SseEvent::named(
+                "response.reasoning_summary_text.delta",
+                json!({
+                    "type": "response.reasoning_summary_text.delta",
+                    "item_id": self.reasoning_item_id,
+                    "output_index": 0,
+                    "summary_index": 0,
+                    "delta": reasoning
+                }),
+            ));
+        }
+
         if let Some(text) = delta
             .get("content")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
             self.text_parts.push_str(text);
+            let msg_output_index = usize::from(!self.reasoning_parts.is_empty());
             events.push(SseEvent::named(
                 "response.output_text.delta",
                 json!({
                     "type": "response.output_text.delta",
                     "item_id": self.msg_item_id,
-                    "output_index": 0,
+                    "output_index": msg_output_index,
                     "content_index": 0,
                     "delta": text
                 }),
@@ -543,7 +679,9 @@ impl ResponsesStreamTranslator {
                         .filter(|s| !s.is_empty())
                     {
                         entry.arguments.push_str(args);
-                        let output_index = idx + usize::from(!self.text_parts.is_empty());
+                        let output_index = idx
+                            + usize::from(!self.reasoning_parts.is_empty())
+                            + usize::from(!self.text_parts.is_empty());
                         events.push(SseEvent::named(
                             "response.function_call_arguments.delta",
                             json!({
@@ -571,13 +709,36 @@ impl ResponsesStreamTranslator {
 
         let mut output: Vec<Value> = Vec::new();
 
+        if !self.reasoning_parts.is_empty() {
+            events.push(SseEvent::named(
+                "response.reasoning_summary_text.done",
+                json!({
+                    "type": "response.reasoning_summary_text.done",
+                    "item_id": self.reasoning_item_id,
+                    "output_index": 0,
+                    "summary_index": 0,
+                    "text": self.reasoning_parts
+                }),
+            ));
+            output.push(json!({
+                "id": self.reasoning_item_id,
+                "type": "reasoning",
+                "status": "completed",
+                "summary": [{
+                    "type": "summary_text",
+                    "text": self.reasoning_parts
+                }]
+            }));
+        }
+
         if !self.text_parts.is_empty() || self.tool_calls.is_empty() {
+            let msg_output_index = output.len();
             events.push(SseEvent::named(
                 "response.output_text.done",
                 json!({
                     "type": "response.output_text.done",
                     "item_id": self.msg_item_id,
-                    "output_index": 0,
+                    "output_index": msg_output_index,
                     "content_index": 0,
                     "text": self.text_parts
                 }),
@@ -612,6 +773,17 @@ impl ResponsesStreamTranslator {
             self.input_tokens + self.output_tokens
         };
 
+        let mut usage_obj = Map::new();
+        usage_obj.insert("input_tokens".into(), json!(self.input_tokens));
+        usage_obj.insert("output_tokens".into(), json!(self.output_tokens));
+        usage_obj.insert("total_tokens".into(), json!(total_tokens));
+        if let Some(c) = self.cached_tokens {
+            usage_obj.insert("input_tokens_details".into(), json!({ "cached_tokens": c }));
+        }
+        if let Some(r) = self.reasoning_tokens {
+            usage_obj.insert("output_tokens_details".into(), json!({ "reasoning_tokens": r }));
+        }
+
         events.push(SseEvent::named(
             "response.completed",
             json!({
@@ -624,11 +796,7 @@ impl ResponsesStreamTranslator {
                     "model": self.model,
                     "output": output,
                     "output_text": self.text_parts,
-                    "usage": {
-                        "input_tokens": self.input_tokens,
-                        "output_tokens": self.output_tokens,
-                        "total_tokens": total_tokens
-                    }
+                    "usage": Value::Object(usage_obj)
                 }
             }),
         ));
@@ -724,5 +892,91 @@ mod tests {
         assert_eq!(completed["output"][0]["type"], "function_call");
         assert_eq!(completed["output"][0]["arguments"], "{\"q\":\"rust\"}");
         assert_eq!(completed["usage"]["total_tokens"], 14);
+    }
+
+    #[test]
+    fn responses_request_forwards_cache_key_reasoning_effort_text_format_and_skips_reasoning_input() {
+        let req = json!({
+            "model": "qwen4-35b-a3b",
+            "prompt_cache_key": "codex-sess-42",
+            "reasoning": {"effort": "high"},
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "plan",
+                    "strict": true,
+                    "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+                }
+            },
+            "input": [
+                {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "prior thought"}]},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        let oai = responses_to_openai_request(&req);
+        assert_eq!(oai["prompt_cache_key"], "codex-sess-42");
+        assert_eq!(oai["reasoning_effort"], "high");
+        assert_eq!(oai["response_format"]["type"], "json_schema");
+        assert_eq!(oai["response_format"]["json_schema"]["name"], "plan");
+        assert_eq!(oai["response_format"]["json_schema"]["strict"], true);
+        let msgs = oai["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"], "hi");
+    }
+
+    #[test]
+    fn responses_nonstream_and_stream_emit_reasoning_and_usage_details() {
+        let resp = json!({
+            "id": "chatcmpl-r1",
+            "model": "qwen4-35b-a3b",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "reasoning": "step 1",
+                    "content": "answer"
+                }
+            }],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "total_tokens": 120,
+                "prompt_tokens_details": {"cached_tokens": 64},
+                "completion_tokens_details": {"reasoning_tokens": 12}
+            }
+        });
+        let out = openai_to_responses_response(&resp, Some("qwen4-35b-a3b"));
+        assert_eq!(out["output"][0]["type"], "reasoning");
+        assert_eq!(out["output"][0]["summary"][0]["text"], "step 1");
+        assert_eq!(out["output"][1]["type"], "message");
+        assert_eq!(out["output_text"], "answer");
+        assert_eq!(out["usage"]["input_tokens_details"]["cached_tokens"], 64);
+        assert_eq!(out["usage"]["output_tokens_details"]["reasoning_tokens"], 12);
+
+        let mut tr = ResponsesStreamTranslator::new(Some("qwen4-35b-a3b".into()), None);
+        let ev1 = tr.feed_chunk(&json!({
+            "id": "chatcmpl-r2",
+            "choices": [{"delta": {"reasoning_content": "think"}}]
+        }));
+        assert!(ev1.iter().any(|e| e.event.as_deref() == Some("response.reasoning_summary_text.delta")));
+        let ev2 = tr.feed_chunk(&json!({
+            "id": "chatcmpl-r2",
+            "choices": [{"delta": {"content": "done"}}],
+            "usage": {
+                "prompt_tokens": 50,
+                "completion_tokens": 10,
+                "total_tokens": 60,
+                "prompt_tokens_details": {"cached_tokens": 32},
+                "completion_tokens_details": {"reasoning_tokens": 6}
+            }
+        }));
+        assert!(ev2.iter().any(|e| e.event.as_deref() == Some("response.output_text.delta") && e.data["output_index"] == 1));
+        let done = tr.finish();
+        assert!(done.iter().any(|e| e.event.as_deref() == Some("response.reasoning_summary_text.done")));
+        let completed = done.iter().find(|e| e.event.as_deref() == Some("response.completed")).unwrap();
+        assert_eq!(completed.data["response"]["output"][0]["type"], "reasoning");
+        assert_eq!(completed.data["response"]["output"][1]["type"], "message");
+        assert_eq!(completed.data["response"]["usage"]["input_tokens_details"]["cached_tokens"], 32);
+        assert_eq!(completed.data["response"]["usage"]["output_tokens_details"]["reasoning_tokens"], 6);
     }
 }
