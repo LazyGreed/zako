@@ -947,4 +947,60 @@ inline void sample_batch_slots(
     }
 }
 
+inline void compute_logits_logprobs(
+    Gemma4Engine& eng,
+    const float* d_logits_row,
+    int32_t chosen,
+    uint8_t n_top,
+    zako_ipc::ZkipUdsClient::TokLogprobEntry& out
+) {
+    out.logprob = 0.0f;
+    out.n_top = 0;
+    const int V = eng.cfg.vocab_size;
+    if (!d_logits_row || chosen < 0 || chosen >= V) return;
+    if (static_cast<int>(eng.h_logits.size()) < V) {
+        eng.h_logits.resize(static_cast<size_t>(V));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(
+        eng.h_logits.data(), d_logits_row,
+        static_cast<size_t>(V) * sizeof(float),
+        cudaMemcpyDeviceToHost, eng.stream));
+    CUDA_CHECK(cudaStreamSynchronize(eng.stream));
+    const float* h = eng.h_logits.data();
+    float max_v = h[0];
+    for (int i = 1; i < V; ++i) {
+        if (h[i] > max_v) max_v = h[i];
+    }
+    double sum_exp = 0.0;
+    for (int i = 0; i < V; ++i) {
+        sum_exp += std::exp(static_cast<double>(h[i]) - static_cast<double>(max_v));
+    }
+    const double lse = static_cast<double>(max_v) + std::log(std::max(1e-30, sum_exp));
+    out.logprob = static_cast<float>(static_cast<double>(h[chosen]) - lse);
+    const uint8_t k = n_top > zako_ipc::MAX_TOP_LOGPROBS ? zako_ipc::MAX_TOP_LOGPROBS : n_top;
+    out.n_top = k;
+    if (k > 0) {
+        float top_v[zako_ipc::MAX_TOP_LOGPROBS];
+        uint32_t top_i[zako_ipc::MAX_TOP_LOGPROBS];
+        for (uint8_t j = 0; j < k; ++j) { top_v[j] = -1e30f; top_i[j] = 0u; }
+        for (int i = 0; i < V; ++i) {
+            float v = h[i];
+            if (v > top_v[k - 1]) {
+                int pos = static_cast<int>(k) - 1;
+                while (pos > 0 && v > top_v[pos - 1]) {
+                    top_v[pos] = top_v[pos - 1];
+                    top_i[pos] = top_i[pos - 1];
+                    --pos;
+                }
+                top_v[pos] = v;
+                top_i[pos] = static_cast<uint32_t>(i);
+            }
+        }
+        for (uint8_t j = 0; j < k; ++j) {
+            out.top_ids[j] = top_i[j];
+            out.top_lps[j] = static_cast<float>(static_cast<double>(top_v[j]) - lse);
+        }
+    }
+}
+
 } // namespace gemma4

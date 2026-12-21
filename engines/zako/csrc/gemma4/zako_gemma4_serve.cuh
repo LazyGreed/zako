@@ -132,6 +132,9 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
         std::unordered_map<int32_t, int> token_counts;
         std::vector<ProbCand> scratch_dist;
         int32_t next_tok = 0;
+        bool want_logprobs = false;
+        uint8_t top_logprobs = 0;
+        zako_ipc::ZkipUdsClient::TokLogprobEntry next_lp{};
         int pos = 0;
         int prematched_reuse_len = 0;
         int64_t prefix_hit_ns = 0;
@@ -203,6 +206,8 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
         std::vector<int32_t> prompt;
         std::vector<int32_t> stops;
         SamplingParams sp{};
+        bool want_logprobs = false;
+        uint8_t top_logprobs = 0;
         VisionPrefillPlan plan;
         bool has_vision = false;
         VisionShmPacket vis_pkt{};
@@ -232,7 +237,11 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                 (r.in_think || tok == kGemma4StartChannelTok) ? zako_ipc::FLAG_IN_THINK : 0u;
             const uint32_t tok_u32 = static_cast<uint32_t>(tok);
             std::lock_guard<std::mutex> lk(uds_write_mu);
-            uds_client->send_tok(r.uds_req_id, tok_flags, &tok_u32, 1u);
+            if (r.want_logprobs) {
+                uds_client->send_tok_with_logprobs(r.uds_req_id, tok_flags, &tok_u32, &r.next_lp, 1u);
+            } else {
+                uds_client->send_tok(r.uds_req_id, tok_flags, &tok_u32, 1u);
+            }
         } else {
             std::printf("TOK %s %d\n", s.request_id.c_str(), tok);
             std::fflush(stdout);
@@ -365,6 +374,8 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
         }
         r.uds_req_id = 0;
         r.think_tokens = 0;
+        r.want_logprobs = false;
+        r.top_logprobs = 0;
         r.force_close_think = false;
         if (r.has_vision || r.has_audio) {
             retain_kv = false;
@@ -566,6 +577,8 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                 ? ((req.sp.seed == 0ULL) ? 0x9e3779b97f4a7c15ULL : req.sp.seed)
                 : mix_unseeded_rng(++unseeded_req_seq);
             r.in_think = req.sp.starts_in_think;
+            r.want_logprobs = req.want_logprobs;
+            r.top_logprobs = req.top_logprobs;
             r.think_tokens = 0;
             r.force_close_think = false;
             r.token_counts.clear();
@@ -786,6 +799,8 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                 req.sp.has_seed        = (areq.hdr.seed != 0ULL);
                 req.sp.think_budget    = zako_ipc::clamp_u32_to_i32(areq.hdr.think_budget);
                 req.sp.starts_in_think = (hdr.flags & zako_ipc::FLAG_IN_THINK) != 0u;
+                req.want_logprobs = (hdr.flags & zako_ipc::FLAG_LOGPROBS) != 0u;
+                req.top_logprobs = static_cast<uint8_t>(std::min<uint32_t>(areq.hdr._pad0 & 0xFFu, zako_ipc::MAX_TOP_LOGPROBS));
                 req.sp.grammar_mode = zako_grammar::grammar_mode_from_u8(areq.hdr.grammar_mode);
                 if (!areq.schema_keys.empty()) {
                     parse_csv_strings(areq.schema_keys, req.sp.schema_keys);
@@ -1329,6 +1344,9 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                 (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
             r.next_tok = sample_token_with_grammar(
                 r.sp, r.rng, r.token_counts, r.scratch_dist, active_g, sid);
+            if (r.want_logprobs) {
+                compute_logits_logprobs(*this, d_logits, r.next_tok, r.top_logprobs, r.next_lp);
+            }
             r.has_next_tok   = true;
             r.t_dec0         = std::chrono::steady_clock::now();
             last_h_norm_slot = sid;
@@ -1369,7 +1387,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
             const int  target_g    = (r.spec_rounds >= 3 && r.spec_ema_acc < 0.52) ? std::min(2, max_g) : max_g;
             const int  rem_gen     = s.max_new_tokens - s.generated_tokens;
             const int  cur_gamma   = std::min(target_g, std::min(rem_gen, slot_seq_cap - r.pos - 1));
-            const bool can_spec    = batch_spec_enabled && has_assistant && !has_grammar &&
+            const bool can_spec    = batch_spec_enabled && has_assistant && !has_grammar && !r.want_logprobs &&
                                      !r.force_close_think &&
                                      (last_h_norm_slot == sid) && (r.spec_skip_rounds <= 0) &&
                                      (cur_gamma > 0) && (r.pos + cur_gamma < slot_seq_cap);
@@ -1547,6 +1565,9 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                     ? kGemma4EndChannelTok
                     : sample_token_with_grammar(
                         r.sp, r.rng, r.token_counts, r.scratch_dist, active_g, sid);
+                if (r.want_logprobs) {
+                    compute_logits_logprobs(*this, d_logits, r.next_tok, r.top_logprobs, r.next_lp);
+                }
                 last_h_norm_slot = sid;
                 r.backbone_h_row = 0;
             }
@@ -1620,6 +1641,14 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                     r.next_tok  = r.force_close_think
                         ? kGemma4EndChannelTok
                         : batch_sampled_toks[static_cast<size_t>(i)];
+                    if (r.want_logprobs) {
+                        compute_logits_logprobs(
+                            *this,
+                            d_logits_B + static_cast<int64_t>(i) * cfg.vocab_size,
+                            r.next_tok,
+                            r.top_logprobs,
+                            r.next_lp);
+                    }
                 }
             } else if (B == 1) {
                 const int sid     = batch_plan.slots[0];
@@ -1638,6 +1667,9 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                     ? kGemma4EndChannelTok
                     : sample_token_with_grammar(
                         r.sp, r.rng, r.token_counts, r.scratch_dist, active_g, sid);
+                if (r.want_logprobs) {
+                    compute_logits_logprobs(*this, d_logits, r.next_tok, r.top_logprobs, r.next_lp);
+                }
                 last_h_norm_slot = sid;
                 r.backbone_h_row = 0;
             }

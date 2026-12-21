@@ -541,12 +541,22 @@ int main(int argc, char** argv) {
             auto t_dec0 = std::chrono::steady_clock::now();
             int generated = 0;
 
+            const bool want_logprobs = (hdr.flags & zako_ipc::FLAG_LOGPROBS) != 0u;
+            const uint8_t top_logprobs = static_cast<uint8_t>(std::min<uint32_t>(areq.hdr._pad0 & 0xFFu, zako_ipc::MAX_TOP_LOGPROBS));
             int32_t next_tok = engine.sample_token_with_grammar(req_sp, rng, token_counts, scratch_dist, active_grammar, 0);
             for (int step = 0; step < req_max_new && pos < engine.max_seq; ++step) {
                 const uint32_t tok_flags =
                     (in_think || next_tok == gemma4::kGemma4StartChannelTok) ? zako_ipc::FLAG_IN_THINK : 0u;
                 uint32_t tok_u32 = static_cast<uint32_t>(next_tok);
-                if (!client.send_tok(hdr.req_id, tok_flags, &tok_u32, 1u)) {
+                bool send_ok = false;
+                if (want_logprobs) {
+                    zako_ipc::ZkipUdsClient::TokLogprobEntry lp_entry;
+                    gemma4::compute_logits_logprobs(engine, engine.d_logits, next_tok, top_logprobs, lp_entry);
+                    send_ok = client.send_tok_with_logprobs(hdr.req_id, tok_flags, &tok_u32, &lp_entry, 1u);
+                } else {
+                    send_ok = client.send_tok(hdr.req_id, tok_flags, &tok_u32, 1u);
+                }
+                if (!send_ok) {
                     quit_during_gen = true;
                     break;
                 }

@@ -1005,6 +1005,39 @@ fn flush_utf8_tokens(
     prefix
 }
 
+fn build_choice_logprobs(
+    tok: &TokenizerWrapper,
+    tokens: &[u32],
+    logprobs: &[zako_ipc::TokenLogprob],
+) -> Option<ChoiceLogprobs> {
+    if tokens.is_empty() || logprobs.len() != tokens.len() {
+        return None;
+    }
+    let mut content = Vec::with_capacity(tokens.len());
+    for (&tid, lp) in tokens.iter().zip(logprobs.iter()) {
+        let t_str = tok.decode(&[tid], false).unwrap_or_default();
+        let top_logprobs = lp
+            .top
+            .iter()
+            .map(|&(top_id, top_lp)| {
+                let s = tok.decode(&[top_id], false).unwrap_or_default();
+                TopLogprobItem {
+                    bytes: s.as_bytes().to_vec(),
+                    token: s,
+                    logprob: top_lp,
+                }
+            })
+            .collect();
+        content.push(TokenLogprobItem {
+            bytes: t_str.as_bytes().to_vec(),
+            token: t_str,
+            logprob: lp.logprob,
+            top_logprobs,
+        });
+    }
+    Some(ChoiceLogprobs { content })
+}
+
 async fn collect_non_streaming_events(
     rx: &mut mpsc::Receiver<EngineEvent>,
     request_started: Instant,
@@ -1968,6 +2001,7 @@ async fn handle_chat_completions(
                 model: canonical_cl.clone(),
                 choices: vec![ChatChunkChoice {
                     index: 0,
+                    logprobs: None,
                     delta: ChatDelta {
                         role: Some("assistant"),
                         content: Some(String::new()),
@@ -2003,6 +2037,7 @@ async fn handle_chat_completions(
             let mut parser = ReasoningToolParser::new(starts_in_think, has_tools)
                 .with_tool_schemas(tools_for_parser.as_deref());
             let mut pending_toks: Vec<u32> = Vec::new();
+            let mut pending_lps: Vec<zako_ipc::TokenLogprob> = Vec::new();
             let mut comp_count = 0u32;
             let mut failed = false;
             let mut aborted = false;
@@ -2042,7 +2077,7 @@ async fn handle_chat_completions(
                             break;
                         };
                         match ev {
-                            EngineEvent::Tokens { tokens, .. } => {
+                            EngineEvent::Tokens { tokens, logprobs, .. } => {
                                 if !tokens.is_empty() && first_token_ms.is_none() {
                                     first_token_ms = Some(request_started.elapsed().as_secs_f64() * 1000.0);
                                 }
@@ -2083,12 +2118,26 @@ async fn handle_chat_completions(
                                     }
                                 }
                                 pending_toks.extend_from_slice(&tokens);
+                                if want_logprobs {
+                                    if let Some(lps) = logprobs {
+                                        pending_lps.extend(lps);
+                                    }
+                                }
+                                let before_len = pending_toks.len();
+                                let drained_toks = pending_toks.clone();
                                 let decoded = flush_utf8_tokens(&tok, &mut pending_toks, false);
+                                let consumed = before_len.saturating_sub(pending_toks.len());
+                                let chunk_logprobs = if want_logprobs && consumed > 0 && pending_lps.len() >= consumed {
+                                    let lps_slice: Vec<_> = pending_lps.drain(..consumed).collect();
+                                    build_choice_logprobs(&tok, &drained_toks[..consumed], &lps_slice)
+                                } else {
+                                    None
+                                };
                                 if decoded.is_empty() {
                                     continue;
                                 }
                                 let delta = parser.push(&decoded);
-                                if delta.is_empty() {
+                                if delta.is_empty() && chunk_logprobs.is_none() {
                                     continue;
                                 }
                                 if !delta.tool_calls.is_empty() {
@@ -2107,6 +2156,7 @@ async fn handle_chat_completions(
                                             reasoning_content: if delta.reasoning.is_empty() { None } else { Some(delta.reasoning) },
                                             tool_calls: if delta.tool_calls.is_empty() { None } else { Some(delta.tool_calls) },
                                         },
+                                        logprobs: chunk_logprobs,
                                         finish_reason: None,
                                     }],
                                     usage: None,
@@ -2128,9 +2178,15 @@ async fn handle_chat_completions(
                                 comp_count = stats.completion_tokens.max(comp_count);
                                 if !pending_toks.is_empty() {
                                     let decoded = tok.decode(&pending_toks, false).unwrap_or_default();
+                                    let tail_logprobs = if want_logprobs {
+                                        build_choice_logprobs(&tok, &pending_toks, &pending_lps)
+                                    } else {
+                                        None
+                                    };
                                     pending_toks.clear();
+                                    pending_lps.clear();
                                     let delta = parser.push(&decoded);
-                                    if !delta.is_empty() {
+                                    if !delta.is_empty() || tail_logprobs.is_some() {
                                         if !delta.tool_calls.is_empty() {
                                             saw_tool_calls = true;
                                         }
@@ -2147,6 +2203,7 @@ async fn handle_chat_completions(
                                                     reasoning_content: if delta.reasoning.is_empty() { None } else { Some(delta.reasoning) },
                                                     tool_calls: if delta.tool_calls.is_empty() { None } else { Some(delta.tool_calls) },
                                                 },
+                                                logprobs: tail_logprobs,
                                                 finish_reason: None,
                                             }],
                                             usage: None,
@@ -2169,6 +2226,7 @@ async fn handle_chat_completions(
                                         model: canonical_cl.clone(),
                                         choices: vec![ChatChunkChoice {
                                             index: 0,
+                                            logprobs: None,
                                             delta: ChatDelta {
                                                 role: None,
                                                 content: if tail.content.is_empty() { None } else { Some(tail.content) },
@@ -2200,6 +2258,7 @@ async fn handle_chat_completions(
                                     model: canonical_cl.clone(),
                                     choices: vec![ChatChunkChoice {
                                         index: 0,
+                                        logprobs: None,
                                         delta: ChatDelta {
                                             role: None,
                                             content: None,
@@ -2364,30 +2423,8 @@ async fn handle_chat_completions(
         model: canonical,
         choices: vec![ChatChoice {
             index: 0,
-            logprobs: if want_logprobs && !all_logprobs.is_empty() && all_logprobs.len() == all_tokens.len() {
-                let mut content = Vec::with_capacity(all_tokens.len());
-                for (&tid, lp) in all_tokens.iter().zip(all_logprobs.iter()) {
-                    let t_str = tok.decode(&[tid], false).unwrap_or_default();
-                    let top_logprobs = lp
-                        .top
-                        .iter()
-                        .map(|&(top_id, top_lp)| {
-                            let s = tok.decode(&[top_id], false).unwrap_or_default();
-                            TopLogprobItem {
-                                bytes: s.as_bytes().to_vec(),
-                                token: s,
-                                logprob: top_lp,
-                            }
-                        })
-                        .collect();
-                    content.push(TokenLogprobItem {
-                        bytes: t_str.as_bytes().to_vec(),
-                        token: t_str,
-                        logprob: lp.logprob,
-                        top_logprobs,
-                    });
-                }
-                Some(ChoiceLogprobs { content })
+            logprobs: if want_logprobs {
+                build_choice_logprobs(&tok, &all_tokens, &all_logprobs)
             } else {
                 None
             },

@@ -314,6 +314,8 @@ pub struct ChatChunkChoice {
     pub index: u32,
     pub delta: ChatDelta,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<ChoiceLogprobs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<&'static str>,
 }
 
