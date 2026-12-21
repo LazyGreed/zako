@@ -196,7 +196,11 @@ pub fn estimate_prompt_tokens_from_value(val: &serde_json::Value, raw_len: usize
                     }
                 }
             }
-            if let Some(rc) = msg.get("reasoning_content").and_then(|v| v.as_str()) {
+            if let Some(rc) = msg
+                .get("reasoning_content")
+                .or_else(|| msg.get("reasoning"))
+                .and_then(|v| v.as_str())
+            {
                 chars += rc.len();
             }
             if let Some(tc) = msg.get("tool_calls") {

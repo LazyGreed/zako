@@ -37,6 +37,7 @@ pub struct FeConfig {
     pub trust_proxy: bool,
     pub drain_timeout_secs: u64,
     pub upstream_timeout_secs: u64,
+    pub sse_keepalive_secs: u64,
     pub session_ttl_secs: u64,
     pub max_active_sessions: usize,
     pub session_queue_timeout_ms: u64,
@@ -62,6 +63,7 @@ impl Default for FeConfig {
             trust_proxy: false,
             drain_timeout_secs: 120,
             upstream_timeout_secs: 120,
+            sse_keepalive_secs: 15,
             session_ttl_secs: crate::cluster::session::DEFAULT_SESSION_TTL_SECS,
             max_active_sessions: 0,
             session_queue_timeout_ms: crate::cluster::session::DEFAULT_SESSION_QUEUE_TIMEOUT_MS,
@@ -92,6 +94,12 @@ impl FeConfig {
                 return Err("invalid ZAKO_FE_UPSTREAM_TIMEOUT_SECS: must be > 0".to_string());
             }
             cfg.upstream_timeout_secs = parsed;
+        }
+        if let Ok(v) = std::env::var("ZAKO_FE_SSE_KEEPALIVE_SECS") {
+            cfg.sse_keepalive_secs = v
+                .trim()
+                .parse::<u64>()
+                .map_err(|e| format!("invalid ZAKO_FE_SSE_KEEPALIVE_SECS: {e}"))?;
         }
         if let Ok(v) = std::env::var("ZAKO_FE_USAGE_FLUSH_INTERVAL_SECS") {
             let parsed = v

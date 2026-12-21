@@ -25,8 +25,8 @@ use crate::auth::{AuthError, Authenticator};
 use crate::cluster::ClusterState;
 use crate::config::FeConfig;
 use crate::proxy::{
-    handle_audio_transcription, handle_cluster_deregister, handle_cluster_drain,
-    handle_cluster_heartbeat, handle_inference, handle_list_models,
+    handle_anthropic_count_tokens, handle_audio_transcription, handle_cluster_deregister,
+    handle_cluster_drain, handle_cluster_heartbeat, handle_inference, handle_list_models,
 };
 use crate::router::{estimate_prompt_tokens_from_json, WorkerPool, WorkerSnapshot};
 use crate::sse::SsePassThroughBody;
@@ -623,6 +623,10 @@ async fn handle_request_inner(
             return Ok(handle_audio_transcription(state, orig_headers, body_bytes).await);
         }
 
+        if method == Method::POST && path == "/v1/messages/count_tokens" {
+            return Ok(handle_anthropic_count_tokens(state, orig_headers, body_bytes).await);
+        }
+
         if method == Method::POST
             && (matches!(
                 path.as_str(),
@@ -771,14 +775,17 @@ async fn handle_request_inner(
                     .header("x-zako-pd-route", pd_route_hdr);
                 if is_sse {
                     out_builder = out_builder
-                        .header(CACHE_CONTROL, HeaderValue::from_static("no-cache"))
+                        .header(CACHE_CONTROL, HeaderValue::from_static("no-cache, no-transform"))
                         .header("x-accel-buffering", HeaderValue::from_static("no"));
                 } else {
                     state.metrics.observe_upstream_ttft(upstream_started.elapsed());
                 }
 
+                let keepalive = (is_sse && state.config.sse_keepalive_secs > 0)
+                    .then(|| Duration::from_secs(state.config.sse_keepalive_secs));
                 let passthrough = SsePassThroughBody::new(upstream_resp.into_body(), lease)
-                    .with_metrics(Arc::clone(&state.metrics), upstream_started);
+                    .with_metrics(Arc::clone(&state.metrics), upstream_started)
+                    .with_keepalive(keepalive);
                 return Ok(out_builder
                     .body(passthrough.boxed())
                     .expect("valid proxied response"));

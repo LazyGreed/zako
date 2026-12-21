@@ -247,6 +247,7 @@ pub fn openai_to_gemini_response(resp: &Value) -> Value {
     if let Some(msg) = message {
         if let Some(reasoning) = msg
             .get("reasoning_content")
+            .or_else(|| msg.get("reasoning"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
@@ -345,6 +346,7 @@ pub fn openai_chunk_to_gemini_chunk(chunk: &Value) -> Option<Value> {
     if let Some(delta) = delta {
         if let Some(reasoning) = delta
             .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {

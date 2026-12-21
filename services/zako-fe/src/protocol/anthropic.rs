@@ -54,6 +54,35 @@ fn anthropic_image_block_to_openai(block: &Map<String, Value>) -> Option<Value> 
     }
 }
 
+/// Strips Claude Code's per-request attribution header (`x-anthropic-billing-header: ...`)
+/// from system prompts so multi-turn agentic loops preserve KV prefix caching.
+pub fn strip_claude_code_attribution(text: &str) -> String {
+    let mut kept = Vec::new();
+    let mut changed = false;
+    for line in text.lines() {
+        if line
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("x-anthropic-billing-header:")
+        {
+            changed = true;
+            continue;
+        }
+        kept.push(line);
+    }
+    if !changed {
+        return text.to_string();
+    }
+    kept.join("\n").trim().to_string()
+}
+
+/// Estimates Anthropic `/v1/messages/count_tokens` input token count without loading a tokenizer.
+pub fn estimate_anthropic_input_tokens(payload: &Value) -> usize {
+    let translated = anthropic_to_openai_request(payload);
+    let raw_len = serde_json::to_vec(&translated).map(|v| v.len()).unwrap_or(0);
+    crate::router::estimate_prompt_tokens_from_value(&translated, raw_len)
+}
+
 /// Translates an Anthropic `/v1/messages` request into OpenAI `/v1/chat/completions` format.
 pub fn anthropic_to_openai_request(payload: &Value) -> Value {
     let mut openai_req = Map::new();
@@ -64,7 +93,7 @@ pub fn anthropic_to_openai_request(payload: &Value) -> Value {
     let mut messages: Vec<Value> = Vec::new();
 
     if let Some(system) = payload.get("system").filter(|v| !v.is_null()) {
-        let sys_text = extract_text_blocks(system, &["text"]);
+        let sys_text = strip_claude_code_attribution(&extract_text_blocks(system, &["text"]));
         if !sys_text.is_empty() {
             messages.push(json!({ "role": "system", "content": sys_text }));
         }
@@ -239,7 +268,12 @@ pub fn anthropic_to_openai_request(payload: &Value) -> Value {
     openai_req.insert("messages".into(), Value::Array(messages));
 
     if let Some(v) = payload.get("max_tokens").filter(|v| !v.is_null()) {
-        openai_req.insert("max_tokens".into(), v.clone());
+        // Anthropic cache-warm pings send max_tokens=0; normalize to 1 so workers never 400.
+        if v.as_u64() == Some(0) || v.as_i64() == Some(0) {
+            openai_req.insert("max_tokens".into(), json!(1));
+        } else {
+            openai_req.insert("max_tokens".into(), v.clone());
+        }
     }
     if let Some(v) = payload.get("temperature").filter(|v| !v.is_null()) {
         openai_req.insert("temperature".into(), v.clone());
@@ -344,6 +378,7 @@ pub fn openai_to_anthropic_response(resp: &Value, requested_model: Option<&str>)
     if let Some(msg) = message {
         if let Some(reasoning) = msg
             .get("reasoning_content")
+            .or_else(|| msg.get("reasoning"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
@@ -590,6 +625,7 @@ impl AnthropicStreamTranslator {
         if let Some(delta) = delta {
             if let Some(reasoning) = delta
                 .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
@@ -776,6 +812,43 @@ mod tests {
         assert_eq!(out["messages"][3]["role"], "tool");
         assert_eq!(out["messages"][3]["tool_call_id"], "toolu_1");
         assert_eq!(out["tool_choice"], "required");
+    }
+
+    #[test]
+    fn claude_code_attribution_stripped_and_zero_max_tokens_clamped() {
+        let req = json!({
+            "model": "qwen4-35b-a3b",
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1; cch=abc123;"},
+                {"type": "text", "text": "You are a concise coding assistant."}
+            ],
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 0
+        });
+        let out = anthropic_to_openai_request(&req);
+        assert_eq!(
+            out["messages"][0]["content"],
+            "You are a concise coding assistant."
+        );
+        assert_eq!(out["max_tokens"], 1);
+        assert!(estimate_anthropic_input_tokens(&req) > 0);
+    }
+
+    #[test]
+    fn anthropic_response_coalesces_reasoning_field() {
+        let resp = json!({
+            "id": "chatcmpl-1",
+            "model": "qwen4-35b-a3b",
+            "choices": [{
+                "message": {"role": "assistant", "reasoning": "plan", "content": "done"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+        });
+        let out = openai_to_anthropic_response(&resp, None);
+        assert_eq!(out["content"][0]["type"], "thinking");
+        assert_eq!(out["content"][0]["thinking"], "plan");
+        assert_eq!(out["content"][1]["text"], "done");
     }
 
     #[test]

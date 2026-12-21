@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -16,7 +17,8 @@ use crate::auth::policy::{glob_match, QuotaReservation};
 use crate::auth::{AuthContext, AuthError, AuthRequirements, Authenticator};
 use crate::cluster::{unix_now_f64, DispatchError, NodeLease};
 use crate::protocol::anthropic::{
-    anthropic_to_openai_request, openai_to_anthropic_response, AnthropicStreamTranslator,
+    anthropic_to_openai_request, estimate_anthropic_input_tokens, openai_to_anthropic_response,
+    AnthropicStreamTranslator,
 };
 use crate::protocol::audio::parse_transcription_request;
 use crate::protocol::gemini::{
@@ -41,6 +43,34 @@ fn error_envelope(message: impl Into<String>, err_type: &str, param: Option<&str
         }
     })
     .to_string()
+}
+
+pub async fn handle_anthropic_count_tokens(
+    state: Arc<FeState>,
+    orig_headers: HeaderMap,
+    body_bytes: Bytes,
+) -> Response<RespBody> {
+    if let Some(ref auth) = state.auth {
+        if let Err(err) = authenticate_request(auth, &orig_headers, AuthRequirements::default()) {
+            return auth_err_response(err);
+        }
+    }
+    let payload: Value = match serde_json::from_slice::<Value>(&body_bytes) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                error_envelope(
+                    "invalid JSON object in request body",
+                    "invalid_request_error",
+                    None,
+                    "invalid_json",
+                ),
+            );
+        }
+    };
+    let input_tokens = estimate_anthropic_input_tokens(&payload);
+    json_response(StatusCode::OK, json!({ "input_tokens": input_tokens }).to_string())
 }
 
 fn dispatch_error(error: DispatchError) -> Response<RespBody> {
@@ -839,9 +869,11 @@ pub async fn handle_inference(
                             }
                         }
                         out_builder = out_builder
-                            .header(CACHE_CONTROL, "no-cache")
+                            .header(CACHE_CONTROL, "no-cache, no-transform")
                             .header("x-accel-buffering", "no")
                             .header("x-zako-node", node.name.as_str());
+                        let keepalive = (state.config.sse_keepalive_secs > 0)
+                            .then(|| Duration::from_secs(state.config.sse_keepalive_secs));
                         let body = TranslatedSseBody::passthrough(
                             upstream_resp.into_body(),
                             lease,
@@ -850,7 +882,8 @@ pub async fn handle_inference(
                             model_ref.to_string(),
                         )
                         .with_quota(quota.take())
-                        .with_metrics(Arc::clone(&state.metrics), upstream_started);
+                        .with_metrics(Arc::clone(&state.metrics), upstream_started)
+                        .with_keepalive(keepalive);
                         return out_builder.body(body.boxed()).expect("valid sse response");
                     }
                     state.metrics.observe_upstream_ttft(upstream_started.elapsed());
@@ -908,6 +941,8 @@ pub async fn handle_inference(
                         }
                         ProtocolKind::OpenAi => unreachable!(),
                     };
+                    let keepalive = (state.config.sse_keepalive_secs > 0)
+                        .then(|| Duration::from_secs(state.config.sse_keepalive_secs));
                     let body = TranslatedSseBody::translated(
                         upstream_resp.into_body(),
                         translator,
@@ -917,11 +952,12 @@ pub async fn handle_inference(
                         model_ref.to_string(),
                     )
                     .with_quota(quota.take())
-                    .with_metrics(Arc::clone(&state.metrics), upstream_started);
+                    .with_metrics(Arc::clone(&state.metrics), upstream_started)
+                    .with_keepalive(keepalive);
                     return Response::builder()
                         .status(StatusCode::OK)
                         .header(CONTENT_TYPE, "text/event-stream")
-                        .header(CACHE_CONTROL, "no-cache")
+                        .header(CACHE_CONTROL, "no-cache, no-transform")
                         .header("x-accel-buffering", "no")
                         .header("x-zako-node", node.name.as_str())
                         .body(body.boxed())
@@ -1332,6 +1368,7 @@ struct TranslatedSseBody<B> {
     quota: Option<QuotaReservation>,
     metrics: Option<(Arc<FeMetrics>, Instant)>,
     ttft_recorded: bool,
+    keepalive: Option<(Duration, Pin<Box<tokio::time::Sleep>>)>,
 }
 
 impl<B> TranslatedSseBody<B> {
@@ -1361,6 +1398,7 @@ impl<B> TranslatedSseBody<B> {
             quota: None,
             metrics: None,
             ttft_recorded: false,
+            keepalive: None,
         }
     }
 
@@ -1371,6 +1409,13 @@ impl<B> TranslatedSseBody<B> {
 
     fn with_metrics(mut self, metrics: Arc<FeMetrics>, started_at: Instant) -> Self {
         self.metrics = Some((metrics, started_at));
+        self
+    }
+
+    fn with_keepalive(mut self, interval: Option<Duration>) -> Self {
+        self.keepalive = interval
+            .filter(|d| !d.is_zero())
+            .map(|d| (d, Box::pin(tokio::time::sleep(d))));
         self
     }
 
@@ -1514,6 +1559,9 @@ impl<B: Body<Data = Bytes> + Unpin> Body for TranslatedSseBody<B> {
         loop {
             match Pin::new(&mut self.inner).poll_frame(cx) {
                 Poll::Ready(Some(Ok(frame))) => {
+                    if let Some((interval, ref mut sleep)) = self.keepalive {
+                        sleep.as_mut().reset(tokio::time::Instant::now() + interval);
+                    }
                     if let Some(data) = frame.data_ref() {
                         if !data.is_empty() && !self.ttft_recorded {
                             self.ttft_recorded = true;
@@ -1568,7 +1616,17 @@ impl<B: Body<Data = Bytes> + Unpin> Body for TranslatedSseBody<B> {
                     }
                     return Poll::Ready(None);
                 }
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if let Some((interval, ref mut sleep)) = self.keepalive {
+                        if sleep.as_mut().poll(cx).is_ready() {
+                            sleep.as_mut().reset(tokio::time::Instant::now() + interval);
+                            return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(
+                                crate::sse::SSE_KEEPALIVE_FRAME,
+                            )))));
+                        }
+                    }
+                    return Poll::Pending;
+                }
             }
         }
     }

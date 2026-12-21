@@ -58,6 +58,15 @@ pub(crate) fn prefix_from_value(user: &str, model: &str, payload: &Value) -> Opt
     static KEY: OnceLock<RandomState> = OnceLock::new();
     let mut hash = KEY.get_or_init(RandomState::new).build_hasher();
     (user, model).hash(&mut hash);
+    if let Some(cache_key) = payload
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ("prompt_cache_key", cache_key).hash(&mut hash);
+        return Some(hash.finish());
+    }
     let mut remaining = 512;
     if let Some(prompt) = payload["prompt"].as_str() {
         if prompt.is_empty() {
@@ -2051,5 +2060,30 @@ mod tests {
         let (second, l2) = c.reserve(QWEN4, None, &[], Some(("u1", 0)), PROMPT).await.unwrap();
         assert_eq!(second.name, "a");
         drop((l1, l2));
+    }
+
+    #[test]
+    fn prompt_cache_key_determines_prefix_hash() {
+        let a = serde_json::json!({
+            "model": "qwen4",
+            "prompt_cache_key": "sess-alpha",
+            "messages": [{"role": "user", "content": "first message"}]
+        });
+        let b = serde_json::json!({
+            "model": "qwen4",
+            "prompt_cache_key": "sess-alpha",
+            "messages": [{"role": "user", "content": "completely different message"}]
+        });
+        let c = serde_json::json!({
+            "model": "qwen4",
+            "prompt_cache_key": "sess-beta",
+            "messages": [{"role": "user", "content": "first message"}]
+        });
+        let ha = prefix_from_value("u1", "qwen4", &a);
+        let hb = prefix_from_value("u1", "qwen4", &b);
+        let hc = prefix_from_value("u1", "qwen4", &c);
+        assert!(ha.is_some());
+        assert_eq!(ha, hb);
+        assert_ne!(ha, hc);
     }
 }
