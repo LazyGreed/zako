@@ -660,8 +660,13 @@
                 get_vram_used_mib(), vram_after_dense, vram_target_mib, rss_now,
                 total_experts_vram, total_experts_uva,
                 100.0 * total_experts_vram / std::max(1, total_experts_vram + total_experts_uva));
-        if (rss_now >= 10.0) {
-            fprintf(stderr, "[FATAL] Host RAM RSS %.2f GiB exceeded 10.0 GiB hardware budget!\n", rss_now);
+        double ram_cap_gib = 10.0;
+        if (const char* env_ram = std::getenv("ZAKO_RAM_CAP_MIB"); env_ram && env_ram[0] != '\0') {
+            double mib = std::atof(env_ram);
+            if (mib >= 1024.0) ram_cap_gib = mib / 1024.0;
+        }
+        if (rss_now >= ram_cap_gib) {
+            fprintf(stderr, "[FATAL] Host RAM RSS %.2f GiB exceeded %.1f GiB hardware budget!\n", rss_now, ram_cap_gib);
             std::exit(1);
         }
     }

@@ -36,6 +36,8 @@ export ZAKO_WORKER_SECRET="$(openssl rand -hex 24)"
 - `ZAKO_KV_PREFETCH_LOOKAHEAD=1`: Opt-in 1-layer-early async host-KV prefetch on `uva_pf_stream` for host-tiered full-attention layers (bit-identical attention math, default `0`).
 - `ZAKO_KV_MIN_WARM_SLABS` (default `2`) & `ZAKO_KV_SHRINK_IDLE_SEC` (default `60`): Minimum warm 16-page slabs retained and idle hysteresis window (seconds) before reclaiming unused dynamic KV slabs.
 - `ZAKO_HOST_KV_CAP_MIB` / `ZAKO_HOST_KV_HEADROOM_MIB`: Caps Tier-1 host spill KV slabs while keeping OS memory headroom.
+- `ZAKO_KV_VRAM_CAP`: Overrides per-slot VRAM KV token cap in `zako-lamq14` (remaining context spills to pinned host UVA up to `ZAKO_HOST_KV_CAP_MIB`).
+- `ZAKO_RAM_CAP_MIB`: Overrides the `zako-lamq14` startup host RAM RSS safety cap (default `10240` MiB / 10.0 GiB; raise e.g. to `16384` when running multi-slot 131K UVA KV spill).
 - `ZAKO_FE_MAX_BODY_BYTES` / `ZAKO_MAX_BODY_BYTES` (CLI `--max-body-bytes`, default `64 MiB`, bounds `1 MiB..=512 MiB`): Maximum HTTP request body size on `zako-fe` and `zako-worker` for large multimodal payloads.
 - `ZAKO_VIT_CACHE_MB` (default `128` MiB, `0` disables): `zako-core` host-RAM LRU cache for Qwen4 ViT image embeddings keyed by 128-bit image content hash to skip redundant vision encoding on repeated or straddling images.
 - `ZAKO_FFMPEG_TIMEOUT_SECS` (default `45`), `ZAKO_VIDEO_MAX_PNG_BYTES` (default `256 MiB`), `ZAKO_MM_SCRATCH_DIR` (falls back to `TMPDIR`, `/dev/shm`, or system temp dir): `zako-mm` video frame extraction timeout, total extracted PNG byte cap, and scratch directory.
