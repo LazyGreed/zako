@@ -35,6 +35,10 @@ export ZAKO_WORKER_SECRET="$(openssl rand -hex 24)"
 - `ZAKO_KV_PREFETCH_LOOKAHEAD=1`: Opt-in 1-layer-early async host-KV prefetch on `uva_pf_stream` for host-tiered full-attention layers (bit-identical attention math, default `0`).
 - `ZAKO_KV_MIN_WARM_SLABS` (default `2`) & `ZAKO_KV_SHRINK_IDLE_SEC` (default `60`): Minimum warm 16-page slabs retained and idle hysteresis window (seconds) before reclaiming unused dynamic KV slabs.
 - `ZAKO_HOST_KV_CAP_MIB` / `ZAKO_HOST_KV_HEADROOM_MIB`: Caps Tier-1 host spill KV slabs while keeping OS memory headroom.
+- `ZAKO_FE_MAX_BODY_BYTES` / `ZAKO_MAX_BODY_BYTES` (CLI `--max-body-bytes`, default `64 MiB`, bounds `1 MiB..=512 MiB`): Maximum HTTP request body size on `zako-fe` and `zako-worker` for large multimodal payloads.
+- `ZAKO_VIT_CACHE_MB` (default `128` MiB, `0` disables): `zako-core` host-RAM LRU cache for Qwen4 ViT image embeddings keyed by 128-bit image content hash to skip redundant vision encoding on repeated or straddling images.
+- `ZAKO_FFMPEG_TIMEOUT_SECS` (default `45`), `ZAKO_VIDEO_MAX_PNG_BYTES` (default `256 MiB`), `ZAKO_MM_SCRATCH_DIR` (falls back to `TMPDIR`, `/dev/shm`, or system temp dir): `zako-mm` video frame extraction timeout, total extracted PNG byte cap, and scratch directory.
+- `ZAKO_FE_SESSION_TTL_SECS` (`--session-ttl-secs`, default `300`), `ZAKO_FE_MAX_ACTIVE_SESSIONS` (`--max-active-sessions`, default `0` = auto `max_slots`), `ZAKO_FE_SESSION_QUEUE_TIMEOUT_MS` (`--session-queue-timeout-ms`, default `2000`), `ZAKO_FE_PREFIX_HIT_RATE_MIN` (`--prefix-hit-rate-min`, default `0.30`), `ZAKO_FE_PREFIX_HIT_MIN_SAMPLES` (default `4`): `zako-fe` multi-turn session admission cap, strict sticky routing, and prefix-cache hit-rate collapse guard.
 - `ZAKO_BATCH_INVARIANT=1`: Deterministic debug mode for cross-batch parity audits.
 
 ### Idle Timeout & Rolling Restart
@@ -63,7 +67,7 @@ print(resp.choices[0].message.content)
 
 ### Routing & Prefix Affinity
 
-`zako-fe` routes requests across healthy workers using warm-prefix KV-holding tie-breaks (`cluster/serial.rs`), keeping multi-turn conversations and shared system prompts pinned to the worker whose radix/prefix cache already holds the KV pages.
+`zako-fe` routes requests across healthy workers using warm-prefix KV-holding tie-breaks and strict sticky session routing (`cluster/serial.rs`, `cluster/session.rs`), keeping multi-turn conversations and shared system prompts pinned to the worker whose radix/prefix cache already holds the KV pages. Concurrent keyed sessions per node/model are bounded by `ZAKO_FE_MAX_ACTIVE_SESSIONS` (`0` = auto `max_slots`, TTL `ZAKO_FE_SESSION_TTL_SECS`, queue wait `ZAKO_FE_SESSION_QUEUE_TIMEOUT_MS`); if the rolling follow-up prefix hit ratio drops below `ZAKO_FE_PREFIX_HIT_RATE_MIN` (after `ZAKO_FE_PREFIX_HIT_MIN_SAMPLES` samples), new session admission pauses until cache pressure recovers (exposed via `zako_fe_active_sessions`, `zako_fe_session_gate_paused`, and `zako_fe_prefix_hit_ratio` on `GET /metrics`).
 
 ### Multimodal & Vision Contract
 
@@ -71,5 +75,5 @@ Frontend and SDK clients should discover multimodal support dynamically from `GE
 
 - **Capability discovery**: Each model entry exposes `supports_vision: boolean` and `supports_audio: boolean`. Only show image attachment controls when `supports_vision` is `true` (`qwen4-35b-a3b` on DGX GB10 and `gemma-4-26b-a4b-it`).
 - **Wire format**: Send inline base64 data URLs via standard OpenAI `POST /v1/chat/completions` (`{"type": "image_url", "image_url": {"url": "data:<mime>;base64,..."}}`), Anthropic `POST /v1/messages` (`image` base64 source), Gemini `POST /v1beta/models/...:generateContent` (`inlineData`), or OpenAI Responses `POST /v1/responses` (`input_image`).
-- **Limits & security**: Max `20 MiB` decoded per image, max `16` images per request (`PNG`, `JPEG`, `WebP`, `GIF`). Remote `http://`/`https://` image URLs are rejected by default (SSRF protection).
+- **Limits & security**: Default HTTP request body cap is `64 MiB` (`ZAKO_FE_MAX_BODY_BYTES` / `ZAKO_MAX_BODY_BYTES` / `--max-body-bytes`, configurable `1 MiB..=512 MiB`). Max `20 MiB` decoded per image, max `16` images per request (`PNG`, `JPEG`, `WebP`, `GIF`). Video frame extraction (`zako-mm`) is bounded by `ZAKO_FFMPEG_TIMEOUT_SECS` (`45s`), `ZAKO_VIDEO_MAX_PNG_BYTES` (`256 MiB`), and `ZAKO_MM_SCRATCH_DIR`. Repeated images in `zako-core` reuse the host-RAM ViT embedding LRU cache (`ZAKO_VIT_CACHE_MB`, default `128 MiB`). Remote `http://`/`https://` image URLs are rejected by default (SSRF protection).
 - **Vision routing & errors**: `zako-fe` automatically filters image-bearing requests onto vision-capable workers (skipping text-only fast-tier workers) and counts image payloads at a bounded token budget instead of raw base64 byte length. Sending images to a text-only model returns `400` (`vision_not_supported`); sending oversized or malformed payloads returns `400`/`413`.

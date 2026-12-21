@@ -1076,7 +1076,7 @@ public:
             if (mb >= 0) emb_cache.set_max_bytes(static_cast<size_t>(mb) * 1024ULL * 1024ULL);
         }
         fprintf(stderr, "[q4vis] Loaded Qwen4 27L ViT + 2x2 merger from %s (%zu tensors, emb_cache=%zu MiB)\n",
-                q4vis_path.c_str(), hdr.tensors.size(), emb_cache.max_bytes() / (1024ULL * 1024ULL));
+                q4vis_path.c_str(), hdr.tensors.size(), static_cast<size_t>(emb_cache.max_bytes() / (1024ULL * 1024ULL)));
         return true;
     }
 

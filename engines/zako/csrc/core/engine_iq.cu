@@ -1026,6 +1026,14 @@ int main(int argc, char** argv) {
         }
 
         const bool allow_batch_dflash = eng.has_dflash && (mode != "nospec" && mode != "lookup");
+        zako::DynamicSpecCutoff spec_cutoff(zako::DynamicSpecCutoffConfig::from_env());
+        if (allow_batch_dflash) {
+            fprintf(stderr, "[zako-core] DFlash2 dynamic cutoff: max_batch=%d (0=unlimited) min_accept=%.2f window=%d probe_interval=%d\n",
+                    spec_cutoff.config().max_batch,
+                    spec_cutoff.config().min_mean_accepted_draft,
+                    spec_cutoff.config().accept_window,
+                    spec_cutoff.config().probe_interval);
+        }
         if (const char* env_dft = std::getenv("ZAKO_DFLASH_TREE"); env_dft && env_dft[0] != '\0') {
             eng.use_dflash_tree = (std::atoi(env_dft) != 0);
         }
@@ -1568,8 +1576,8 @@ int main(int argc, char** argv) {
                     std::lock_guard<std::mutex> lk(q_mtx);
                     pending_empty = pending.empty();
                 }
-                bool hs_allow_df = true;
-                if (eng.use_hybridspec_adaptive) {
+                bool hs_allow_df = spec_cutoff.should_spec(1);
+                if (hs_allow_df && eng.use_hybridspec_adaptive) {
                     int ak = eng.adaptive_spec_ctrl.recommended_draft_k(1);
                     const auto verify_T_override =
                         zako::explicit_verify_T(eng.df_verify_T_explicit, eng.df_verify_T);
@@ -1607,6 +1615,7 @@ int main(int argc, char** argv) {
                     if (cancelled(r0)) continue;
                     if (n_acc > 0) {
                         auto t_now = std::chrono::high_resolution_clock::now();
+                        spec_cutoff.observe_spec(1, static_cast<float>(std::max(0, n_acc - 1)));
                         if (eng.use_hybridspec_adaptive) {
                             double df_ms = std::chrono::duration<double, std::milli>(t_now - t_df0).count();
                             eng.adaptive_spec_ctrl.observe(1, used_vt_sb - 1, n_acc, df_ms);
@@ -1646,12 +1655,12 @@ int main(int argc, char** argv) {
                 }
             } else if (allow_batch_dflash && active.size() >= 2 && active.size() <= (size_t)eng.max_slots) {
                 const int B_df = (int)active.size();
-                bool hs_allow_df = true;
+                bool hs_allow_df = spec_cutoff.should_spec(B_df);
                 static const bool batch_invariant = []() {
                     const char* e = std::getenv("ZAKO_BATCH_INVARIANT");
                     return e && std::string(e) == "1";
                 }();
-                if (eng.use_hybridspec_adaptive && !batch_invariant) {
+                if (hs_allow_df && eng.use_hybridspec_adaptive && !batch_invariant) {
                     int ak = eng.adaptive_spec_ctrl.recommended_draft_k(B_df);
                     const auto verify_T_override =
                         zako::explicit_verify_T(eng.df_verify_T_explicit, eng.df_verify_T);
@@ -1705,12 +1714,16 @@ int main(int argc, char** argv) {
                         std::vector<Req> still_active;
                         still_active.reserve(B_df);
                         auto t_now = std::chrono::high_resolution_clock::now();
-                        if (eng.use_hybridspec_adaptive) {
+                        {
                             int sum_acc = 0;
                             for (int b = 0; b < B_df; ++b) sum_acc += b_n_acc[b];
-                            int avg_acc_int = std::max(1, (sum_acc + B_df / 2) / B_df);
-                            double df_ms = std::chrono::duration<double, std::milli>(t_now - t_df0).count();
-                            eng.adaptive_spec_ctrl.observe(B_df, vt - 1, avg_acc_int, df_ms);
+                            const float mean_draft_acc = std::max(0.0f, static_cast<float>(sum_acc) / static_cast<float>(B_df) - 1.0f);
+                            spec_cutoff.observe_spec(B_df, mean_draft_acc);
+                            if (eng.use_hybridspec_adaptive) {
+                                int avg_acc_int = std::max(1, (sum_acc + B_df / 2) / B_df);
+                                double df_ms = std::chrono::duration<double, std::milli>(t_now - t_df0).count();
+                                eng.adaptive_spec_ctrl.observe(B_df, vt - 1, avg_acc_int, df_ms);
+                            }
                         }
                         for (int b = 0; b < B_df; ++b) {
                             auto& rb = active[b];
@@ -1868,6 +1881,9 @@ int main(int argc, char** argv) {
             std::vector<Req> still_active;
             still_active.reserve(B);
             auto t_now = std::chrono::high_resolution_clock::now();
+            if (allow_batch_dflash) {
+                spec_cutoff.observe_ar(B);
+            }
             if (eng.use_hybridspec_adaptive) {
                 double ar_ms = std::chrono::duration<double, std::milli>(t_now - t_ar0).count();
                 eng.adaptive_spec_ctrl.observe_ar(B, ar_ms);
@@ -1910,7 +1926,8 @@ int main(int argc, char** argv) {
             if (!(ipc_any && quit_flag.load()) && !active.empty() && prefilling.empty() &&
                 !cancel_pending.load() && pending_count.load(std::memory_order_acquire) == 0) {
                 const int next_B = (int)active.size();
-                bool kv_safe = (eng.d_kv_page_table == nullptr) || (eng.kv_total_free_and_expandable_pages() >= next_B);
+                const bool next_wants_spec = allow_batch_dflash && spec_cutoff.should_spec(next_B);
+                bool kv_safe = !next_wants_spec && ((eng.d_kv_page_table == nullptr) || (eng.kv_total_free_and_expandable_pages() >= next_B));
                 bool next_any_sample = false;
                 bool next_all_gpu_top32 = eng.w_lm_head.is_s8tc;
                 for (int b = 0; b < next_B; ++b) {
