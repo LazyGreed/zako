@@ -2132,9 +2132,45 @@ pub fn handle_admin_route_with_peer(
     {
         let scheds = store.list_warm_schedules().unwrap_or_default();
         let eval = evaluate_warm_schedules(&scheds, unix_now_f64() as i64);
-        let targets: Vec<Value> = state
-            .cluster
-            .list_nodes()
+        let nodes = state.cluster.list_nodes();
+        let enriched: Vec<Value> = scheds
+            .iter()
+            .zip(eval.iter())
+            .map(|(s, ev)| {
+                let days: Vec<String> = serde_json::from_str(&s.days_json).unwrap_or_default();
+                let phase = if !s.enabled {
+                    "disabled"
+                } else if ev.is_warm {
+                    "warm"
+                } else {
+                    "cold"
+                };
+                let node_online = nodes
+                    .iter()
+                    .find(|n| n.name == s.node_name)
+                    .map(|n| n.healthy && !n.draining)
+                    .unwrap_or(false);
+                json!({
+                    "node_name": s.node_name,
+                    "model_id": s.model_id,
+                    "enabled": s.enabled,
+                    "timezone": s.timezone,
+                    "days": days,
+                    "days_json": s.days_json,
+                    "warm_start": s.warm_start,
+                    "warm_end": s.warm_end,
+                    "cold_idle_timeout_sec": s.cold_idle_timeout_sec,
+                    "unload_on_cold": s.unload_on_cold,
+                    "updated_at": s.updated_at,
+                    "phase": phase,
+                    "is_warm": ev.is_warm,
+                    "local_day": ev.local_day,
+                    "local_time": format!("{} {}", ev.local_day, ev.local_hhmm),
+                    "node_online": node_online,
+                })
+            })
+            .collect();
+        let targets: Vec<Value> = nodes
             .into_iter()
             .map(|n| {
                 json!({
@@ -2145,8 +2181,8 @@ pub fn handle_admin_route_with_peer(
             })
             .collect();
         return Some(ok_json(json!({
-            "schedules": scheds,
-            "warm_schedules": scheds,
+            "schedules": enriched,
+            "warm_schedules": enriched,
             "evaluation": eval,
             "available_targets": targets,
         })));
