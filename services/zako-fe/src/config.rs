@@ -37,6 +37,10 @@ pub struct FeConfig {
     pub trust_proxy: bool,
     pub drain_timeout_secs: u64,
     pub upstream_timeout_secs: u64,
+    pub session_ttl_secs: u64,
+    pub max_active_sessions: usize,
+    pub session_queue_timeout_ms: u64,
+    pub prefix_hit_rate_min: f64,
 }
 
 impl Default for FeConfig {
@@ -58,6 +62,10 @@ impl Default for FeConfig {
             trust_proxy: false,
             drain_timeout_secs: 120,
             upstream_timeout_secs: 120,
+            session_ttl_secs: crate::cluster::session::DEFAULT_SESSION_TTL_SECS,
+            max_active_sessions: 0,
+            session_queue_timeout_ms: crate::cluster::session::DEFAULT_SESSION_QUEUE_TIMEOUT_MS,
+            prefix_hit_rate_min: crate::cluster::session::DEFAULT_PREFIX_HIT_RATE_MIN,
         }
     }
 }
@@ -147,6 +155,40 @@ impl FeConfig {
                 .parse()
                 .map_err(|e| format!("invalid ZAKO_FE_DRAIN_TIMEOUT_SECS: {e}"))?;
         }
+        if let Ok(v) = std::env::var("ZAKO_FE_SESSION_TTL_SECS") {
+            let parsed = v
+                .trim()
+                .parse::<u64>()
+                .map_err(|e| format!("invalid ZAKO_FE_SESSION_TTL_SECS: {e}"))?;
+            if parsed == 0 {
+                return Err("invalid ZAKO_FE_SESSION_TTL_SECS: must be > 0".to_string());
+            }
+            cfg.session_ttl_secs = parsed;
+        }
+        if let Ok(v) = std::env::var("ZAKO_FE_MAX_ACTIVE_SESSIONS") {
+            cfg.max_active_sessions = v
+                .trim()
+                .parse()
+                .map_err(|e| format!("invalid ZAKO_FE_MAX_ACTIVE_SESSIONS: {e}"))?;
+        }
+        if let Ok(v) = std::env::var("ZAKO_FE_SESSION_QUEUE_TIMEOUT_MS") {
+            cfg.session_queue_timeout_ms = v
+                .trim()
+                .parse()
+                .map_err(|e| format!("invalid ZAKO_FE_SESSION_QUEUE_TIMEOUT_MS: {e}"))?;
+        }
+        if let Ok(v) = std::env::var("ZAKO_FE_PREFIX_HIT_RATE_MIN") {
+            let parsed = v
+                .trim()
+                .parse::<f64>()
+                .map_err(|e| format!("invalid ZAKO_FE_PREFIX_HIT_RATE_MIN: {e}"))?;
+            if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
+                return Err(
+                    "invalid ZAKO_FE_PREFIX_HIT_RATE_MIN: must be between 0.0 and 1.0".to_string(),
+                );
+            }
+            cfg.prefix_hit_rate_min = parsed;
+        }
 
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -229,6 +271,42 @@ impl FeConfig {
                         return Err("invalid --upstream-timeout-secs: must be > 0".to_string());
                     }
                     cfg.upstream_timeout_secs = parsed;
+                }
+                "--session-ttl-secs" => {
+                    let val = args.next().ok_or("--session-ttl-secs requires a value")?;
+                    let parsed = val
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid --session-ttl-secs: {e}"))?;
+                    if parsed == 0 {
+                        return Err("invalid --session-ttl-secs: must be > 0".to_string());
+                    }
+                    cfg.session_ttl_secs = parsed;
+                }
+                "--max-active-sessions" => {
+                    let val = args.next().ok_or("--max-active-sessions requires a value")?;
+                    cfg.max_active_sessions = val
+                        .parse()
+                        .map_err(|e| format!("invalid --max-active-sessions: {e}"))?;
+                }
+                "--session-queue-timeout-ms" => {
+                    let val = args
+                        .next()
+                        .ok_or("--session-queue-timeout-ms requires a value")?;
+                    cfg.session_queue_timeout_ms = val
+                        .parse()
+                        .map_err(|e| format!("invalid --session-queue-timeout-ms: {e}"))?;
+                }
+                "--prefix-hit-rate-min" => {
+                    let val = args.next().ok_or("--prefix-hit-rate-min requires a value")?;
+                    let parsed = val
+                        .parse::<f64>()
+                        .map_err(|e| format!("invalid --prefix-hit-rate-min: {e}"))?;
+                    if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
+                        return Err(
+                            "invalid --prefix-hit-rate-min: must be between 0.0 and 1.0".to_string(),
+                        );
+                    }
+                    cfg.prefix_hit_rate_min = parsed;
                 }
                 "--help" | "-h" => {
                     return Err(

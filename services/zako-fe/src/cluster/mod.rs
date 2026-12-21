@@ -14,7 +14,9 @@ use serde_json::Value;
 use crate::storage::schema::{NodePolicyRecord, RoutingGroupRecord, WarmScheduleRecord};
 
 mod serial;
+pub mod session;
 pub(crate) use serial::{DispatchError, NodeLease};
+pub use session::{SessionConfig, SessionPoolMetrics};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterNode {
@@ -92,7 +94,7 @@ impl ClusterNode {
         self.active_requests = self.active_requests.saturating_sub(1).max(self.gateway_active);
     }
 
-    fn allows_dispatch(&self, leases: usize) -> bool {
+    pub(super) fn allows_dispatch(&self, leases: usize) -> bool {
         // A heartbeat can lag a gateway lease, or already include it.
         let active = self.active_requests.max(self.gateway_active).max(leases);
         !self.hold
@@ -234,7 +236,7 @@ impl ClusterNode {
         }
     }
 
-    fn model_free_slots(&self, model: &str, gw_model_in_flight: usize, total_leases: usize) -> usize {
+    pub(super) fn model_free_slots(&self, model: &str, gw_model_in_flight: usize, total_leases: usize) -> usize {
         let max_slots = self.model_max_slots(model);
         let in_flight = self.model_in_flight(model, gw_model_in_flight, total_leases);
         max_slots.saturating_sub(in_flight)
@@ -257,7 +259,7 @@ impl ClusterNode {
         0.0
     }
 
-    fn model_load_score(&self, model: &str, gw_model_in_flight: usize, total_leases: usize) -> f64 {
+    pub(super) fn model_load_score(&self, model: &str, gw_model_in_flight: usize, total_leases: usize) -> f64 {
         let max_slots = self.model_max_slots(model).max(1) as f64;
         let in_flight = self.model_in_flight(model, gw_model_in_flight, total_leases) as f64;
         let w = self.weight.max(0.01);
@@ -453,6 +455,7 @@ struct ClusterInner {
     nodes: BTreeMap<String, ClusterNode>,
     policies: HashMap<String, NodePolicyRecord>,
     serial: serial::Dispatcher,
+    sessions: session::SessionTracker,
     routing_groups: BTreeMap<String, RoutingGroupState>,
 }
 
@@ -494,6 +497,7 @@ impl ClusterState {
                 serial: serial::Dispatcher::with_shadow(serial::parse_shadow(
                     &std::env::var("ZAKO_SERIAL_SHADOW_ESTIMATES").unwrap_or_default(),
                 )),
+                sessions: session::SessionTracker::from_env(),
                 routing_groups: BTreeMap::new(),
             })),
             rr_cursor: Arc::new(AtomicUsize::new(0)),
@@ -505,6 +509,63 @@ impl ClusterState {
             ),
             changed: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    pub fn set_session_config(&self, config: SessionConfig) {
+        if let Ok(mut inner) = self.update() {
+            inner.sessions.config = config;
+        }
+    }
+
+    pub fn record_prefix_cache_usage(
+        &self,
+        node_name: &str,
+        model: &str,
+        prompt_tokens: u64,
+        cached_tokens: u64,
+    ) {
+        if prompt_tokens == 0 {
+            return;
+        }
+        let Ok(mut inner) = self.inner.write() else {
+            return;
+        };
+        let (model_key, kv_pressure) = inner
+            .nodes
+            .get(node_name)
+            .map(|n| {
+                (
+                    n.normalized_model_key(model)
+                        .unwrap_or_else(|| model.trim().to_ascii_lowercase()),
+                    n.kv_pressure(),
+                )
+            })
+            .unwrap_or_else(|| (model.trim().to_ascii_lowercase(), 0.0));
+        let unpaused = inner.sessions.record_hit_sample(
+            node_name,
+            &model_key,
+            prompt_tokens,
+            cached_tokens,
+            kv_pressure,
+            std::time::Instant::now(),
+        );
+        if unpaused && inner.sessions.has_waiters() {
+            self.changed.notify_waiters();
+        }
+    }
+
+    pub fn session_metrics_snapshot(&self) -> Vec<SessionPoolMetrics> {
+        let Ok(mut inner) = self.inner.write() else {
+            return Vec::new();
+        };
+        let kv_by_node: HashMap<String, f64> = inner
+            .nodes
+            .iter()
+            .map(|(name, node)| (name.clone(), node.kv_pressure()))
+            .collect();
+        inner
+            .sessions
+            .metrics_snapshot(&kv_by_node, std::time::Instant::now())
     }
 
     pub fn apply_node_policies(&self, policies: &[NodePolicyRecord]) {
@@ -1963,6 +2024,299 @@ mod tests {
             true,
         );
         assert!(none.is_none());
+    }
+
+    #[tokio::test]
+    async fn warm_followup_stays_sticky_to_busy_warm_node_instead_of_escaping_to_cold_node() {
+        let model = "qwen4-35b-a3b";
+        let cluster = ClusterState::with_serial_models("");
+        cluster.set_session_config(SessionConfig {
+            ttl: Duration::from_secs(300),
+            max_active_sessions: 4,
+            queue_timeout: Duration::from_millis(60),
+            ..SessionConfig::default()
+        });
+        for name in ["node-a", "node-b"] {
+            cluster.apply_heartbeat(
+                name,
+                &json!({
+                    "url": format!("http://{name}.local:9001"),
+                    "ready": true,
+                    "max_slots": 1,
+                    "free_slots": 1,
+                    "active_requests": 0,
+                    "models": [model],
+                    "model_metadata": [{"id": model, "execution_slots": 1, "available_slots": 1, "active_requests": 0}]
+                }),
+                1.0,
+            );
+        }
+
+        let prompt_u1 = br#"{"messages":[{"role":"user","content":"session-u1-prefix"}]}"#;
+        let prompt_u1_turn2 = br#"{"messages":[{"role":"user","content":"session-u1-prefix"},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}]}"#;
+        let prompt_u2 = br#"{"messages":[{"role":"user","content":"session-u2-prefix"}]}"#;
+
+        // Turn 1 for u1 lands on one node and warms it.
+        let (warm_node, mut l1) = cluster
+            .reserve(model, None, &[], Some(("u1", 0)), prompt_u1)
+            .await
+            .unwrap();
+        l1.success();
+        drop(l1);
+
+        // Occupy the warm node's only slot with u1 (or an anonymous request) while the other node stays cold & idle.
+        let (busy_node, busy_lease) = cluster
+            .reserve(model, None, &[], Some(("u1", 0)), prompt_u1)
+            .await
+            .unwrap();
+        assert_eq!(busy_node.name, warm_node.name);
+
+        // Another warm follow-up for u1 MUST NOT escape to the cold idle node while warm_node is healthy & busy.
+        let err = cluster
+            .reserve(model, None, &[], Some(("u1", 0)), prompt_u1_turn2)
+            .await
+            .err()
+            .expect("warm follow-up must shed with Full instead of escaping to cold node");
+        assert_eq!(err, DispatchError::Full);
+
+        // Cold new session u2 still load-balances normally onto the idle cold node!
+        let (cold_node, cold_lease) = cluster
+            .reserve(model, None, &[], Some(("u2", 0)), prompt_u2)
+            .await
+            .unwrap();
+        assert_ne!(cold_node.name, warm_node.name);
+
+        // If the busy slot on warm_node frees within queue_timeout, u1's queued follow-up wakes and lands on warm_node.
+        let c_clone = cluster.clone();
+        let waiter = tokio::spawn(async move {
+            c_clone
+                .reserve(model, None, &[], Some(("u1", 0)), prompt_u1_turn2)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        drop(busy_lease);
+        let (woken_node, woken_lease) = waiter.await.unwrap().unwrap();
+        assert_eq!(woken_node.name, warm_node.name);
+        drop((woken_lease, cold_lease));
+    }
+
+    #[tokio::test]
+    async fn warm_followup_fails_over_when_warm_node_is_unhealthy_or_draining() {
+        let model = "qwen4-35b-a3b";
+        let cluster = ClusterState::with_serial_models("");
+        cluster.set_session_config(SessionConfig {
+            ttl: Duration::from_secs(300),
+            max_active_sessions: 4,
+            queue_timeout: Duration::from_millis(30),
+            ..SessionConfig::default()
+        });
+        for name in ["node-a", "node-b"] {
+            cluster.apply_heartbeat(
+                name,
+                &json!({
+                    "url": format!("http://{name}.local:9001"),
+                    "ready": true,
+                    "max_slots": 2,
+                    "free_slots": 2,
+                    "active_requests": 0,
+                    "models": [model],
+                    "model_metadata": [{"id": model, "execution_slots": 2, "available_slots": 2, "active_requests": 0}]
+                }),
+                1.0,
+            );
+        }
+
+        let prompt = br#"{"messages":[{"role":"user","content":"failover-session"}]}"#;
+        let (first, mut l1) = cluster
+            .reserve(model, None, &[], Some(("u1", 0)), prompt)
+            .await
+            .unwrap();
+        l1.success();
+        drop(l1);
+
+        // Drain the warm node -> warm follow-up must fail over to the healthy peer.
+        cluster
+            .update_node_fields(&first.name, &json!({"draining": true}))
+            .unwrap();
+        let (second, mut l2) = cluster
+            .reserve(model, None, &[], Some(("u1", 0)), prompt)
+            .await
+            .unwrap();
+        assert_ne!(second.name, first.name);
+        l2.success();
+        drop(l2);
+
+        // Undrain first, mark second unhealthy -> follow-up fails over back to first.
+        cluster
+            .update_node_fields(&first.name, &json!({"draining": false}))
+            .unwrap();
+        cluster.apply_heartbeat(&second.name, &json!({"ready": false}), 2.0);
+        let (third, l3) = cluster
+            .reserve(model, None, &[], Some(("u1", 0)), prompt)
+            .await
+            .unwrap();
+        assert_eq!(third.name, first.name);
+        drop(l3);
+    }
+
+    #[tokio::test]
+    async fn session_cap_admits_existing_warm_sessions_while_shedding_excess_new_sessions() {
+        let model = "qwen4-35b-a3b";
+        let cluster = ClusterState::with_serial_models("");
+        cluster.set_session_config(SessionConfig {
+            ttl: Duration::from_secs(300),
+            max_active_sessions: 2,
+            queue_timeout: Duration::from_millis(25),
+            ..SessionConfig::default()
+        });
+        cluster.apply_heartbeat(
+            "node-a",
+            &json!({
+                "url": "http://node-a.local:9001",
+                "ready": true,
+                "max_slots": 8,
+                "free_slots": 8,
+                "active_requests": 0,
+                "models": [model],
+                "model_metadata": [{"id": model, "execution_slots": 8, "available_slots": 8, "active_requests": 0}]
+            }),
+            1.0,
+        );
+
+        let p1 = br#"{"messages":[{"role":"user","content":"session-1"}]}"#;
+        let p2 = br#"{"messages":[{"role":"user","content":"session-2"}]}"#;
+        let p3 = br#"{"messages":[{"role":"user","content":"session-3"}]}"#;
+
+        // Admit 2 distinct sessions (reaching cap n* = 2); drop their leases so slots are free
+        // (simulating idle tool-wait between turns).
+        let (n1, mut l1) = cluster.reserve(model, None, &[], Some(("u1", 0)), p1).await.unwrap();
+        assert_eq!(n1.name, "node-a");
+        l1.success();
+        drop(l1);
+
+        let (n2, mut l2) = cluster.reserve(model, None, &[], Some(("u2", 0)), p2).await.unwrap();
+        assert_eq!(n2.name, "node-a");
+        l2.success();
+        drop(l2);
+
+        // A 3rd brand-new session must be shed with DispatchError::Full even though execution slots are free.
+        let err = cluster
+            .reserve(model, None, &[], Some(("u3", 0)), p3)
+            .await
+            .err()
+            .expect("excess new session must be rejected at cap n*");
+        assert_eq!(err, DispatchError::Full);
+
+        // Existing warm session u1 is STILL admitted ahead of new sessions!
+        let (n1_turn2, mut l1_turn2) = cluster
+            .reserve(model, None, &[], Some(("u1", 0)), p1)
+            .await
+            .unwrap();
+        assert_eq!(n1_turn2.name, "node-a");
+        l1_turn2.success();
+        drop(l1_turn2);
+
+        let snap = cluster.session_metrics_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].active_sessions, 2);
+        assert!(!snap[0].overload_paused);
+    }
+
+    #[tokio::test]
+    async fn hit_rate_collapse_guard_pauses_new_sessions_and_auto_releases_on_recovery_or_drain() {
+        let model = "qwen4-35b-a3b";
+        let cluster = ClusterState::with_serial_models("");
+        cluster.set_session_config(SessionConfig {
+            ttl: Duration::from_secs(300),
+            max_active_sessions: 8,
+            queue_timeout: Duration::from_millis(20),
+            hit_rate_threshold: 0.30,
+            hit_rate_min_samples: 4,
+            hit_rate_window_size: 8,
+            hit_rate_window_ttl: Duration::from_secs(60),
+        });
+        cluster.apply_heartbeat(
+            "node-a",
+            &json!({
+                "url": "http://node-a.local:9001",
+                "ready": true,
+                "max_slots": 8,
+                "free_slots": 8,
+                "active_requests": 0,
+                "models": [model],
+                "model_metadata": [{"id": model, "execution_slots": 8, "available_slots": 8, "active_requests": 0}]
+            }),
+            1.0,
+        );
+
+        let p1 = br#"{"messages":[{"role":"user","content":"s1"}]}"#;
+        let p2 = br#"{"messages":[{"role":"user","content":"s2"}]}"#;
+        let p3 = br#"{"messages":[{"role":"user","content":"s3"}]}"#;
+        let p4 = br#"{"messages":[{"role":"user","content":"s4"}]}"#;
+
+        // Warm 2 active sessions (active_sessions = 2 < cap 8).
+        for (u, p) in [("u1", p1.as_slice()), ("u2", p2.as_slice())] {
+            let (_n, mut l) = cluster.reserve(model, None, &[], Some((u, 0)), p).await.unwrap();
+            l.success();
+            drop(l);
+        }
+
+        // Feed 4 follow-up turns with collapsed prefix cache hit ratio (10% < 30%).
+        for _ in 0..4 {
+            cluster.record_prefix_cache_usage("node-a", model, 1000, 100);
+        }
+
+        let snap = cluster.session_metrics_snapshot();
+        assert!(snap[0].overload_paused, "overload pause gate must engage on hit-rate collapse");
+        assert!(snap[0].prefix_hit_ratio.unwrap() < 0.30);
+
+        // Brand-new session u3 is paused/shed even though active_sessions (2) < cap (8).
+        assert_eq!(
+            cluster.reserve(model, None, &[], Some(("u3", 0)), p3).await.err(),
+            Some(DispatchError::Full)
+        );
+
+        // Already-active warm session u1 is STILL admitted so it can finish and free KV!
+        let (warm, mut warm_lease) = cluster
+            .reserve(model, None, &[], Some(("u1", 0)), p1)
+            .await
+            .unwrap();
+        assert_eq!(warm.name, "node-a");
+        warm_lease.success();
+        // Record high cache hits via the follow-up lease to recover rolling hit ratio >= 0.30.
+        for _ in 0..6 {
+            warm_lease.observe_prefix_usage(1000, 950);
+        }
+        drop(warm_lease);
+
+        let recovered = cluster.session_metrics_snapshot();
+        assert!(!recovered[0].overload_paused, "gate must auto-release when hit ratio recovers");
+        assert!(recovered[0].prefix_hit_ratio.unwrap() >= 0.30);
+
+        // New session u3 is admitted again!
+        let (_n3, mut l3) = cluster.reserve(model, None, &[], Some(("u3", 0)), p3).await.unwrap();
+        l3.success();
+        drop(l3);
+
+        // Re-trigger collapse, then verify auto-release when active sessions drain.
+        for _ in 0..8 {
+            cluster.record_prefix_cache_usage("node-a", model, 1000, 50);
+        }
+        assert!(cluster.session_metrics_snapshot()[0].overload_paused);
+        assert_eq!(
+            cluster.reserve(model, None, &[], Some(("u4", 0)), p4).await.err(),
+            Some(DispatchError::Full)
+        );
+        // Simulate idle sessions draining/expiring.
+        cluster.inner.write().unwrap().sessions.clear_idle_sessions(
+            "node-a",
+            model,
+            0.0,
+            std::time::Instant::now(),
+        );
+        assert!(!cluster.session_metrics_snapshot()[0].overload_paused);
+        let (_n4, l4) = cluster.reserve(model, None, &[], Some(("u4", 0)), p4).await.unwrap();
+        drop(l4);
     }
 
 }

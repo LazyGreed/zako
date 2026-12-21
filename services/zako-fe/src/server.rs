@@ -157,6 +157,12 @@ impl FeState {
         let decode_pool = WorkerPool::new(&config.workers);
         let prefill_pool = WorkerPool::new(&config.prefill_workers);
         let cluster = ClusterState::new(&config.workers, &config.prefill_workers);
+        let mut session_cfg = crate::cluster::SessionConfig::from_env();
+        session_cfg.ttl = Duration::from_secs(config.session_ttl_secs);
+        session_cfg.max_active_sessions = config.max_active_sessions;
+        session_cfg.queue_timeout = Duration::from_millis(config.session_queue_timeout_ms);
+        session_cfg.hit_rate_threshold = config.prefix_hit_rate_min;
+        cluster.set_session_config(session_cfg);
         let session_secret = derive_session_secret(&config);
 
         Self {
@@ -488,6 +494,19 @@ async fn handle_request_inner(
             out.push_str(&format!("zako_fe_node_active_requests{{node=\"{nm}\",role=\"{rl}\"}} {}\n", n.active_requests));
             out.push_str(&format!("zako_fe_node_free_slots{{node=\"{nm}\",role=\"{rl}\"}} {}\n", n.free_slots));
             out.push_str(&format!("zako_fe_node_healthy{{node=\"{nm}\",role=\"{rl}\"}} {}\n", if n.healthy { 1 } else { 0 }));
+        }
+        let session_metrics = state.cluster.session_metrics_snapshot();
+        out.push_str("# HELP zako_fe_active_sessions Active multi-turn sessions tracked per node and model.\n# TYPE zako_fe_active_sessions gauge\n");
+        out.push_str("# HELP zako_fe_session_gate_paused Whether new session admission is paused due to prefix hit-rate collapse (1=paused, 0=open).\n# TYPE zako_fe_session_gate_paused gauge\n");
+        out.push_str("# HELP zako_fe_prefix_hit_ratio Rolling follow-up prefix cache hit ratio per node and model.\n# TYPE zako_fe_prefix_hit_ratio gauge\n");
+        for sm in &session_metrics {
+            let nm = prom_escape(&sm.node);
+            let ml = prom_escape(&sm.model);
+            out.push_str(&format!("zako_fe_active_sessions{{node=\"{nm}\",model=\"{ml}\"}} {}\n", sm.active_sessions));
+            out.push_str(&format!("zako_fe_session_gate_paused{{node=\"{nm}\",model=\"{ml}\"}} {}\n", if sm.overload_paused { 1 } else { 0 }));
+            if let Some(ratio) = sm.prefix_hit_ratio {
+                out.push_str(&format!("zako_fe_prefix_hit_ratio{{node=\"{nm}\",model=\"{ml}\"}} {ratio:.6}\n"));
+            }
         }
         out.push_str("# HELP zako_fe_worker_in_flight In-flight proxy requests per worker.\n# TYPE zako_fe_worker_in_flight gauge\n");
         out.push_str("# HELP zako_fe_worker_requests_total Total proxy requests per worker.\n# TYPE zako_fe_worker_requests_total counter\n");

@@ -956,6 +956,12 @@ pub async fn handle_inference(
                 let oai_resp: Value = serde_json::from_slice(&raw).map(|val: Value| {
                     if val.is_object() && val["error"].is_null() {
                         lease.success();
+                        if let Some(u) = val.get("usage") {
+                            let pt = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+                            if pt > 0 {
+                                lease.observe_prefix_usage(pt, extract_cached_tokens(u));
+                            }
+                        }
                     }
                     val
                 }).unwrap_or_else(|_| json!({}));
@@ -1201,6 +1207,17 @@ pub async fn handle_audio_transcription(
     }
 }
 
+fn extract_cached_tokens(usage: &Value) -> u64 {
+    usage
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| usage.get("cached_tokens").and_then(Value::as_u64))
+        .or_else(|| usage.get("cache_read_input_tokens").and_then(Value::as_u64))
+        .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
 fn record_usage_from_json(
     usage_buffer: &Option<Arc<crate::storage::usage::UsageBuffer>>,
     ctx: &Option<AuthContext>,
@@ -1215,6 +1232,12 @@ fn record_usage_from_json(
     let val: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     if val.as_object().is_some_and(|o| !o.is_empty()) && val["error"].is_null() {
         lease.success();
+        if let Some(u) = val.get("usage") {
+            let pt = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+            if pt > 0 {
+                lease.observe_prefix_usage(pt, extract_cached_tokens(u));
+            }
+        }
     }
     record_usage_from_value(usage_buffer, ctx, model, &val, lease.elapsed_ms(), quota)
 }
@@ -1305,6 +1328,7 @@ struct TranslatedSseBody<B> {
     model: String,
     prompt_tokens: i64,
     completion_tokens: i64,
+    cached_tokens: u64,
     quota: Option<QuotaReservation>,
     metrics: Option<(Arc<FeMetrics>, Instant)>,
     ttft_recorded: bool,
@@ -1333,6 +1357,7 @@ impl<B> TranslatedSseBody<B> {
             model,
             prompt_tokens: 0,
             completion_tokens: 0,
+            cached_tokens: 0,
             quota: None,
             metrics: None,
             ttft_recorded: false,
@@ -1364,9 +1389,12 @@ impl<B> TranslatedSseBody<B> {
 
     fn flush_usage(&mut self) {
         let lease = self.lease.take();
-        if lease.is_some() {
+        if let Some(ref l) = lease {
             if let Some((ref m, started)) = self.metrics {
                 m.observe_upstream_duration(started.elapsed());
+            }
+            if !self.saw_error && self.prompt_tokens > 0 {
+                l.observe_prefix_usage(self.prompt_tokens as u64, self.cached_tokens);
             }
         }
         let now = unix_now_f64();
@@ -1414,7 +1442,9 @@ impl<B> TranslatedSseBody<B> {
         }
         // In passthrough mode, skip JSON parsing unless the chunk might carry error or usage fields.
         if self.translator.is_none() {
-            let need_usage = self.usage_buffer.is_some() || self.quota.is_some();
+            let need_usage = self.usage_buffer.is_some()
+                || self.quota.is_some()
+                || self.lease.as_ref().is_some_and(NodeLease::has_hint);
             if !payload_str.contains("\"error\"") && !(need_usage && payload_str.contains("\"usage\"")) {
                 return;
             }
@@ -1427,6 +1457,10 @@ impl<B> TranslatedSseBody<B> {
                 }
                 if let Some(ct) = u.get("completion_tokens").and_then(Value::as_i64) {
                     self.completion_tokens = self.completion_tokens.max(ct);
+                }
+                let cached = extract_cached_tokens(u);
+                if cached > 0 {
+                    self.cached_tokens = self.cached_tokens.max(cached);
                 }
             }
             if let Some(ref mut tr) = self.translator {

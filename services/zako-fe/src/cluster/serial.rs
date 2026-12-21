@@ -473,7 +473,7 @@ impl ClusterState {
     // Notify while holding the write lock. Rechecking waiters must observe the mutation.
     pub(super) fn update(&self) -> LockResult<RwLockWriteGuard<'_, ClusterInner>> {
         let inner = self.inner.write()?;
-        if !inner.serial.pending.is_empty() {
+        if !inner.serial.pending.is_empty() || inner.sessions.has_waiters() {
             self.changed.notify_waiters();
         }
         Ok(inner)
@@ -599,6 +599,25 @@ impl ClusterState {
     ) -> Result<(ClusterNode, NodeLease), DispatchError> {
         let model = model.trim();
         let Some(canonical) = self.serial_model(model) else {
+            let (user, _limit) = identity.unwrap_or_default();
+            let model_key_hint = model.to_ascii_lowercase();
+            let prefix_hash = match parsed_body {
+                Some(val) => prefix_from_value(user, &model_key_hint, val),
+                None => prefix(user, &model_key_hint, body),
+            };
+            if let Some(hash) = prefix_hash {
+                return self
+                    .reserve_ordinary_session(
+                        model,
+                        group,
+                        exclude,
+                        hash,
+                        min_context_tokens,
+                        require_vision,
+                        require_audio,
+                    )
+                    .await;
+            }
             let mut inner = self.update().map_err(|_| DispatchError::Unavailable)?;
             let node = self
                 .select_snapshot(
@@ -636,6 +655,9 @@ impl ClusterState {
                 serial_model: None,
                 ordinary_model: model_key,
                 hint: None,
+                session_hash: None,
+                session_model: None,
+                is_follow_up: false,
                 started_at: Instant::now(),
             };
             return Ok((node, lease));
@@ -659,6 +681,381 @@ impl ClusterState {
         };
         self.reserve_serial(waiter, hint)
             .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reserve_ordinary_session(
+        &self,
+        model: &str,
+        group: Option<&str>,
+        exclude: &[String],
+        prefix_hash: u64,
+        min_context_tokens: u64,
+        require_vision: bool,
+        require_audio: bool,
+    ) -> Result<(ClusterNode, NodeLease), DispatchError> {
+        struct SessionWaitGuard<'a> {
+            cluster: &'a ClusterState,
+            active: bool,
+        }
+        impl Drop for SessionWaitGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    if let Ok(mut inner) = self.cluster.inner.write() {
+                        inner.sessions.waiters = inner.sessions.waiters.saturating_sub(1);
+                    }
+                }
+            }
+        }
+
+        let queue_timeout = self
+            .inner
+            .read()
+            .map(|i| i.sessions.config.queue_timeout)
+            .unwrap_or_else(|_| Duration::from_millis(super::session::DEFAULT_SESSION_QUEUE_TIMEOUT_MS));
+        let deadline = tokio::time::Instant::now() + queue_timeout;
+        let mut wait_guard = SessionWaitGuard {
+            cluster: self,
+            active: false,
+        };
+
+        loop {
+            let changed = self.changed.notified();
+            {
+                let mut inner = self.inner.write().map_err(|_| DispatchError::Unavailable)?;
+                if self.serial_id(&inner, model).is_some() {
+                    return Err(DispatchError::Unavailable);
+                }
+                let now = Instant::now();
+
+                let (ordered_names, strategy): (Vec<String>, String) = if let Some(gname) = group {
+                    if let Some(g) = inner.routing_groups.get(gname) {
+                        (g.members.clone(), g.strategy.clone())
+                    } else {
+                        (inner.nodes.keys().cloned().collect(), "least_loaded".into())
+                    }
+                } else if let Some(g) = inner.routing_groups.get(model) {
+                    (g.members.clone(), g.strategy.clone())
+                } else {
+                    (inner.nodes.keys().cloned().collect(), "least_loaded".into())
+                };
+
+                let ordinary_target = |inner: &ClusterInner, node: &ClusterNode| {
+                    if inner.serial.holds_qwen(&node.base_url) {
+                        return false;
+                    }
+                    if model.is_empty() || self.serial_models.is_empty() {
+                        return true;
+                    }
+                    !node.models.is_empty()
+                        && (!node.models.iter().any(|id| self.configured_serial(id))
+                            || node.models.iter().any(|id| node.advertises(id, model)))
+                };
+
+                let mut eligible: Vec<String> = ordered_names
+                    .iter()
+                    .filter_map(|name| inner.nodes.get(name))
+                    .filter(|n| !n.base_url.is_empty() && n.role != "prefill")
+                    .filter(|n| !exclude.iter().any(|e| e == &n.name))
+                    .filter(|n| n.healthy && n.ready && !n.hold && !n.draining)
+                    .filter(|n| model.is_empty() || n.supports_model(model))
+                    .filter(|n| !require_vision || model.is_empty() || n.model_supports_vision(model))
+                    .filter(|n| !require_audio || model.is_empty() || n.model_supports_audio(model))
+                    .filter(|n| ordinary_target(&inner, n))
+                    .map(|n| n.name.clone())
+                    .collect();
+
+                if eligible.is_empty() {
+                    eligible = inner
+                        .nodes
+                        .values()
+                        .filter(|n| {
+                            n.consecutive_failures < 2
+                                && !n.base_url.is_empty()
+                                && n.role != "prefill"
+                                && !n.hold
+                                && !n.draining
+                        })
+                        .filter(|n| !exclude.iter().any(|e| e == &n.name))
+                        .filter(|n| model.is_empty() || n.supports_model(model))
+                        .filter(|n| !require_vision || model.is_empty() || n.model_supports_vision(model))
+                        .filter(|n| !require_audio || model.is_empty() || n.model_supports_audio(model))
+                        .filter(|n| ordinary_target(&inner, n))
+                        .map(|n| n.name.clone())
+                        .collect();
+                }
+
+                if min_context_tokens > 0 && eligible.len() > 1 && !model.is_empty() {
+                    let any_fits = eligible.iter().any(|name| {
+                        inner
+                            .nodes
+                            .get(name)
+                            .and_then(|n| n.model_max_seq(model))
+                            .map_or(true, |ctx| min_context_tokens < ctx)
+                    });
+                    if any_fits {
+                        eligible.retain(|name| {
+                            inner
+                                .nodes
+                                .get(name)
+                                .and_then(|n| n.model_max_seq(model))
+                                .map_or(true, |ctx| min_context_tokens < ctx)
+                        });
+                    } else if let Some(max_ctx) = eligible
+                        .iter()
+                        .filter_map(|name| inner.nodes.get(name)?.model_max_seq(model))
+                        .max()
+                    {
+                        eligible.retain(|name| {
+                            inner
+                                .nodes
+                                .get(name)
+                                .and_then(|n| n.model_max_seq(model))
+                                .map_or(true, |ctx| ctx >= max_ctx)
+                        });
+                    }
+                }
+
+                if eligible.is_empty() {
+                    return Err(DispatchError::Unavailable);
+                }
+
+                let node_has_slot = |inner: &ClusterInner, n: &ClusterNode| -> bool {
+                    let total_leases = inner.serial.count(&n.base_url);
+                    let gw_in_flight = n
+                        .normalized_model_key(model)
+                        .map_or(0, |key| inner.serial.model_in_flight(&n.base_url, &key));
+                    n.allows_dispatch(total_leases)
+                        && n.model_free_slots(model, gw_in_flight, total_leases) > 0
+                };
+
+                // 1. Strict sticky routing for warm follow-up turns: never escape to a cold node
+                // while the warm node is healthy, non-draining, non-excluded, and capable.
+                if let Some(warm_name) = inner.sessions.find_warm_node(prefix_hash, now) {
+                    if eligible.iter().any(|e| e == &warm_name) {
+                        let warm_node = inner.nodes.get(&warm_name).unwrap().clone();
+                        if node_has_slot(&inner, &warm_node) {
+                            let model_key = warm_node
+                                .normalized_model_key(model)
+                                .unwrap_or_else(|| model.to_ascii_lowercase());
+                            let is_follow_up = inner.sessions.acquire_session(
+                                &warm_node.name,
+                                &model_key,
+                                prefix_hash,
+                                now,
+                            );
+                            return Ok(self.commit_ordinary_lease(
+                                &mut inner,
+                                warm_node,
+                                model,
+                                Some((prefix_hash, model_key, is_follow_up)),
+                            ));
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(DispatchError::Full);
+                        }
+                        if !wait_guard.active {
+                            inner.sessions.waiters += 1;
+                            wait_guard.active = true;
+                        }
+                    } else {
+                        // Warm node is unhealthy, draining, held, excluded, or lacks context/capability:
+                        // drop its stale pin and fail over to another eligible node below.
+                        let stale_model_key = inner
+                            .nodes
+                            .get(&warm_name)
+                            .and_then(|n| n.normalized_model_key(model))
+                            .unwrap_or_else(|| model.to_ascii_lowercase());
+                        inner
+                            .sessions
+                            .remove_session(&warm_name, &stale_model_key, prefix_hash);
+                        // Fall through to cold selection on remaining eligible nodes.
+                        let admitting = self.filter_admitting_nodes(&mut inner, &eligible, model, now);
+                        if let Some(chosen) = self.pick_ordinary_node(&inner, &admitting, &strategy, model) {
+                            let model_key = chosen
+                                .normalized_model_key(model)
+                                .unwrap_or_else(|| model.to_ascii_lowercase());
+                            let is_follow_up = inner.sessions.acquire_session(
+                                &chosen.name,
+                                &model_key,
+                                prefix_hash,
+                                now,
+                            );
+                            return Ok(self.commit_ordinary_lease(
+                                &mut inner,
+                                chosen,
+                                model,
+                                Some((prefix_hash, model_key, is_follow_up)),
+                            ));
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(DispatchError::Full);
+                        }
+                        if !wait_guard.active {
+                            inner.sessions.waiters += 1;
+                            wait_guard.active = true;
+                        }
+                    }
+                } else {
+                    // 2. Brand-new session: respect per-(node, model) session cap and overload pause gate.
+                    let admitting = self.filter_admitting_nodes(&mut inner, &eligible, model, now);
+                    if let Some(chosen) = self.pick_ordinary_node(&inner, &admitting, &strategy, model) {
+                        let model_key = chosen
+                            .normalized_model_key(model)
+                            .unwrap_or_else(|| model.to_ascii_lowercase());
+                        let is_follow_up = inner.sessions.acquire_session(
+                            &chosen.name,
+                            &model_key,
+                            prefix_hash,
+                            now,
+                        );
+                        return Ok(self.commit_ordinary_lease(
+                            &mut inner,
+                            chosen,
+                            model,
+                            Some((prefix_hash, model_key, is_follow_up)),
+                        ));
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(DispatchError::Full);
+                    }
+                    if !wait_guard.active {
+                        inner.sessions.waiters += 1;
+                        wait_guard.active = true;
+                    }
+                }
+            }
+
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                return Err(DispatchError::Full);
+            }
+        }
+    }
+
+    fn filter_admitting_nodes(
+        &self,
+        inner: &mut ClusterInner,
+        eligible: &[String],
+        model: &str,
+        now: Instant,
+    ) -> Vec<String> {
+        let mut admitting = Vec::new();
+        for name in eligible {
+            let Some(node) = inner.nodes.get(name).cloned() else {
+                continue;
+            };
+            let total_leases = inner.serial.count(&node.base_url);
+            let gw_in_flight = node
+                .normalized_model_key(model)
+                .map_or(0, |key| inner.serial.model_in_flight(&node.base_url, &key));
+            if !node.allows_dispatch(total_leases)
+                || node.model_free_slots(model, gw_in_flight, total_leases) == 0
+            {
+                continue;
+            }
+            let session_model_key = node
+                .normalized_model_key(model)
+                .unwrap_or_else(|| model.to_ascii_lowercase());
+            if inner
+                .sessions
+                .can_admit_new_session(&node, &session_model_key, model, now)
+            {
+                admitting.push(name.clone());
+            }
+        }
+        admitting
+    }
+
+    fn pick_ordinary_node(
+        &self,
+        inner: &ClusterInner,
+        admitting: &[String],
+        strategy: &str,
+        model: &str,
+    ) -> Option<ClusterNode> {
+        if admitting.is_empty() {
+            return None;
+        }
+        let candidates: Vec<&ClusterNode> = admitting
+            .iter()
+            .filter_map(|name| inner.nodes.get(name))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        match strategy {
+            "priority" => candidates.first().cloned().cloned(),
+            "round_robin" => {
+                let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % candidates.len();
+                Some(candidates[idx].clone())
+            }
+            _ => {
+                let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % candidates.len();
+                let mut best: Option<(&ClusterNode, f64, usize)> = None;
+                for offset in 0..candidates.len() {
+                    let cand = candidates[(start + offset) % candidates.len()];
+                    let total_leases = inner.serial.count(&cand.base_url);
+                    let gw_in_flight = cand
+                        .normalized_model_key(model)
+                        .map_or(0, |key| inner.serial.model_in_flight(&cand.base_url, &key));
+                    let score = cand.model_load_score(model, gw_in_flight, total_leases);
+                    let free = cand.model_free_slots(model, gw_in_flight, total_leases);
+                    match best {
+                        None => best = Some((cand, score, free)),
+                        Some((_, b_score, b_free))
+                            if score < b_score || (score == b_score && free > b_free) =>
+                        {
+                            best = Some((cand, score, free));
+                        }
+                        _ => {}
+                    }
+                }
+                best.map(|(n, _, _)| n.clone())
+            }
+        }
+    }
+
+    fn commit_ordinary_lease(
+        &self,
+        inner: &mut ClusterInner,
+        node: ClusterNode,
+        model: &str,
+        session: Option<(u64, String, bool)>,
+    ) -> (ClusterNode, NodeLease) {
+        let model_key = node.normalized_model_key(model);
+        *inner
+            .serial
+            .ordinary
+            .entry(node.base_url.clone())
+            .or_default() += 1;
+        if let Some(ref key) = model_key {
+            *inner
+                .serial
+                .ordinary_models
+                .entry(node.base_url.clone())
+                .or_default()
+                .entry(key.clone())
+                .or_default() += 1;
+        }
+        inner.nodes.get_mut(&node.name).unwrap().acquire();
+        let (session_hash, session_model, is_follow_up) = match session {
+            Some((h, m, fu)) => (Some(h), Some(m), fu),
+            None => (None, None, false),
+        };
+        let lease = NodeLease {
+            cluster: self.clone(),
+            node_name: node.name.clone(),
+            url: node.base_url.clone(),
+            reservation: None,
+            serial_model: None,
+            ordinary_model: model_key,
+            hint: None,
+            session_hash,
+            session_model,
+            is_follow_up,
+            started_at: Instant::now(),
+        };
+        (node, lease)
     }
 
     async fn reserve_serial(
@@ -728,6 +1125,9 @@ impl ClusterState {
                         serial_model: Some(ticket.waiter.model.clone()),
                         ordinary_model: None,
                         hint,
+                        session_hash: None,
+                        session_model: None,
+                        is_follow_up: false,
                         started_at: Instant::now(),
                     };
                     self.changed.notify_waiters();
@@ -769,6 +1169,9 @@ pub(crate) struct NodeLease {
     pub(crate) serial_model: Option<String>,
     ordinary_model: Option<String>,
     hint: Option<u64>,
+    session_hash: Option<u64>,
+    session_model: Option<String>,
+    is_follow_up: bool,
     started_at: Instant,
 }
 
@@ -778,7 +1181,7 @@ impl NodeLease {
     }
 
     pub(crate) fn has_hint(&self) -> bool {
-        self.hint.is_some()
+        self.hint.is_some() || self.session_hash.is_some()
     }
 
     pub(crate) fn success(&mut self) {
@@ -790,6 +1193,30 @@ impl NodeLease {
                 }
                 hints.push_back((key, self.url.clone(), Instant::now()));
             }
+        }
+        if let (Some(hash), Some(ref model_key)) = (self.session_hash, &self.session_model) {
+            if let Ok(mut inner) = self.cluster.inner.write() {
+                inner.sessions.mark_session_success(
+                    &self.node_name,
+                    model_key,
+                    hash,
+                    Instant::now(),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn observe_prefix_usage(&self, prompt_tokens: u64, cached_tokens: u64) {
+        if !self.is_follow_up || prompt_tokens == 0 {
+            return;
+        }
+        if let Some(ref model_key) = self.session_model {
+            self.cluster.record_prefix_cache_usage(
+                &self.node_name,
+                model_key,
+                prompt_tokens,
+                cached_tokens,
+            );
         }
     }
 }
@@ -836,6 +1263,19 @@ impl Drop for NodeLease {
                 .find(|n| n.base_url == self.url && n.gateway_active != 0)
             {
                 node.release();
+            }
+            if let (Some(hash), Some(ref model_key)) = (self.session_hash, &self.session_model) {
+                let kv_pressure = inner
+                    .nodes
+                    .get(&self.node_name)
+                    .map_or(0.0, ClusterNode::kv_pressure);
+                inner.sessions.release_session(
+                    &self.node_name,
+                    model_key,
+                    hash,
+                    kv_pressure,
+                    Instant::now(),
+                );
             }
         }
     }
