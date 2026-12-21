@@ -117,3 +117,28 @@ def test_cli_fixture_mode_and_invalid_kv_exit_code(tmp_path: Path) -> None:
     fp.write_text(json.dumps(fixture), encoding="utf-8")
     assert harness.main(["--fixture", str(fp), "--cand-kv", "fp4"]) == 0
     assert harness.main(["--dry-run", "--cand-kv", "bad_mode"]) == 2
+
+
+def test_warmup_flag_behavior(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_query(url, model, messages, max_new, top_k, api_key, timeout_s):
+        calls.append(url)
+        return harness.TurnOutput(turn_index=0, tokens=("a", "b"), text="a b", latency_ms=10.0, step_logprobs=())
+
+    monkeypatch.setattr(harness, "query_openai_turn", fake_query)
+
+    out0 = tmp_path / "w0.json"
+    calls.clear()
+    rc0 = harness.main(["--ref-url", "http://ref", "--cand-url", "http://cand", "--trials", "2", "--turns", "1", "--warmup", "0", "--json-out", str(out0)])
+    assert rc0 == 0
+    assert len(calls) == 8
+    assert json.loads(out0.read_text())["warmup_trials"] == 0
+
+    out1 = tmp_path / "w1.json"
+    calls.clear()
+    rc1 = harness.main(["--ref-url", "http://ref", "--cand-url", "http://cand", "--trials", "2", "--turns", "1", "--warmup", "1", "--json-out", str(out1)])
+    assert rc1 == 0
+    assert len(calls) == 10
+    assert calls[:2] == ["http://ref", "http://cand"]
+    assert json.loads(out1.read_text())["warmup_trials"] == 1

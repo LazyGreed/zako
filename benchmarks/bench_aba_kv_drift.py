@@ -139,6 +139,7 @@ class BenchmarkReport:
     aod: AodSummary
     overall_passed: bool
     failures: tuple[str, ...]
+    warmup_trials: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -438,6 +439,7 @@ def build_report(
     ref_turns: Sequence[TurnOutput],
     cand_turns: Sequence[TurnOutput],
     gates: GateConfig,
+    warmup_trials: int = 0,
 ) -> BenchmarkReport:
     timing = evaluate_aba_timing(a1_ms, b_ms, a2_ms, drift_threshold=gates.drift_threshold)
     static_parity = evaluate_static_parity(ref_turns[0], cand_turns[0], gates)
@@ -461,6 +463,7 @@ def build_report(
         aod=aod,
         overall_passed=not failures,
         failures=tuple(failures),
+        warmup_trials=warmup_trials,
     )
 
 
@@ -645,6 +648,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ref-kv", type=str, default="fp8", help="Reference KV mode (fp8, bf16)")
     p.add_argument("--cand-kv", type=str, default="fp4", help="Candidate KV mode (fp4, turbo4, nvfp4)")
     p.add_argument("--trials", type=int, default=5, help="Timing trials per A1/B/A2 phase")
+    p.add_argument("--warmup", type=int, default=1, help="Untimed warmup requests sent to --ref-url and --cand-url before Phase A1 (0 disables)")
     p.add_argument("--turns", type=int, default=4, help="Multi-turn depth for AOD evaluation")
     p.add_argument("--max-new", type=int, default=32, help="Max new tokens per turn")
     p.add_argument("--top-k", type=int, default=5, help="Top-k logprobs per step")
@@ -671,6 +675,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         validate_kv_modes(args.ref_kv, args.cand_kv)
         if args.trials < 1 or args.turns < 1:
             raise ValueError("--trials and --turns must be >= 1")
+        if args.warmup < 0:
+            raise ValueError("--warmup must be >= 0")
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -710,6 +716,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     for _ in range(args.trials)
                 ]
 
+            # Untimed warmup to absorb cold CUDA graph capture / allocator growth
+            for _ in range(args.warmup):
+                query_openai_turn(args.ref_url, args.ref_model, probe_msgs, args.max_new, args.top_k, args.api_key, args.timeout_s)
+                query_openai_turn(args.cand_url, args.cand_model, probe_msgs, args.max_new, args.top_k, args.api_key, args.timeout_s)
+
             # Strict A -> B -> A ordering
             a1 = _time_phase(args.ref_url, args.ref_model)
             b = _time_phase(args.cand_url, args.cand_model)
@@ -741,6 +752,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ref_turns=ref_turns,
             cand_turns=cand_turns,
             gates=gates,
+            warmup_trials=args.warmup,
         )
     except (KeyError, ValueError, OSError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)

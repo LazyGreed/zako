@@ -451,6 +451,13 @@ pub struct ClusterStatus {
     pub nodes: Vec<ClusterNode>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WarmReconcileRecord {
+    pub last_action: String,
+    pub last_action_at: f64,
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, Default)]
 struct ClusterInner {
     nodes: BTreeMap<String, ClusterNode>,
@@ -458,6 +465,7 @@ struct ClusterInner {
     serial: serial::Dispatcher,
     sessions: session::SessionTracker,
     routing_groups: BTreeMap<String, RoutingGroupState>,
+    warm_reconcile: HashMap<(String, String), WarmReconcileRecord>,
 }
 
 impl ClusterInner {
@@ -500,6 +508,7 @@ impl ClusterState {
                 )),
                 sessions: session::SessionTracker::from_env(),
                 routing_groups: BTreeMap::new(),
+                warm_reconcile: HashMap::new(),
             })),
             rr_cursor: Arc::new(AtomicUsize::new(0)),
             serial_models: Arc::new(serial::parse_models(
@@ -1573,6 +1582,37 @@ pub fn decide_warm_reconcile_action(
 }
 
 impl ClusterState {
+    pub fn record_warm_reconcile(
+        &self,
+        node_name: &str,
+        model_id: &str,
+        action: &str,
+        at: f64,
+        error: Option<String>,
+    ) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.warm_reconcile.insert(
+            (node_name.to_string(), model_id.to_string()),
+            WarmReconcileRecord {
+                last_action: action.to_string(),
+                last_action_at: at,
+                last_error: error,
+            },
+        );
+    }
+
+    pub fn get_warm_reconcile(
+        &self,
+        node_name: &str,
+        model_id: &str,
+    ) -> Option<WarmReconcileRecord> {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner
+            .warm_reconcile
+            .get(&(node_name.to_string(), model_id.to_string()))
+            .cloned()
+    }
+
     /// Periodically reconciles `warm_schedules` in `AccessStore` against live worker models.
     pub fn spawn_warm_schedule_reconciler(
         &self,
@@ -1645,7 +1685,7 @@ impl ClusterState {
                     match tokio::time::timeout(timeout_dur, client.request(req)).await {
                         Ok(Ok(resp)) => {
                             let status = resp.status();
-                            if status.is_success() {
+                            let err_msg = if status.is_success() {
                                 if let Ok(Ok(col)) = tokio::time::timeout(
                                     Duration::from_secs(5),
                                     Limited::new(resp.into_body(), 4 * 1024 * 1024).collect(),
@@ -1662,19 +1702,43 @@ impl ClusterState {
                                         }
                                     }
                                 }
-                            }
+                                None
+                            } else {
+                                Some(format!("HTTP {}", status.as_u16()))
+                            };
+                            cluster.record_warm_reconcile(
+                                &dec.node_name,
+                                &dec.model_id,
+                                action_str,
+                                unix_now_f64(),
+                                err_msg,
+                            );
                             eprintln!(
                                 "[zako-fe] warm-reconciler: {} {}/{} -> {}",
                                 action_str, dec.node_name, dec.model_id, status.as_u16()
                             );
                         }
                         Ok(Err(e)) => {
+                            cluster.record_warm_reconcile(
+                                &dec.node_name,
+                                &dec.model_id,
+                                action_str,
+                                unix_now_f64(),
+                                Some(e.to_string()),
+                            );
                             eprintln!(
                                 "[zako-fe] warm-reconciler: {} {}/{} error: {e}",
                                 action_str, dec.node_name, dec.model_id
                             );
                         }
                         Err(_) => {
+                            cluster.record_warm_reconcile(
+                                &dec.node_name,
+                                &dec.model_id,
+                                action_str,
+                                unix_now_f64(),
+                                Some("timed out".to_string()),
+                            );
                             eprintln!(
                                 "[zako-fe] warm-reconciler: {} {}/{} timed out",
                                 action_str, dec.node_name, dec.model_id
@@ -1951,6 +2015,22 @@ mod tests {
         });
         let q = cluster.select_node(Some("qwen4-35b-a3b"), None, &[]).unwrap();
         assert_eq!(q.name, "worker-1");
+    }
+
+    #[test]
+    fn warm_reconcile_record_tracks_success_and_error() {
+        let cluster = ClusterState::new(&[], &[]);
+        assert!(cluster.get_warm_reconcile("dgx", "gemma-4-26b-a4b-it").is_none());
+        cluster.record_warm_reconcile("dgx", "gemma-4-26b-a4b-it", "warm", 100.0, None);
+        let r1 = cluster.get_warm_reconcile("dgx", "gemma-4-26b-a4b-it").unwrap();
+        assert_eq!(r1.last_action, "warm");
+        assert_eq!(r1.last_action_at, 100.0);
+        assert_eq!(r1.last_error, None);
+        cluster.record_warm_reconcile("dgx", "gemma-4-26b-a4b-it", "unload", 250.5, Some("HTTP 409".into()));
+        let r2 = cluster.get_warm_reconcile("dgx", "gemma-4-26b-a4b-it").unwrap();
+        assert_eq!(r2.last_action, "unload");
+        assert_eq!(r2.last_action_at, 250.5);
+        assert_eq!(r2.last_error.as_deref(), Some("HTTP 409"));
     }
 
     #[test]

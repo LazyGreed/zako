@@ -2167,6 +2167,9 @@ pub fn handle_admin_route_with_peer(
                     "local_day": ev.local_day,
                     "local_time": format!("{} {}", ev.local_day, ev.local_hhmm),
                     "node_online": node_online,
+                    "last_action": state.cluster.get_warm_reconcile(&s.node_name, &s.model_id).map(|r| r.last_action),
+                    "last_action_at": state.cluster.get_warm_reconcile(&s.node_name, &s.model_id).map(|r| r.last_action_at),
+                    "last_error": state.cluster.get_warm_reconcile(&s.node_name, &s.model_id).and_then(|r| r.last_error),
                 })
             })
             .collect();
