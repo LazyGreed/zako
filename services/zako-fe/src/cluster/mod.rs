@@ -466,6 +466,7 @@ struct ClusterInner {
     sessions: session::SessionTracker,
     routing_groups: BTreeMap<String, RoutingGroupState>,
     warm_reconcile: HashMap<(String, String), WarmReconcileRecord>,
+    warm_suppressed: HashSet<(String, String)>,
 }
 
 impl ClusterInner {
@@ -509,6 +510,7 @@ impl ClusterState {
                 sessions: session::SessionTracker::from_env(),
                 routing_groups: BTreeMap::new(),
                 warm_reconcile: HashMap::new(),
+                warm_suppressed: HashSet::new(),
             })),
             rr_cursor: Arc::new(AtomicUsize::new(0)),
             serial_models: Arc::new(serial::parse_models(
@@ -1581,7 +1583,81 @@ pub fn decide_warm_reconcile_action(
     }
 }
 
+/// Returns true if any model on `node` is currently transitioning (`loading`, `warming`, or `unloading`).
+pub fn node_has_transitioning_model(node: &ClusterNode) -> bool {
+    node.model_metadata.values().any(|meta| {
+        let state_str = meta
+            .get("state")
+            .or_else(|| meta.get("engine_state"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        matches!(state_str, "loading" | "warming" | "unloading")
+    })
+}
+
+/// Returns true if `node` appears to have enough remaining memory budget to warm `model_id`.
+/// Fails open (returns true) when budget/estimate metadata is absent.
+pub fn node_has_memory_for_warm(node: &ClusterNode, model_id: &str) -> bool {
+    let Some(budget) = node.max_memory_gib.filter(|&b| b > 0.0) else {
+        return true;
+    };
+    let target_est = node
+        .model_metadata
+        .get(model_id)
+        .and_then(|m| m.get("estimated_memory_gib"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    if target_est <= 0.0 {
+        return true;
+    }
+    let committed: f64 = node
+        .model_metadata
+        .iter()
+        .filter(|(id, _)| id.as_str() != model_id)
+        .filter_map(|(_, meta)| {
+            let state_str = meta
+                .get("state")
+                .or_else(|| meta.get("engine_state"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let loaded = meta
+                .get("engine_loaded")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| matches!(state_str, "ready" | "loaded" | "loading" | "warming"));
+            if loaded {
+                meta.get("estimated_memory_gib").and_then(Value::as_f64)
+            } else {
+                None
+            }
+        })
+        .sum();
+    (budget - committed) >= target_est
+}
+
 impl ClusterState {
+    /// Suppresses scheduled auto-warm for `(node_name, model_id)` after an explicit operator unload.
+    /// Cleared automatically when the operator manually warms the model or when the schedule exits its warm window.
+    pub fn suppress_warm_reconcile(&self, node_name: &str, model_id: &str) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner
+            .warm_suppressed
+            .insert((node_name.to_string(), model_id.to_string()));
+    }
+
+    pub fn clear_warm_suppression(&self, node_name: &str, model_id: &str) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner
+            .warm_suppressed
+            .remove(&(node_name.to_string(), model_id.to_string()));
+    }
+
+    pub fn is_warm_suppressed(&self, node_name: &str, model_id: &str) -> bool {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner
+            .warm_suppressed
+            .contains(&(node_name.to_string(), model_id.to_string()))
+    }
+
     pub fn record_warm_reconcile(
         &self,
         node_name: &str,
@@ -1657,12 +1733,26 @@ impl ClusterState {
                     if !node.healthy || node.draining {
                         continue;
                     }
+                    if !dec.is_warm {
+                        cluster.clear_warm_suppression(&dec.node_name, &dec.model_id);
+                    }
                     let Some(action) = decide_warm_reconcile_action(
                         &dec,
                         node.model_metadata.get(&dec.model_id),
                     ) else {
                         continue;
                     };
+                    if action == WarmReconcileAction::Warm {
+                        if cluster.is_warm_suppressed(&dec.node_name, &dec.model_id) {
+                            continue;
+                        }
+                        if node_has_transitioning_model(&node) {
+                            continue;
+                        }
+                        if !node_has_memory_for_warm(&node, &dec.model_id) {
+                            continue;
+                        }
+                    }
                     let Some(origin) = node.worker_origin() else {
                         continue;
                     };
@@ -2629,4 +2719,38 @@ mod tests {
         drop(l4);
     }
 
+
+    #[test]
+    fn warm_reconcile_suppression_and_node_guards() {
+        let cluster = ClusterState::new(&[], &[]);
+        assert!(!cluster.is_warm_suppressed("dgx", "gemma-4-26b-a4b-it"));
+        cluster.suppress_warm_reconcile("dgx", "gemma-4-26b-a4b-it");
+        assert!(cluster.is_warm_suppressed("dgx", "gemma-4-26b-a4b-it"));
+        cluster.clear_warm_suppression("dgx", "gemma-4-26b-a4b-it");
+        assert!(!cluster.is_warm_suppressed("dgx", "gemma-4-26b-a4b-it"));
+
+        let mut node = ClusterNode::from_url("dgx".into(), "http://127.0.0.1:8989".into(), "decode");
+        node.max_memory_gib = Some(105.0);
+        node.model_metadata.insert(
+            "gemma-4-26b-a4b-it".into(),
+            json!({"state": "unloaded", "engine_loaded": false, "estimated_memory_gib": 49.7}),
+        );
+        node.model_metadata.insert(
+            "muse-glimmer-1.5".into(),
+            json!({"state": "loading", "engine_loaded": false, "estimated_memory_gib": 47.45}),
+        );
+        assert!(node_has_transitioning_model(&node));
+        assert!(node_has_memory_for_warm(&node, "gemma-4-26b-a4b-it"));
+
+        node.model_metadata.insert(
+            "qwen4-35b-a3b".into(),
+            json!({"state": "ready", "engine_loaded": true, "estimated_memory_gib": 97.7}),
+        );
+        node.model_metadata.insert(
+            "muse-glimmer-1.5".into(),
+            json!({"state": "unloaded", "engine_loaded": false, "estimated_memory_gib": 47.45}),
+        );
+        assert!(!node_has_transitioning_model(&node));
+        assert!(!node_has_memory_for_warm(&node, "gemma-4-26b-a4b-it"));
+    }
 }

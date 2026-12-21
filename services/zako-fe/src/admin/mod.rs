@@ -903,7 +903,14 @@ pub async fn handle_model_control(
         Some(status)
     };
     let result = match tokio::time::timeout(std::time::Duration::from_secs(210), exchange).await {
-        Ok(Some(StatusCode::OK)) => ok_json(json!({"status": "ok"})),
+        Ok(Some(StatusCode::OK)) => {
+            if *action == "unload" {
+                state.cluster.suppress_warm_reconcile(&name, &id);
+            } else {
+                state.cluster.clear_warm_suppression(&name, &id);
+            }
+            ok_json(json!({"status": "ok"}))
+        }
         Ok(Some(StatusCode::NOT_FOUND)) => not_found("Worker model or control unavailable"),
         Ok(Some(StatusCode::CONFLICT)) => control_error(StatusCode::CONFLICT, "Model is pinned or busy"),
         Ok(Some(StatusCode::INSUFFICIENT_STORAGE)) => control_error(
