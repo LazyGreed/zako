@@ -722,9 +722,7 @@ int main(int argc, char** argv) {
                             if (!client.send_err(hdr.req_id, 5u, "grammar_vocab_load_failed")) running = false;
                             continue;
                         }
-                        const auto gmode = (areq.hdr.grammar_mode == 2)
-                            ? zako_grammar::GrammarMode::JSON_VALUE
-                            : zako_grammar::GrammarMode::JSON_OBJECT;
+                        const auto gmode = zako_grammar::grammar_mode_from_u8(areq.hdr.grammar_mode);
                         std::vector<std::string> schema_keys_vec;
                         if (!areq.schema_keys.empty()) {
                             size_t pos = 0;
@@ -904,9 +902,7 @@ int main(int argc, char** argv) {
                     if (!client.send_err(hdr.req_id, 5u, "grammar_vocab_load_failed")) break;
                     continue;
                 }
-                const auto gmode = (areq.hdr.grammar_mode == 2)
-                    ? zako_grammar::GrammarMode::JSON_VALUE
-                    : zako_grammar::GrammarMode::JSON_OBJECT;
+                const auto gmode = zako_grammar::grammar_mode_from_u8(areq.hdr.grammar_mode);
                 std::vector<std::string> schema_keys_vec;
                 if (!areq.schema_keys.empty()) {
                     size_t pos = 0;

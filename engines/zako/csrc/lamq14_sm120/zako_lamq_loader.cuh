@@ -298,8 +298,15 @@
         }
         double total_vram_mib = (double)prop.totalGlobalMem / (1024.0 * 1024.0);
         double max_allowed_target = std::min(12350.0, total_vram_mib * 0.76);
+        if (const char* env_vram = std::getenv("ZAKO_VRAM_CAP_MIB"); env_vram && env_vram[0] != '\0') {
+            double env_cap = std::atof(env_vram);
+            double hard_ceil = std::max(4096.0, total_vram_mib - 1536.0);
+            if (env_cap >= 4096.0) {
+                max_allowed_target = std::min(env_cap, hard_ceil);
+            }
+        }
         if (vram_target_mib <= 0.0 || vram_target_mib > max_allowed_target) {
-            fprintf(stderr, "[zako-lamq] Clamping vram_target_mib %.1f -> %.1f MiB (70%% NVML budget on %.0f MiB GPU)\n",
+            fprintf(stderr, "[zako-lamq] Clamping vram_target_mib %.1f -> %.1f MiB (cap on %.0f MiB GPU)\n",
                     vram_target_mib, max_allowed_target, total_vram_mib);
             vram_target_mib = max_allowed_target;
         }

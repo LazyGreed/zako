@@ -566,6 +566,10 @@ def query_openai_turn(
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+        if api_key.startswith("zako_wk_"):
+            headers["X-Zako-Worker-Secret"] = api_key
+    elif os.environ.get("ZAKO_WORKER_SECRET"):
+        headers["X-Zako-Worker-Secret"] = os.environ["ZAKO_WORKER_SECRET"]
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
