@@ -1,3 +1,4 @@
+#include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 // zako-glimmer: Native Blackwell sm_121a NVFP4 Inference Engine for Muse Glimmer 1.5 (30B)
@@ -264,9 +265,12 @@ public:
             while (got < to_read) {
                 ssize_t r = ::pread(fd, static_cast<uint8_t*>(h_stage) + got,
                                     to_read - got, static_cast<off_t>(data_start + copied + got));
+                if (r < 0 && errno == EINTR) {
+                    continue;
+                }
                 if (r <= 0) {
-                    std::fprintf(stderr, "[zako-glimmer] pread failed at offset %llu\n",
-                                 static_cast<unsigned long long>(data_start + copied + got));
+                    std::fprintf(stderr, "[zako-glimmer] pread failed at offset %llu (errno=%d)\n",
+                                 static_cast<unsigned long long>(data_start + copied + got), errno);
                     cudaFreeHost(h_stage);
                     std::exit(1);
                 }

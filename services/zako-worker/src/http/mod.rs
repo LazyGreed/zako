@@ -2133,7 +2133,7 @@ async fn handle_chat_completions(
                                 } else {
                                     None
                                 };
-                                if decoded.is_empty() {
+                                if decoded.is_empty() && chunk_logprobs.is_none() {
                                     continue;
                                 }
                                 let delta = parser.push(&decoded);

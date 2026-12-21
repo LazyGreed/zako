@@ -1274,7 +1274,7 @@ impl ClusterState {
             let mut fallback: Vec<&ClusterNode> = inner
                 .nodes
                 .values()
-                .filter(|n| n.consecutive_failures < 2 && !n.is_circuit_open(now_cb) && !n.base_url.is_empty() && n.role != "prefill")
+                .filter(|n| (n.consecutive_failures < 2 || n.circuit_open_until.is_some()) && !n.is_circuit_open(now_cb) && !n.base_url.is_empty() && n.role != "prefill")
                 .filter(|n| n.allows_dispatch(inner.serial.count(&n.base_url)))
                 .filter(|n| !exclude.iter().any(|e| e == &n.name))
                 .filter(|n| model_str.is_empty() || n.supports_model(model_str))

@@ -839,7 +839,6 @@ pub async fn handle_inference(
                         let now_err = unix_now_f64();
                         state.cluster.record_upstream_error(&node.name, last_err.clone(), now_err);
                         if attempt + 1 < max_attempts {
-                            state.cluster.record_probe_err(&node, last_err.clone(), now_err);
                             continue;
                         }
                     }
@@ -1031,9 +1030,6 @@ pub async fn handle_inference(
                 state
                     .cluster
                     .record_upstream_error(&node.name, e.to_string(), now_err);
-                state
-                    .cluster
-                    .record_probe_err(&node, e.to_string(), now_err);
                 last_err = format!("node {} failed: {e}", node.name);
             }
         }
@@ -1629,6 +1625,7 @@ impl<B: Body<Data = Bytes> + Unpin> Body for TranslatedSseBody<B> {
                     if let Some((interval, ref mut sleep)) = self.keepalive {
                         if sleep.as_mut().poll(cx).is_ready() {
                             sleep.as_mut().reset(tokio::time::Instant::now() + interval);
+                            let _ = sleep.as_mut().poll(cx);
                             return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(
                                 crate::sse::SSE_KEEPALIVE_FRAME,
                             )))));

@@ -906,7 +906,7 @@ pub async fn handle_model_control(
         Ok(Some(StatusCode::OK)) => {
             if *action == "unload" {
                 state.cluster.suppress_warm_reconcile(&name, &id);
-            } else {
+            } else if matches!(*action, "warm" | "load") {
                 state.cluster.clear_warm_suppression(&name, &id);
             }
             ok_json(json!({"status": "ok"}))

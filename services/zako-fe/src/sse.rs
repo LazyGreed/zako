@@ -22,6 +22,20 @@ pub struct SsePassThroughBody {
     ttft_recorded: bool,
     duration_recorded: bool,
     keepalive: Option<(Duration, Pin<Box<tokio::time::Sleep>>)>,
+    /// Tracks consecutive trailing newlines (`\r` ignored) across forwarded chunks.
+    /// Starts at 2 (clean SSE event boundary); keep-alives are emitted only when >= 2.
+    trailing_newlines: u8,
+}
+
+fn advance_sse_boundary(mut trailing_newlines: u8, bytes: &[u8]) -> u8 {
+    for &b in bytes {
+        match b {
+            b'\n' => trailing_newlines = trailing_newlines.saturating_add(1).min(2),
+            b'\r' => {}
+            _ => trailing_newlines = 0,
+        }
+    }
+    trailing_newlines
 }
 
 impl SsePassThroughBody {
@@ -33,6 +47,7 @@ impl SsePassThroughBody {
             ttft_recorded: false,
             duration_recorded: false,
             keepalive: None,
+            trailing_newlines: 2,
         }
     }
 
@@ -82,6 +97,7 @@ impl Body for SsePassThroughBody {
                             m.observe_upstream_ttft(started.elapsed());
                         }
                     }
+                    self.trailing_newlines = advance_sse_boundary(self.trailing_newlines, data);
                     self.lease.record_chunk(data.len());
                 }
                 if let Some((interval, ref mut sleep)) = self.keepalive {
@@ -97,9 +113,12 @@ impl Body for SsePassThroughBody {
                 if let Some((interval, ref mut sleep)) = self.keepalive {
                     if sleep.as_mut().poll(cx).is_ready() {
                         sleep.as_mut().reset(tokio::time::Instant::now() + interval);
-                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(
-                            SSE_KEEPALIVE_FRAME,
-                        )))));
+                        let _ = sleep.as_mut().poll(cx);
+                        if self.trailing_newlines >= 2 {
+                            return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(
+                                SSE_KEEPALIVE_FRAME,
+                            )))));
+                        }
                     }
                 }
                 Poll::Pending
@@ -113,5 +132,23 @@ impl Body for SsePassThroughBody {
 
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_boundary_blocks_mid_frame_and_allows_event_boundary() {
+        let mut st = 2u8;
+        st = advance_sse_boundary(st, b"data: {\"delta\": ");
+        assert!(st < 2, "mid-JSON chunk must not be treated as event boundary");
+        st = advance_sse_boundary(st, b"\"hi\"}\n");
+        assert!(st < 2, "single newline is not a complete SSE event boundary");
+        st = advance_sse_boundary(st, b"\n");
+        assert_eq!(st, 2, "blank line completes SSE event boundary");
+        st = advance_sse_boundary(st, b"data: ok\r\n\r\n");
+        assert_eq!(st, 2, "CRLFCRLF completes SSE event boundary");
     }
 }

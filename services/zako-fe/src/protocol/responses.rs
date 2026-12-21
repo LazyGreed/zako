@@ -453,6 +453,7 @@ struct PendingToolCall {
     call_id: String,
     name: String,
     arguments: String,
+    output_index: Option<usize>,
 }
 
 /// Stateful translator from OpenAI chat SSE chunks to OpenAI Responses SSE events.
@@ -467,6 +468,9 @@ pub struct ResponsesStreamTranslator {
     finished: bool,
     reasoning_parts: String,
     text_parts: String,
+    next_output_index: usize,
+    reasoning_output_index: Option<usize>,
+    msg_output_index: Option<usize>,
     tool_calls: BTreeMap<usize, PendingToolCall>,
     input_tokens: i64,
     output_tokens: i64,
@@ -489,6 +493,9 @@ impl ResponsesStreamTranslator {
             finished: false,
             reasoning_parts: String::new(),
             text_parts: String::new(),
+            next_output_index: 0,
+            reasoning_output_index: None,
+            msg_output_index: None,
             tool_calls: BTreeMap::new(),
             input_tokens: 0,
             output_tokens: 0,
@@ -609,13 +616,18 @@ impl ResponsesStreamTranslator {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
+            let out_idx = *self.reasoning_output_index.get_or_insert_with(|| {
+                let idx = self.next_output_index;
+                self.next_output_index += 1;
+                idx
+            });
             self.reasoning_parts.push_str(reasoning);
             events.push(SseEvent::named(
                 "response.reasoning_summary_text.delta",
                 json!({
                     "type": "response.reasoning_summary_text.delta",
                     "item_id": self.reasoning_item_id,
-                    "output_index": 0,
+                    "output_index": out_idx,
                     "summary_index": 0,
                     "delta": reasoning
                 }),
@@ -627,8 +639,12 @@ impl ResponsesStreamTranslator {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
+            let msg_output_index = *self.msg_output_index.get_or_insert_with(|| {
+                let idx = self.next_output_index;
+                self.next_output_index += 1;
+                idx
+            });
             self.text_parts.push_str(text);
-            let msg_output_index = usize::from(!self.reasoning_parts.is_empty());
             events.push(SseEvent::named(
                 "response.output_text.delta",
                 json!({
@@ -657,6 +673,7 @@ impl ResponsesStreamTranslator {
                         .unwrap_or_else(|| new_id("call")),
                     name: String::new(),
                     arguments: String::new(),
+                    output_index: None,
                 });
                 if let Some(cid) = tc_obj
                     .get("id")
@@ -679,9 +696,11 @@ impl ResponsesStreamTranslator {
                         .filter(|s| !s.is_empty())
                     {
                         entry.arguments.push_str(args);
-                        let output_index = idx
-                            + usize::from(!self.reasoning_parts.is_empty())
-                            + usize::from(!self.text_parts.is_empty());
+                        let output_index = *entry.output_index.get_or_insert_with(|| {
+                            let assigned = self.next_output_index;
+                            self.next_output_index += 1;
+                            assigned
+                        });
                         events.push(SseEvent::named(
                             "response.function_call_arguments.delta",
                             json!({
@@ -707,65 +726,91 @@ impl ResponsesStreamTranslator {
         let mut events = Vec::new();
         self.ensure_started(&mut events, None);
 
-        let mut output: Vec<Value> = Vec::new();
+        let mut indexed_output: Vec<(usize, Value)> = Vec::new();
 
         if !self.reasoning_parts.is_empty() {
+            let r_idx = *self.reasoning_output_index.get_or_insert_with(|| {
+                let idx = self.next_output_index;
+                self.next_output_index += 1;
+                idx
+            });
             events.push(SseEvent::named(
                 "response.reasoning_summary_text.done",
                 json!({
                     "type": "response.reasoning_summary_text.done",
                     "item_id": self.reasoning_item_id,
-                    "output_index": 0,
+                    "output_index": r_idx,
                     "summary_index": 0,
                     "text": self.reasoning_parts
                 }),
             ));
-            output.push(json!({
-                "id": self.reasoning_item_id,
-                "type": "reasoning",
-                "status": "completed",
-                "summary": [{
-                    "type": "summary_text",
-                    "text": self.reasoning_parts
-                }]
-            }));
+            indexed_output.push((
+                r_idx,
+                json!({
+                    "id": self.reasoning_item_id,
+                    "type": "reasoning",
+                    "status": "completed",
+                    "summary": [{
+                        "type": "summary_text",
+                        "text": self.reasoning_parts
+                    }]
+                }),
+            ));
         }
 
         if !self.text_parts.is_empty() || self.tool_calls.is_empty() {
-            let msg_output_index = output.len();
+            let m_idx = *self.msg_output_index.get_or_insert_with(|| {
+                let idx = self.next_output_index;
+                self.next_output_index += 1;
+                idx
+            });
             events.push(SseEvent::named(
                 "response.output_text.done",
                 json!({
                     "type": "response.output_text.done",
                     "item_id": self.msg_item_id,
-                    "output_index": msg_output_index,
+                    "output_index": m_idx,
                     "content_index": 0,
                     "text": self.text_parts
                 }),
             ));
-            output.push(json!({
-                "id": self.msg_item_id,
-                "type": "message",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{
-                    "type": "output_text",
-                    "text": self.text_parts,
-                    "annotations": []
-                }]
-            }));
+            indexed_output.push((
+                m_idx,
+                json!({
+                    "id": self.msg_item_id,
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": self.text_parts,
+                        "annotations": []
+                    }]
+                }),
+            ));
         }
 
-        for entry in self.tool_calls.values() {
-            output.push(json!({
-                "id": entry.id,
-                "type": "function_call",
-                "status": "completed",
-                "call_id": entry.call_id,
-                "name": entry.name,
-                "arguments": entry.arguments
-            }));
+        for entry in self.tool_calls.values_mut() {
+            let tc_idx = *entry.output_index.get_or_insert_with(|| {
+                let idx = self.next_output_index;
+                self.next_output_index += 1;
+                idx
+            });
+            indexed_output.push((
+                tc_idx,
+                json!({
+                    "id": entry.id,
+                    "type": "function_call",
+                    "status": "completed",
+                    "call_id": entry.call_id,
+                    "name": entry.name,
+                    "arguments": entry.arguments
+                }),
+            ));
         }
+
+        indexed_output.sort_by_key(|(idx, _)| *idx);
+        let output: Vec<Value> = indexed_output.into_iter().map(|(_, v)| v).collect();
 
         let total_tokens = if self.total_tokens > 0 {
             self.total_tokens
@@ -978,5 +1023,26 @@ mod tests {
         assert_eq!(completed.data["response"]["output"][1]["type"], "message");
         assert_eq!(completed.data["response"]["usage"]["input_tokens_details"]["cached_tokens"], 32);
         assert_eq!(completed.data["response"]["usage"]["output_tokens_details"]["reasoning_tokens"], 6);
+    }
+
+    #[test]
+    fn responses_stream_preserves_stable_output_index_when_text_precedes_reasoning() {
+        let mut tr = ResponsesStreamTranslator::new(Some("qwen4-35b-a3b".into()), None);
+        let ev1 = tr.feed_chunk(&json!({
+            "id": "chatcmpl-order",
+            "choices": [{"delta": {"content": "hello"}}]
+        }));
+        let ev2 = tr.feed_chunk(&json!({
+            "id": "chatcmpl-order",
+            "choices": [{"delta": {"reasoning_content": "late thought"}}]
+        }));
+        assert!(ev1.iter().any(|e| e.event.as_deref() == Some("response.output_text.delta") && e.data["output_index"] == 0));
+        assert!(ev2.iter().any(|e| e.event.as_deref() == Some("response.reasoning_summary_text.delta") && e.data["output_index"] == 1));
+        let done = tr.finish();
+        assert!(done.iter().any(|e| e.event.as_deref() == Some("response.output_text.done") && e.data["output_index"] == 0));
+        assert!(done.iter().any(|e| e.event.as_deref() == Some("response.reasoning_summary_text.done") && e.data["output_index"] == 1));
+        let completed = done.iter().find(|e| e.event.as_deref() == Some("response.completed")).unwrap();
+        assert_eq!(completed.data["response"]["output"][0]["type"], "message");
+        assert_eq!(completed.data["response"]["output"][1]["type"], "reasoning");
     }
 }
