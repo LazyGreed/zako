@@ -1,4 +1,5 @@
 #pragma once
+#include "../include/zako_ipc_uds.hpp"
 
 #include "zako_gemma4_types.cuh"
 
