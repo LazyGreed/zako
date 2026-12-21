@@ -1500,6 +1500,174 @@ fn is_hhmm_in_window(now: &str, start: &str, end: &str) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmReconcileAction {
+    Warm,
+    Unload,
+}
+
+impl WarmReconcileAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Warm => "warm",
+            Self::Unload => "unload",
+        }
+    }
+}
+
+/// Pure decision function for one `(node, model)` warm schedule row given its latest metadata.
+pub fn decide_warm_reconcile_action(
+    dec: &WarmScheduleDecision,
+    model_meta: Option<&Value>,
+) -> Option<WarmReconcileAction> {
+    let meta = model_meta?;
+    let state_str = meta
+        .get("state")
+        .or_else(|| meta.get("engine_state"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_transitioning = matches!(state_str, "loading" | "warming" | "unloading");
+    let active = meta
+        .get("active_requests")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if is_transitioning || active > 0 {
+        return None;
+    }
+    let is_loaded = meta
+        .get("engine_loaded")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| matches!(state_str, "ready" | "loaded"));
+    let is_pinned = meta.get("pin").and_then(Value::as_bool).unwrap_or(false);
+
+    if dec.is_warm {
+        if !is_loaded {
+            Some(WarmReconcileAction::Warm)
+        } else {
+            None
+        }
+    } else if dec.unload_on_cold && is_loaded && !is_pinned {
+        Some(WarmReconcileAction::Unload)
+    } else {
+        None
+    }
+}
+
+impl ClusterState {
+    /// Periodically reconciles `warm_schedules` in `AccessStore` against live worker models.
+    pub fn spawn_warm_schedule_reconciler(
+        &self,
+        store: Arc<crate::storage::AccessStore>,
+        client: Client<HttpConnector, Full<Bytes>>,
+        interval: Duration,
+        worker_secret: Option<String>,
+    ) -> tokio::task::JoinHandle<()> {
+        let cluster = self.clone();
+        tokio::spawn(async move {
+            let Some(secret) = worker_secret.filter(|s| !s.trim().is_empty()) else {
+                return;
+            };
+            let mut ticker = tokio::time::interval(interval.max(Duration::from_secs(10)));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate tick so initial health probes populate node model_metadata first.
+            ticker.tick().await;
+            let mut cooldowns: std::collections::HashMap<(String, String), f64> =
+                std::collections::HashMap::new();
+            const COOLDOWN_SECS: f64 = 120.0;
+
+            loop {
+                ticker.tick().await;
+                let Ok(schedules) = store.list_warm_schedules() else {
+                    continue;
+                };
+                if schedules.is_empty() {
+                    continue;
+                }
+                let now = unix_now_f64();
+                let decisions = evaluate_warm_schedules(&schedules, now as i64);
+                for dec in decisions {
+                    let key = (dec.node_name.clone(), dec.model_id.clone());
+                    if let Some(&last_ts) = cooldowns.get(&key) {
+                        if now - last_ts < COOLDOWN_SECS {
+                            continue;
+                        }
+                    }
+                    let Some(node) = cluster.get_node(&dec.node_name) else {
+                        continue;
+                    };
+                    if !node.healthy || node.draining {
+                        continue;
+                    }
+                    let Some(action) = decide_warm_reconcile_action(
+                        &dec,
+                        node.model_metadata.get(&dec.model_id),
+                    ) else {
+                        continue;
+                    };
+                    let Some(origin) = node.worker_origin() else {
+                        continue;
+                    };
+                    cooldowns.insert(key, now);
+                    let action_str = action.as_str();
+                    let Ok(req) = hyper::Request::post(format!(
+                        "{origin}/internal/models/{action_str}"
+                    ))
+                    .header("x-zako-worker-secret", secret.as_str())
+                    .header(hyper::header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(
+                        serde_json::json!({ "model_id": dec.model_id }).to_string(),
+                    ))) else {
+                        continue;
+                    };
+                    let timeout_dur = match action {
+                        WarmReconcileAction::Warm => Duration::from_secs(180),
+                        WarmReconcileAction::Unload => Duration::from_secs(30),
+                    };
+                    match tokio::time::timeout(timeout_dur, client.request(req)).await {
+                        Ok(Ok(resp)) => {
+                            let status = resp.status();
+                            if status.is_success() {
+                                if let Ok(Ok(col)) = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    Limited::new(resp.into_body(), 4 * 1024 * 1024).collect(),
+                                )
+                                .await
+                                {
+                                    if let Ok(body) =
+                                        serde_json::from_slice::<Value>(&col.to_bytes())
+                                    {
+                                        if let Some(models) =
+                                            body.get("data").and_then(Value::as_array)
+                                        {
+                                            cluster.refresh_control_models(&node, models);
+                                        }
+                                    }
+                                }
+                            }
+                            eprintln!(
+                                "[zako-fe] warm-reconciler: {} {}/{} -> {}",
+                                action_str, dec.node_name, dec.model_id, status.as_u16()
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            eprintln!(
+                                "[zako-fe] warm-reconciler: {} {}/{} error: {e}",
+                                action_str, dec.node_name, dec.model_id
+                            );
+                        }
+                        Err(_) => {
+                            eprintln!(
+                                "[zako-fe] warm-reconciler: {} {}/{} timed out",
+                                action_str, dec.node_name, dec.model_id
+                            );
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
 pub fn unix_now_f64() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1764,6 +1932,38 @@ mod tests {
         });
         let q = cluster.select_node(Some("qwen4-35b-a3b"), None, &[]).unwrap();
         assert_eq!(q.name, "worker-1");
+    }
+
+    #[test]
+    fn warm_reconcile_decision_matrix() {
+        let warm_dec = WarmScheduleDecision {
+            node_name: "dgx".into(),
+            model_id: "gemma-4-26b-a4b-it".into(),
+            is_warm: true,
+            cold_idle_timeout_sec: 0,
+            unload_on_cold: true,
+            local_day: "mon".into(),
+            local_hhmm: "09:00".into(),
+        };
+        let cold_dec = WarmScheduleDecision {
+            is_warm: false,
+            ..warm_dec.clone()
+        };
+        let unloaded = serde_json::json!({"state": "unloaded", "engine_loaded": false, "active_requests": 0, "pin": false});
+        let ready = serde_json::json!({"state": "ready", "engine_loaded": true, "active_requests": 0, "pin": false});
+        let loading = serde_json::json!({"state": "loading", "engine_loaded": false, "active_requests": 0, "pin": false});
+        let busy = serde_json::json!({"state": "ready", "engine_loaded": true, "active_requests": 2, "pin": false});
+        let pinned = serde_json::json!({"state": "ready", "engine_loaded": true, "active_requests": 0, "pin": true});
+
+        assert_eq!(decide_warm_reconcile_action(&warm_dec, Some(&unloaded)), Some(WarmReconcileAction::Warm));
+        assert_eq!(decide_warm_reconcile_action(&warm_dec, Some(&ready)), None);
+        assert_eq!(decide_warm_reconcile_action(&warm_dec, Some(&loading)), None);
+        assert_eq!(decide_warm_reconcile_action(&cold_dec, Some(&ready)), Some(WarmReconcileAction::Unload));
+        assert_eq!(decide_warm_reconcile_action(&cold_dec, Some(&busy)), None);
+        assert_eq!(decide_warm_reconcile_action(&cold_dec, Some(&pinned)), None);
+        let cold_no_unload = WarmScheduleDecision { unload_on_cold: false, ..cold_dec };
+        assert_eq!(decide_warm_reconcile_action(&cold_no_unload, Some(&ready)), None);
+        assert_eq!(decide_warm_reconcile_action(&warm_dec, None), None);
     }
 
     #[test]

@@ -42,6 +42,25 @@ async fn main() {
         None
     };
 
+    let reconcile_interval_secs: u64 = std::env::var("ZAKO_WARM_RECONCILE_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(60);
+    let reconcile_handle = if let Some(store) = &state.store {
+        if reconcile_interval_secs > 0 {
+            Some(state.cluster.spawn_warm_schedule_reconciler(
+                Arc::clone(store),
+                state.client.clone(),
+                Duration::from_secs(reconcile_interval_secs),
+                cfg.worker_secret.clone(),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let (addr, server_handle) = match spawn_server_with_shutdown(Arc::clone(&state), shutdown_tx.subscribe()).await {
         Ok(x) => x,
         Err(e) => {
@@ -73,6 +92,9 @@ async fn main() {
     let _ = shutdown_tx.send(true);
     let _ = server_handle.await;
     if let Some(h) = probe_handle {
+        h.abort();
+    }
+    if let Some(h) = reconcile_handle {
         h.abort();
     }
     if let Some(h) = flush_handle {
