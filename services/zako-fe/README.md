@@ -20,6 +20,7 @@ CLI flags override environment variables.
 | `--workers URL1,URL2` | `ZAKO_FE_WORKERS` | `http://127.0.0.1:8001` | Comma-separated upstream worker URLs (`deploy/zako-fe.service` sets `http://127.0.0.1:8989`). |
 | `--prefill-workers URL1,...` | `ZAKO_FE_PREFILL_WORKERS` | *(empty)* | Optional comma-separated prefill worker URLs for PD disaggregation. |
 | `--pd-threshold-tokens N` | `ZAKO_FE_PD_THRESHOLD_TOKENS` | `8192` | Estimated prompt token threshold to tag `x-zako-pd-route: prefill-disagg` (`deploy/zako-fe.service` defaults to `ZAKO_FE_PD_THRESHOLD_TOKENS=16384`). |
+| `--max-body-bytes N` | `ZAKO_FE_MAX_BODY_BYTES` | `67108864` (`64 MiB`) | Maximum HTTP request body size in bytes (bounds `1 MiB..=512 MiB`, `1048576..=536870912`). |
 | `--api-key KEY` | `ZAKO_FE_API_KEY` | *(none)* | Optional edge Bearer token check in proxy mode. Leave unset when using `--access-db` RBAC. |
 | `--access-db PATH` | `ZAKO_ACCESS_DB` | *(none)* | SQLite WAL path for centralized RBAC, API keys, and usage accounting (enables gateway mode). |
 | `--session-secret SEC` | `ZAKO_SESSION_SECRET` | *(none)* | HMAC secret for signed browser session cookies in gateway mode. |
@@ -30,6 +31,11 @@ CLI flags override environment variables.
 | `--trust-proxy` | `ZAKO_FE_TRUST_PROXY` | `false` | Trust reverse-proxy forwarding headers (also accepts `ZAKO_TRUST_PROXY`). Enable when running behind Tailscale Serve/Funnel or another trusted proxy. |
 | `--drain-timeout-secs N` | `ZAKO_FE_DRAIN_TIMEOUT_SECS` | `120` | Graceful shutdown drain timeout in seconds (alias `--drain-timeout`, also accepts `ZAKO_DRAIN_TIMEOUT_SECS`). |
 | `--upstream-timeout-secs N` | `ZAKO_FE_UPSTREAM_TIMEOUT_SECS` | `120` | Per-request upstream worker timeout in seconds (must be `> 0`). |
+| `--session-ttl-secs N` | `ZAKO_FE_SESSION_TTL_SECS` | `300` | Multi-turn prefix-session idle TTL in seconds (must be `> 0`). |
+| `--max-active-sessions N` | `ZAKO_FE_MAX_ACTIVE_SESSIONS` | `0` (auto) | Max concurrent keyed sessions per node and model (`0` auto-derives `max_slots` for that model). |
+| `--session-queue-timeout-ms N` | `ZAKO_FE_SESSION_QUEUE_TIMEOUT_MS` | `2000` | Max milliseconds a new session waits for a session slot before admission backpressure rejects it. |
+| `--prefix-hit-rate-min RATIO` | `ZAKO_FE_PREFIX_HIT_RATE_MIN` | `0.30` | Rolling follow-up prefix-cache hit-ratio floor (`0.0..=1.0`); falling below pauses new session admission (collapse guard). |
+| *(env only)* | `ZAKO_FE_PREFIX_HIT_MIN_SAMPLES` | `4` | Minimum rolling follow-up samples before the prefix hit-rate collapse guard can pause new session admission (must be `> 0`). |
 
 ## Routes
 
@@ -37,7 +43,7 @@ CLI flags override environment variables.
 - `GET /ready` — Readiness probe (`200` when not draining and `>= 1` healthy worker, else `503`).
 - `GET /health`, `GET /v1/health` — Gateway cluster health snapshot (unauthenticated callers receive a redacted summary when auth is configured).
 - `GET /healthz` — JSON status, `pd_threshold_tokens`, and per-worker pool snapshots (when auth is configured, unauthenticated callers receive only `{status, draining, healthy_nodes, total_nodes}`; pass `X-Zako-Worker-Secret` or valid credentials for full details).
-- `GET /metrics` — Prometheus text metrics (`zako_fe_cluster_*`, `zako_fe_node_*`, `zako_fe_worker_in_flight`, `zako_fe_worker_requests_total`, `zako_fe_sse_chunks_total`, `zako_fe_bytes_streamed_total`, plus upstream latency histograms `zako_fe_upstream_request_duration_seconds` and `zako_fe_upstream_ttft_seconds`). Returns `401` when auth is configured unless authorized with `X-Zako-Worker-Secret` or valid credentials.
+- `GET /metrics` — Prometheus text metrics (`zako_fe_cluster_*`, `zako_fe_node_*`, `zako_fe_active_sessions`, `zako_fe_session_gate_paused`, `zako_fe_prefix_hit_ratio`, `zako_fe_worker_in_flight`, `zako_fe_worker_requests_total`, `zako_fe_sse_chunks_total`, `zako_fe_bytes_streamed_total`, plus upstream latency histograms `zako_fe_upstream_request_duration_seconds` and `zako_fe_upstream_ttft_seconds`). Returns `401` when auth is configured unless authorized with `X-Zako-Worker-Secret` or valid credentials.
 - `GET /v1/models` — Lists available models (account-filtered in gateway mode, proxied in proxy mode).
 - `POST /v1/chat/completions`, `POST /v1/completions` — Proxied with zero-copy SSE pass-through and `x-zako-worker` / `x-zako-pd-route` response headers.
 - `POST /v1/messages`, `POST /v1/responses`, `POST /v1beta/models/*` — Anthropic Messages, OpenAI Responses, and Gemini compatibility endpoints (SSE streaming supported).

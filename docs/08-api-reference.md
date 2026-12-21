@@ -22,7 +22,7 @@
 | `GET` | `/live` | Liveness probe (`200 {"status":"alive"}`) |
 | `GET` | `/ready` | Readiness probe (`200` when not draining and `>= 1` healthy worker, else `503`) |
 | `GET` | `/health`, `/v1/health`, `/healthz` | Cluster health & worker residency (redacted summary when unauthenticated and auth is configured) |
-| `GET` | `/metrics` | Prometheus metrics: gateway exports cluster/node gauges, proxy counters, and upstream latency histograms (`zako_fe_*`, including `zako_fe_upstream_request_duration_seconds` and `zako_fe_upstream_ttft_seconds`); worker exports `zako_worker_*` plus OTel GenAI latency histograms (`gen_ai_server_time_to_first_token_seconds`, `gen_ai_server_time_per_output_token_seconds`, `gen_ai_server_request_duration_seconds`) |
+| `GET` | `/metrics` | Prometheus metrics: gateway exports cluster/node gauges, session/prefix-cache gauges (`zako_fe_active_sessions`, `zako_fe_session_gate_paused`, `zako_fe_prefix_hit_ratio`), proxy counters, and upstream latency histograms (`zako_fe_*`, including `zako_fe_upstream_request_duration_seconds` and `zako_fe_upstream_ttft_seconds`); worker exports `zako_worker_*` plus OTel GenAI latency histograms (`gen_ai_server_time_to_first_token_seconds`, `gen_ai_server_time_per_output_token_seconds`, `gen_ai_server_request_duration_seconds`) |
 
 ## `POST /v1/chat/completions`
 
@@ -49,7 +49,7 @@
   - `{"type": "json_object"}` — activates native JSON grammar constraint in `zako-worker`.
   - `{"type": "json_schema", "json_schema": {"name": "...", "schema": {...}}}` — passes schema keys to constrained decoding.
 - **`tools` / `tool_choice`**: OpenAI function-calling schema supported across Qwen 4 and Gemma 4 templates. Caveat: `tool_choice: "required"` and named-function objects currently enforce selection via a system prompt instruction only (no constrained decoding/grammar guarantee), and malformed object `tool_choice` values (e.g. missing `function.name`) return `400 Bad Request`.
-- **Multimodal (`gemma-4-*`)**: Accepts OpenAI `image_url` (`data:image/...;base64,...`) content parts routed to the native vision tower.
+- **Multimodal (`qwen4-*`, `gemma-4-*`)**: Accepts OpenAI `image_url` (`data:image/...;base64,...`) content parts routed to the native vision tower. Request body ceiling defaults to `64 MiB` (`ZAKO_FE_MAX_BODY_BYTES` on `zako-fe` and `ZAKO_MAX_BODY_BYTES` on `zako-worker`, CLI `--max-body-bytes`, bounds `1 MiB..=512 MiB`).
 
 ## `GET /health`
 
