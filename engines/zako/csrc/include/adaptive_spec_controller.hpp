@@ -29,8 +29,235 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 namespace zako {
+
+// Lightweight dynamic DFlash-2 batch-size cutoff + rolling low-acceptance auto-bypass
+// with periodic probe recovery.
+//
+// Designed for zero overhead on the hot B=1..max_batch decode path:
+//   - should_spec(B) is two branch-predicted checks when not bypassed.
+//   - If active_slots > max_batch (when max_batch > 0), immediately returns false
+//     so the caller falls back cleanly to batched AR decode.
+//   - Tracks a fixed-size ring buffer of rolling mean accepted *draft* tokens
+//     (total_accepted - 1). Once the window fills, if rolling mean < min_mean_accepted_draft,
+//     enters AR bypass and probes every probe_interval AR steps for regime recovery.
+struct DynamicSpecCutoffConfig {
+    int   max_batch               = 8;     // ZAKO_SPEC_MAX_BATCH (0 = unlimited/always-on)
+    float min_mean_accepted_draft = 0.50f; // ZAKO_SPEC_MIN_ACCEPT (0.0 = disable low-accept bypass)
+    int   accept_window           = 8;     // ZAKO_SPEC_ACCEPT_WINDOW (clamped to [1, 32])
+    int   probe_interval          = 16;    // ZAKO_SPEC_PROBE_INTERVAL (AR steps between recovery probes)
+
+    static DynamicSpecCutoffConfig from_env() {
+        DynamicSpecCutoffConfig cfg;
+        if (const char* e = std::getenv("ZAKO_SPEC_MAX_BATCH"); e && e[0] != '\0') {
+            char* end = nullptr;
+            long v = std::strtol(e, &end, 10);
+            if (end != e && v >= 0 && v <= 4096) {
+                cfg.max_batch = static_cast<int>(v);
+            }
+        }
+        if (const char* e = std::getenv("ZAKO_SPEC_MIN_ACCEPT"); e && e[0] != '\0') {
+            char* end = nullptr;
+            float v = std::strtof(e, &end);
+            if (end != e && std::isfinite(v) && v >= 0.0f && v <= 16.0f) {
+                cfg.min_mean_accepted_draft = v;
+            }
+        }
+        if (const char* e = std::getenv("ZAKO_SPEC_ACCEPT_WINDOW"); e && e[0] != '\0') {
+            char* end = nullptr;
+            long v = std::strtol(e, &end, 10);
+            if (end != e && v >= 1 && v <= 32) {
+                cfg.accept_window = static_cast<int>(v);
+            }
+        }
+        if (const char* e = std::getenv("ZAKO_SPEC_PROBE_INTERVAL"); e && e[0] != '\0') {
+            char* end = nullptr;
+            long v = std::strtol(e, &end, 10);
+            if (end != e && v >= 0 && v <= 4096) {
+                cfg.probe_interval = static_cast<int>(v);
+            }
+        }
+        return cfg;
+    }
+};
+
+struct DynamicSpecCutoffStats {
+    uint64_t spec_steps         = 0;
+    uint64_t ar_steps           = 0;
+    uint64_t batch_cutoff_steps = 0;
+    uint64_t bypass_triggers    = 0;
+    uint64_t probe_steps        = 0;
+    uint64_t probe_recoveries   = 0;
+    float    rolling_mean_draft = 0.0f;
+    bool     bypassed           = false;
+};
+
+class DynamicSpecCutoff {
+public:
+    static constexpr int kMaxWindow = 32;
+
+    explicit DynamicSpecCutoff(const DynamicSpecCutoffConfig& cfg = DynamicSpecCutoffConfig{})
+        : cfg_(cfg) {
+        reset();
+    }
+
+    void reset() {
+        cfg_.max_batch = std::max(0, cfg_.max_batch);
+        cfg_.accept_window = std::clamp(cfg_.accept_window, 1, kMaxWindow);
+        cfg_.probe_interval = std::max(0, cfg_.probe_interval);
+        if (!std::isfinite(cfg_.min_mean_accepted_draft) || cfg_.min_mean_accepted_draft < 0.0f) {
+            cfg_.min_mean_accepted_draft = 0.0f;
+        }
+        for (int i = 0; i < kMaxWindow; ++i) ring_[i] = 0.0f;
+        window_head_        = 0;
+        window_count_       = 0;
+        window_sum_         = 0.0f;
+        bypassed_           = false;
+        bypass_batch_size_  = 0;
+        ar_bypass_streak_   = 0;
+        spec_steps_         = 0;
+        ar_steps_           = 0;
+        batch_cutoff_steps_ = 0;
+        bypass_triggers_    = 0;
+        probe_steps_        = 0;
+        probe_recoveries_   = 0;
+    }
+
+    bool allows_batch(int active_slots) const {
+        const int b = (active_slots < 1) ? 1 : active_slots;
+        return (cfg_.max_batch == 0) || (b <= cfg_.max_batch);
+    }
+
+    // Fast-path decision: returns true if this step should run DFlash-2 speculative decode,
+    // false if it should bypass and run batched AR decode instead.
+    bool should_spec(int active_slots) const {
+        const int b = (active_slots < 1) ? 1 : active_slots;
+        if (cfg_.max_batch > 0 && b > cfg_.max_batch) return false;
+        if (!bypassed_) return true;
+        // Dropping from a bypassed multi-slot batch to single-slot B == 1 immediately restores spec.
+        if (b == 1 && bypass_batch_size_ > 1) return true;
+        return (cfg_.probe_interval > 0 && ar_bypass_streak_ >= cfg_.probe_interval);
+    }
+
+    // Observe a completed speculative step with mean accepted *draft* tokens (total_accepted - 1).
+    void observe_spec(int active_slots, float mean_accepted_draft) {
+        const int b = (active_slots < 1) ? 1 : active_slots;
+        const float acc = (std::isfinite(mean_accepted_draft) && mean_accepted_draft > 0.0f)
+            ? mean_accepted_draft : 0.0f;
+        spec_steps_++;
+
+        // Clear stale multi-slot bypass when returning to single-slot decode.
+        if (bypassed_ && b == 1 && bypass_batch_size_ > 1) {
+            clear_bypass_with_seed(acc);
+            return;
+        }
+
+        if (bypassed_) {
+            // This step was a periodic recovery probe.
+            probe_steps_++;
+            ar_bypass_streak_ = 0;
+            if (cfg_.min_mean_accepted_draft <= 0.0f || acc >= cfg_.min_mean_accepted_draft) {
+                probe_recoveries_++;
+                clear_bypass_with_seed(acc);
+            }
+            return;
+        }
+
+        push_sample(acc);
+        if (cfg_.min_mean_accepted_draft > 0.0f && window_count_ >= cfg_.accept_window) {
+            const float mean = window_sum_ / static_cast<float>(window_count_);
+            if (mean < cfg_.min_mean_accepted_draft) {
+                bypassed_ = true;
+                bypass_batch_size_ = b;
+                ar_bypass_streak_ = 0;
+                bypass_triggers_++;
+            }
+        }
+    }
+
+    // Observe a completed AR (non-speculative) step.
+    void observe_ar(int active_slots) {
+        const int b = (active_slots < 1) ? 1 : active_slots;
+        ar_steps_++;
+        if (cfg_.max_batch > 0 && b > cfg_.max_batch) {
+            batch_cutoff_steps_++;
+            return;
+        }
+        if (bypassed_) {
+            if (b == 1 && bypass_batch_size_ > 1) {
+                // Multi-slot bypass must not hold back single-slot decode.
+                bypassed_ = false;
+                bypass_batch_size_ = 0;
+                ar_bypass_streak_ = 0;
+                window_head_ = 0;
+                window_count_ = 0;
+                window_sum_ = 0.0f;
+            } else {
+                ar_bypass_streak_++;
+            }
+        }
+    }
+
+    DynamicSpecCutoffStats stats() const {
+        DynamicSpecCutoffStats s;
+        s.spec_steps         = spec_steps_;
+        s.ar_steps           = ar_steps_;
+        s.batch_cutoff_steps = batch_cutoff_steps_;
+        s.bypass_triggers    = bypass_triggers_;
+        s.probe_steps        = probe_steps_;
+        s.probe_recoveries   = probe_recoveries_;
+        s.rolling_mean_draft = (window_count_ > 0)
+            ? (window_sum_ / static_cast<float>(window_count_)) : 0.0f;
+        s.bypassed           = bypassed_;
+        return s;
+    }
+
+    const DynamicSpecCutoffConfig& config() const { return cfg_; }
+
+private:
+    void push_sample(float acc) {
+        const int win = cfg_.accept_window;
+        if (window_count_ < win) {
+            ring_[window_head_] = acc;
+            window_sum_ += acc;
+            window_count_++;
+            window_head_ = (window_head_ + 1) % win;
+        } else {
+            window_sum_ -= ring_[window_head_];
+            ring_[window_head_] = acc;
+            window_sum_ += acc;
+            if (window_sum_ < 0.0f) window_sum_ = 0.0f;
+            window_head_ = (window_head_ + 1) % win;
+        }
+    }
+
+    void clear_bypass_with_seed(float acc) {
+        bypassed_ = false;
+        bypass_batch_size_ = 0;
+        ar_bypass_streak_ = 0;
+        ring_[0] = acc;
+        window_sum_ = acc;
+        window_count_ = 1;
+        window_head_ = (cfg_.accept_window > 1) ? 1 : 0;
+    }
+
+    DynamicSpecCutoffConfig cfg_;
+    float    ring_[kMaxWindow]  = {};
+    int      window_head_       = 0;
+    int      window_count_      = 0;
+    float    window_sum_        = 0.0f;
+    bool     bypassed_          = false;
+    int      bypass_batch_size_ = 0;
+    int      ar_bypass_streak_  = 0;
+    uint64_t spec_steps_        = 0;
+    uint64_t ar_steps_          = 0;
+    uint64_t batch_cutoff_steps_= 0;
+    uint64_t bypass_triggers_   = 0;
+    uint64_t probe_steps_       = 0;
+    uint64_t probe_recoveries_  = 0;
+};
 
 struct AdaptiveSpecConfig {
     int   max_verify_T          = 8;     // Maximum verify tokens M = k + 1 (clamped to [2, 8])

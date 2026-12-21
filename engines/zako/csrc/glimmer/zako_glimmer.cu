@@ -4,6 +4,7 @@
 
 #include "glimmer_kernels.cuh"
 #include "glimmer_dflash2.cuh"
+#include "../include/adaptive_spec_controller.hpp"
 #include "glimmer_vision.cuh"
 #include "../gemma4/gemma4_format.hpp"
 #include "../include/zako_ipc_uds.hpp"
@@ -207,6 +208,7 @@ public:
 
     BlackwellFp4Lt       fp4_lt;
     DFlash2Assistant     assistant;
+    zako::DynamicSpecCutoff spec_cutoff{zako::DynamicSpecCutoffConfig::from_env()};
     GlimmerVisionEncoder vision;
     float*               d_vis_embeds     = nullptr;
     int                  vis_embeds_cap   = 0;
@@ -1232,6 +1234,20 @@ public:
         std::vector<std::pair<float, int32_t>> top_probs;
 
         while (static_cast<int>(out_tokens) < sp.max_new && pos + B <= max_seq) {
+            if (!spec_cutoff.should_spec(1)) {
+                forward_batch(&tok, 1, pos, 1, true);
+                assistant.materialize_context(1, pos, stream);
+                pos++;
+                cached_tokens_hist.push_back(tok);
+                spec_cutoff.observe_ar(1);
+
+                tok = sample_from_row(0, sp, rng, counts);
+                if (!emit_tok(tok)) return;
+                out_tokens++;
+                counts[tok]++;
+                if (is_stop_token(tok, sp.stop_ids) || think_guard.observe_and_detect(tok)) return;
+                continue;
+            }
             // 1. Propose 15 draft tokens conditioned on anchor `tok` at `pos`
             assistant.propose_block(
                 tok, pos, block_ids,
@@ -1320,6 +1336,7 @@ public:
 
             out_dflash_steps++;
             out_dflash_accepted += accepted_draft;
+            spec_cutoff.observe_spec(1, static_cast<float>(accepted_draft));
 
             // Commit the `committed` verified target positions into assistant context KV cache & prefix history
             for (int c = 0; c < committed; ++c) cached_tokens_hist.push_back(block_ids[c]);
@@ -1444,8 +1461,9 @@ public:
             std::fprintf(stderr, "[zako-glimmer] Failed to listen UDS: %s\n", sock_path.c_str());
             return 1;
         }
-        std::fprintf(stderr, "[zako-glimmer] ZKIP v1 mux UDS listening: %s (max_slots=%d, max_ctx=%d, dflash2=%s)\n",
-                     sock_path.c_str(), max_slots, max_seq, assistant.loaded ? "ON" : "OFF");
+        std::fprintf(stderr, "[zako-glimmer] ZKIP v1 mux UDS listening: %s (max_slots=%d, max_ctx=%d, dflash2=%s, spec_max_batch=%d, spec_min_accept=%.2f)\n",
+                     sock_path.c_str(), max_slots, max_seq, assistant.loaded ? "ON" : "OFF",
+                     spec_cutoff.config().max_batch, spec_cutoff.config().min_mean_accepted_draft);
         std::fflush(stderr);
 
         zako_ipc::ZkipUdsClient client;
@@ -1682,7 +1700,7 @@ public:
                     }
                 }
 
-                bool single_dflash = active.empty() && !more_pending && assistant.loaded;
+                bool single_dflash = active.empty() && !more_pending && assistant.loaded && spec_cutoff.should_spec(1);
                 auto t_pf0 = std::chrono::steady_clock::now();
                 int cached = prefill_slot_with_prefix(sid, prompt, as.prefix_hit_ns, single_dflash, req_vis_ptr, req_vis_tokens);
                 GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1724,8 +1742,9 @@ public:
                 has_pending = !pending_adds.empty();
             }
 
-            // Re-prime DFlash-2 when concurrency drops back to 1
+            // Re-prime DFlash-2 when concurrency drops back to 1 and dynamic cutoff allows spec decode
             if (active.size() == 1 && !has_pending && assistant.loaded && !active[0].dflash_primed &&
+                spec_cutoff.should_spec(1) &&
                 active[0].pos + 1 < max_seq &&
                 static_cast<int>(active[0].completion_tokens) < active[0].sp.max_new)
             {
@@ -1753,6 +1772,7 @@ public:
             }
 
             if (active.size() == 1 && !has_pending && assistant.loaded && active[0].dflash_primed &&
+                spec_cutoff.should_spec(1) &&
                 active[0].pos + DFlash2Assistant::kBlockSize <= max_seq &&
                 static_cast<int>(active[0].completion_tokens) < active[0].sp.max_new)
             {
@@ -1856,6 +1876,7 @@ public:
 
                 for (int c = 0; c < committed; ++c) slot_cached_tokens[as.slot_id].push_back(block_ids[c]);
                 assistant.materialize_context(committed, as.pos, stream);
+                spec_cutoff.observe_spec(1, static_cast<float>(accepted_draft));
                 as.pos += committed;
                 as.last_tok = next_anchor;
                 if (cancel_req || done_req) {
@@ -1874,6 +1895,9 @@ public:
                     active[b].dflash_primed = false;
                 }
                 forward_batched_decode(b_slots.data(), b_toks.data(), b_pos.data(), B);
+                if (assistant.loaded) {
+                    spec_cutoff.observe_ar(B);
+                }
 
                 std::vector<ActiveSlot> next_active;
                 next_active.reserve(B);
