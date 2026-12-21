@@ -23,6 +23,8 @@ pub const GRAMMAR_MODE_JSON_VALUE: u8 = 2;
 pub const GRAMMAR_MODE_TOOL_CALL_GEMMA4: u8 = 3;
 pub const GRAMMAR_MODE_TOOL_CALL_QWEN: u8 = 4;
 pub const FLAG_IN_THINK: u32 = 1 << 3;
+pub const FLAG_LOGPROBS: u32 = 1 << 4;
+pub const MAX_TOP_LOGPROBS: u8 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
@@ -234,6 +236,17 @@ const _: () = assert!(std::mem::size_of::<AddHeader>() == ADD_HEADER_LEN);
 
 impl AddHeader {
     #[inline]
+    pub const fn top_logprobs(&self) -> u8 {
+        let v = (self._pad0 & 0xFF) as u8;
+        if v > MAX_TOP_LOGPROBS { MAX_TOP_LOGPROBS } else { v }
+    }
+
+    #[inline]
+    pub fn set_top_logprobs(&mut self, n: u8) {
+        let clamped = n.min(MAX_TOP_LOGPROBS);
+        self._pad0 = (self._pad0 & !0xFF) | (clamped as u32);
+    }
+    #[inline]
     pub fn to_bytes(&self) -> [u8; ADD_HEADER_LEN] {
         let mut out = [0u8; ADD_HEADER_LEN];
         out[0..4].copy_from_slice(&self.max_new.to_le_bytes());
@@ -245,7 +258,7 @@ impl AddHeader {
         out[24..28].copy_from_slice(&self.presence_penalty.to_bits().to_le_bytes());
         out[28..32].copy_from_slice(&self.frequency_penalty.to_bits().to_le_bytes());
         out[32..36].copy_from_slice(&self.repetition_penalty.to_bits().to_le_bytes());
-        out[36..40].copy_from_slice(&0u32.to_le_bytes());
+        out[36..40].copy_from_slice(&self._pad0.to_le_bytes());
         out[40..48].copy_from_slice(&self.seed.to_le_bytes());
         out[48..52].copy_from_slice(&self.think_budget.to_le_bytes());
         out[52..54].copy_from_slice(&self.n_stops.to_le_bytes());

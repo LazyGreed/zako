@@ -14,7 +14,7 @@ pub use gpu_profile::{
     RTX_5070_TI_COMPUTE_CAPABILITY,
 };
 pub use types::{
-    verify_worker_secret, AudioTranscriptionResponse, ChatChoice, ChatChunkChoice,
+    verify_worker_secret, AudioTranscriptionResponse, ChatChoice, ChoiceLogprobs, TokenLogprobItem, TopLogprobItem, ChatChunkChoice,
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatDelta, ChatMessage,
     CompletionChoice, CompletionChunk, CompletionChunkChoice, CompletionRequest,
     CompletionResponse, CompletionTimings, ErrorBody,

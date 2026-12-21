@@ -834,6 +834,7 @@ mod tests {
             prompt_ids: vec![1],
             vis_shm: String::new(),
             schema_keys: String::new(),
+            top_logprobs: 0,
         }
     }
 

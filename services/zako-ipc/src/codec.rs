@@ -1,6 +1,7 @@
 use bytes::{BufMut, BytesMut};
 
 use crate::frame::{
+    FLAG_LOGPROBS, MAX_TOP_LOGPROBS,
     AddHeader, Opcode, ZkipError, ZkipHeader, ADD_HEADER_LEN, DONE_PAYLOAD_LEN, DONE_PAYLOAD_LEN_EXT,
     KV_DELTA_HEADER_LEN, READY_PAYLOAD_LEN, ZKIP_HEADER_LEN, ZKIP_MAX_PAYLOAD,
 };
@@ -24,6 +25,7 @@ pub struct AddRequest {
     pub prompt_ids: Vec<u32>,
     pub vis_shm: String,
     pub schema_keys: String,
+    pub top_logprobs: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +55,12 @@ pub struct KvDelta {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct TokenLogprob {
+    pub logprob: f32,
+    pub top: Vec<(u32, f32)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ZkipMessage {
     // Worker -> Engine
     Add(AddRequest),
@@ -64,6 +72,7 @@ pub enum ZkipMessage {
     // Engine -> Worker
     Ready(ReadyInfo),
     Tok(Vec<u32>),
+    TokLogprobs { tokens: Vec<u32>, logprobs: Vec<TokenLogprob> },
     Done(DoneStats),
     Err { code: u16, message: String },
     Pong(Vec<u8>),
@@ -83,7 +92,7 @@ impl ZkipMessage {
             Self::Park => Opcode::Park,
             Self::Resume => Opcode::Resume,
             Self::Ready(_) => Opcode::Ready,
-            Self::Tok(_) => Opcode::Tok,
+            Self::Tok(_) | Self::TokLogprobs { .. } => Opcode::Tok,
             Self::Done(_) => Opcode::Done,
             Self::Err { .. } => Opcode::Err,
             Self::Pong(_) => Opcode::Pong,
@@ -131,6 +140,11 @@ pub enum ZkipPayloadRef<'a> {
     Tok {
         count: u16,
         tokens_le: &'a [u8],
+    },
+    TokLogprobs {
+        count: u16,
+        tokens_le: &'a [u8],
+        logprobs_le: &'a [u8],
     },
     Done(DoneStats),
     Err {
@@ -224,7 +238,7 @@ pub fn encode_payload(
                 presence_penalty: req.presence_penalty,
                 frequency_penalty: req.frequency_penalty,
                 repetition_penalty: req.repetition_penalty,
-                _pad0: 0,
+                _pad0: (req.top_logprobs.min(MAX_TOP_LOGPROBS)) as u32,
                 seed: req.seed,
                 think_budget: req.think_budget,
                 n_stops,
@@ -267,6 +281,33 @@ pub fn encode_payload(
             dst.put_u16_le(count);
             dst.put_u16_le(0);
             write_u32_slice_le(dst, tokens);
+        }
+        ZkipMessage::TokLogprobs { tokens, logprobs } => {
+            if tokens.len() != logprobs.len() {
+                return Err(ZkipError::LengthOverflow);
+            }
+            let count = u16::try_from(tokens.len()).map_err(|_| ZkipError::LengthOverflow)?;
+            let mut total_len = 4usize + tokens.len() * 4;
+            for lp in logprobs {
+                let nt = lp.top.len().min(MAX_TOP_LOGPROBS as usize);
+                total_len = total_len.checked_add(5 + nt * 8).ok_or(ZkipError::LengthOverflow)?;
+            }
+            if total_len > ZKIP_MAX_PAYLOAD as usize {
+                return Err(ZkipError::PayloadTooLarge(total_len as u32));
+            }
+            dst.reserve(total_len);
+            dst.put_u16_le(count);
+            dst.put_u16_le(0);
+            write_u32_slice_le(dst, tokens);
+            for lp in logprobs {
+                let nt = lp.top.len().min(MAX_TOP_LOGPROBS as usize);
+                dst.put_f32_le(lp.logprob);
+                dst.put_u8(nt as u8);
+                for &(tid, tlp) in &lp.top[..nt] {
+                    dst.put_u32_le(tid);
+                    dst.put_f32_le(tlp);
+                }
+            }
         }
         ZkipMessage::Done(stats) => {
             let ext = stats.think_loop_cuts > 0;
@@ -333,7 +374,12 @@ pub fn encode_frame(frame: &ZkipFrame, dst: &mut BytesMut) -> Result<(), ZkipErr
     dst.clear();
     dst.resize(ZKIP_HEADER_LEN, 0);
     let mut payload_buf = dst.split_off(ZKIP_HEADER_LEN);
-    let hdr = encode_payload(frame.req_id, frame.flags, &frame.message, &mut payload_buf)?;
+    let flags = if matches!(frame.message, ZkipMessage::TokLogprobs { .. }) {
+        frame.flags | FLAG_LOGPROBS
+    } else {
+        frame.flags
+    };
+    let hdr = encode_payload(frame.req_id, flags, &frame.message, &mut payload_buf)?;
     dst[..ZKIP_HEADER_LEN].copy_from_slice(&hdr.to_bytes());
     dst.unsplit(payload_buf);
     Ok(())
@@ -461,23 +507,31 @@ pub fn decode_payload_ref<'a>(
                 });
             }
             let count = u16::from_le_bytes([payload[0], payload[1]]);
-            let total = 4 + (count as usize) * 4;
-            if payload.len() < total {
+            let tok_end = 4 + (count as usize) * 4;
+            if payload.len() < tok_end {
                 return Err(ZkipError::TruncatedPayload {
-                    expected: total,
+                    expected: tok_end,
                     actual: payload.len(),
                 });
             }
-            if payload.len() > total {
-                return Err(ZkipError::TrailingBytes {
-                    expected: total,
-                    actual: payload.len(),
-                });
+            if (header.flags & FLAG_LOGPROBS) != 0 {
+                Ok(ZkipPayloadRef::TokLogprobs {
+                    count,
+                    tokens_le: &payload[4..tok_end],
+                    logprobs_le: &payload[tok_end..],
+                })
+            } else {
+                if payload.len() > tok_end {
+                    return Err(ZkipError::TrailingBytes {
+                        expected: tok_end,
+                        actual: payload.len(),
+                    });
+                }
+                Ok(ZkipPayloadRef::Tok {
+                    count,
+                    tokens_le: &payload[4..tok_end],
+                })
             }
-            Ok(ZkipPayloadRef::Tok {
-                count,
-                tokens_le: &payload[4..total],
-            })
         }
         Opcode::Done => {
             if payload.len() != DONE_PAYLOAD_LEN && payload.len() != DONE_PAYLOAD_LEN_EXT {
@@ -589,6 +643,7 @@ pub fn decode_frame(header: &ZkipHeader, payload: &[u8]) -> Result<ZkipFrame, Zk
             prompt_ids: read_u32_vec_le(prompt_le, h.n_prompt as usize),
             vis_shm: vis_shm.to_owned(),
             schema_keys: schema_keys.to_owned(),
+            top_logprobs: h.top_logprobs(),
         }),
         ZkipPayloadRef::Cancel => ZkipMessage::Cancel,
         ZkipPayloadRef::Ping(b) => ZkipMessage::Ping(b.to_vec()),
@@ -598,6 +653,48 @@ pub fn decode_frame(header: &ZkipHeader, payload: &[u8]) -> Result<ZkipFrame, Zk
         ZkipPayloadRef::Ready(info) => ZkipMessage::Ready(info),
         ZkipPayloadRef::Tok { count, tokens_le } => {
             ZkipMessage::Tok(read_u32_vec_le(tokens_le, count as usize))
+        }
+        ZkipPayloadRef::TokLogprobs {
+            count,
+            tokens_le,
+            logprobs_le,
+        } => {
+            let tokens = read_u32_vec_le(tokens_le, count as usize);
+            let mut logprobs = Vec::with_capacity(count as usize);
+            let mut off = 0usize;
+            for _ in 0..count {
+                if off + 5 > logprobs_le.len() {
+                    return Err(ZkipError::TruncatedPayload {
+                        expected: off + 5,
+                        actual: logprobs_le.len(),
+                    });
+                }
+                let logprob = f32::from_le_bytes(logprobs_le[off..off + 4].try_into().unwrap());
+                let n_top = logprobs_le[off + 4] as usize;
+                off += 5;
+                let need = n_top * 8;
+                if off + need > logprobs_le.len() {
+                    return Err(ZkipError::TruncatedPayload {
+                        expected: off + need,
+                        actual: logprobs_le.len(),
+                    });
+                }
+                let mut top = Vec::with_capacity(n_top);
+                for _ in 0..n_top {
+                    let tid = u32::from_le_bytes(logprobs_le[off..off + 4].try_into().unwrap());
+                    let tlp = f32::from_le_bytes(logprobs_le[off + 4..off + 8].try_into().unwrap());
+                    off += 8;
+                    top.push((tid, tlp));
+                }
+                logprobs.push(TokenLogprob { logprob, top });
+            }
+            if off != logprobs_le.len() {
+                return Err(ZkipError::TrailingBytes {
+                    expected: off,
+                    actual: logprobs_le.len(),
+                });
+            }
+            ZkipMessage::TokLogprobs { tokens, logprobs }
         }
         ZkipPayloadRef::Done(stats) => ZkipMessage::Done(stats),
         ZkipPayloadRef::Err { code, message } => ZkipMessage::Err {
@@ -626,4 +723,38 @@ pub fn decode_frame(header: &ZkipHeader, payload: &[u8]) -> Result<ZkipFrame, Zk
         flags: header.flags,
         message,
     })
+
+}
+
+#[cfg(test)]
+mod logprob_tests {
+    use super::*;
+
+    #[test]
+    fn tok_logprobs_roundtrip_and_zero_overhead_legacy() {
+        let mut buf = BytesMut::new();
+        // Legacy Tok: FLAG_LOGPROBS unset, exact 4 + count * 4 bytes
+        let leg = ZkipFrame::new(7, 0, ZkipMessage::Tok(vec![10, 20, 30]));
+        encode_frame(&leg, &mut buf).unwrap();
+        assert_eq!(buf.len(), ZKIP_HEADER_LEN + 4 + 3 * 4);
+        let hdr = ZkipHeader::from_bytes(buf[..ZKIP_HEADER_LEN].try_into().unwrap()).unwrap();
+        assert_eq!(hdr.flags & FLAG_LOGPROBS, 0);
+        let dec = decode_frame(&hdr, &buf[ZKIP_HEADER_LEN..]).unwrap();
+        assert_eq!(dec.message, ZkipMessage::Tok(vec![10, 20, 30]));
+
+        // TokLogprobs: FLAG_LOGPROBS auto-set on encode, exact round-trip
+        let lp_msg = ZkipMessage::TokLogprobs {
+            tokens: vec![42, 99],
+            logprobs: vec![
+                TokenLogprob { logprob: -0.125, top: vec![(42, -0.125), (7, -2.5)] },
+                TokenLogprob { logprob: -0.5, top: vec![(99, -0.5)] },
+            ],
+        };
+        let frame = ZkipFrame::new(8, 0, lp_msg.clone());
+        encode_frame(&frame, &mut buf).unwrap();
+        let hdr2 = ZkipHeader::from_bytes(buf[..ZKIP_HEADER_LEN].try_into().unwrap()).unwrap();
+        assert_ne!(hdr2.flags & FLAG_LOGPROBS, 0);
+        let dec2 = decode_frame(&hdr2, &buf[ZKIP_HEADER_LEN..]).unwrap();
+        assert_eq!(dec2.message, lp_msg);
+    }
 }

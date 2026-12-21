@@ -1350,6 +1350,7 @@ fn stream_request() -> zako_ipc::AddRequest {
         prompt_ids: vec![1],
         vis_shm: String::new(),
         schema_keys: String::new(),
+            top_logprobs: 0,
     }
 }
 

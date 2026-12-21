@@ -3,10 +3,12 @@ pub mod frame;
 pub mod transport;
 
 pub use codec::{
+    TokenLogprob,
     decode_frame, decode_payload_ref, encode_frame, encode_payload, AddRequest, DoneStats, KvDelta,
     ReadyInfo, ZkipFrame, ZkipMessage, ZkipPayloadRef,
 };
 pub use frame::{
+    FLAG_LOGPROBS, MAX_TOP_LOGPROBS,
     AddHeader, Opcode, ZkipError, ZkipHeader, ADD_HEADER_LEN, DONE_PAYLOAD_LEN, FLAG_CANCELLED,
     FLAG_HAS_GRAMMAR, GRAMMAR_MODE_JSON_OBJECT, GRAMMAR_MODE_JSON_VALUE, GRAMMAR_MODE_NONE,
     GRAMMAR_MODE_TOOL_CALL_GEMMA4, GRAMMAR_MODE_TOOL_CALL_QWEN, FLAG_HAS_VIS_SHM, FLAG_IN_THINK, KV_DELTA_HEADER_LEN, READY_PAYLOAD_LEN,
@@ -45,6 +47,7 @@ mod tests {
             prompt_ids,
             vis_shm: "/zako_vis_shm_0_42".to_owned(),
             schema_keys: "answer,confidence,citations".to_owned(),
+            top_logprobs: 0,
         }
     }
 

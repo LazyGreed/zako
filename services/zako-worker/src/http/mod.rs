@@ -28,7 +28,7 @@ use zako_mm::{
 };
 
 use crate::domain::{
-    verify_worker_secret, AudioTranscriptionResponse, ChatChoice, ChatChunkChoice,
+    verify_worker_secret, AudioTranscriptionResponse, ChatChoice, ChoiceLogprobs, TokenLogprobItem, TopLogprobItem, ChatChunkChoice,
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatDelta, ChatMessage,
     CompletionChoice, CompletionChunk, CompletionChunkChoice, CompletionRequest,
     CompletionResponse, CompletionTimings, HealthResponse, ModelPoolEntry, ModelsListResponse,
@@ -1008,8 +1008,9 @@ fn flush_utf8_tokens(
 async fn collect_non_streaming_events(
     rx: &mut mpsc::Receiver<EngineEvent>,
     request_started: Instant,
-) -> WorkerResult<(Vec<u32>, Option<DoneStats>, Option<f64>, u32)> {
+) -> WorkerResult<(Vec<u32>, Vec<zako_ipc::TokenLogprob>, Option<DoneStats>, Option<f64>, u32)> {
     let mut all_tokens = Vec::new();
+    let mut all_logprobs: Vec<zako_ipc::TokenLogprob> = Vec::new();
     let mut done_stats: Option<DoneStats> = None;
     let mut first_token_ms: Option<f64> = None;
     let mut done_comp = 0u32;
@@ -1017,11 +1018,14 @@ async fn collect_non_streaming_events(
 
     while let Some(ev) = rx.recv().await {
         match ev {
-            EngineEvent::Tokens { tokens, .. } => {
+            EngineEvent::Tokens { tokens, logprobs, .. } => {
                 if !tokens.is_empty() && first_token_ms.is_none() {
                     first_token_ms = Some(request_started.elapsed().as_secs_f64() * 1000.0);
                 }
                 all_tokens.extend(tokens);
+                if let Some(lps) = logprobs {
+                    all_logprobs.extend(lps);
+                }
             }
             EngineEvent::Done(stats) => {
                 done_comp = stats.completion_tokens;
@@ -1041,7 +1045,7 @@ async fn collect_non_streaming_events(
         ));
     }
 
-    Ok((all_tokens, done_stats, first_token_ms, done_comp))
+    Ok((all_tokens, all_logprobs, done_stats, first_token_ms, done_comp))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1852,13 +1856,32 @@ async fn handle_chat_completions(
         prompt_ids,
         vis_shm: vis_shm_name,
         schema_keys,
+        top_logprobs: req.top_logprobs.unwrap_or(0).min(zako_ipc::MAX_TOP_LOGPROBS),
     };
 
-    let extra_flags = if starts_in_think {
+    let want_logprobs = req.logprobs.unwrap_or(false);
+    if let Some(n_top) = req.top_logprobs {
+        if n_top > zako_ipc::MAX_TOP_LOGPROBS {
+            return Err(WorkerError::BadRequest(format!(
+                "top_logprobs must be between 0 and {}, got {n_top}",
+                zako_ipc::MAX_TOP_LOGPROBS
+            )));
+        }
+        if !want_logprobs {
+            return Err(WorkerError::BadRequest(
+                "top_logprobs requires logprobs=true".to_string(),
+            ));
+        }
+    }
+
+    let mut extra_flags = if starts_in_think {
         zako_ipc::FLAG_IN_THINK
     } else {
         0
     };
+    if want_logprobs {
+        extra_flags |= zako_ipc::FLAG_LOGPROBS;
+    }
     let mut shm_guards: Vec<Box<dyn std::any::Any + Send + Sync>> = Vec::new();
     if let Some(v) = mm.vis_handle.take() {
         shm_guards.push(Box::new(v));
@@ -2282,7 +2305,7 @@ async fn handle_chat_completions(
 
     let _vis_guard = mm.vis_handle;
     let _aud_guard = mm.aud_handle;
-    let (all_tokens, done_stats, first_token_ms, done_comp) =
+    let (all_tokens, all_logprobs, done_stats, first_token_ms, done_comp) =
         match collect_non_streaming_events(&mut rx, request_started).await {
             Ok(res) => res,
             Err(e) => {
@@ -2341,6 +2364,33 @@ async fn handle_chat_completions(
         model: canonical,
         choices: vec![ChatChoice {
             index: 0,
+            logprobs: if want_logprobs && !all_logprobs.is_empty() && all_logprobs.len() == all_tokens.len() {
+                let mut content = Vec::with_capacity(all_tokens.len());
+                for (&tid, lp) in all_tokens.iter().zip(all_logprobs.iter()) {
+                    let t_str = tok.decode(&[tid], false).unwrap_or_default();
+                    let top_logprobs = lp
+                        .top
+                        .iter()
+                        .map(|&(top_id, top_lp)| {
+                            let s = tok.decode(&[top_id], false).unwrap_or_default();
+                            TopLogprobItem {
+                                bytes: s.as_bytes().to_vec(),
+                                token: s,
+                                logprob: top_lp,
+                            }
+                        })
+                        .collect();
+                    content.push(TokenLogprobItem {
+                        bytes: t_str.as_bytes().to_vec(),
+                        token: t_str,
+                        logprob: lp.logprob,
+                        top_logprobs,
+                    });
+                }
+                Some(ChoiceLogprobs { content })
+            } else {
+                None
+            },
             message: ChatMessage {
                 role: "assistant".to_string(),
                 content: serde_json::Value::String(parsed.content),
@@ -2651,6 +2701,7 @@ async fn handle_completions(
         prompt_ids,
         vis_shm: String::new(),
         schema_keys,
+        top_logprobs: 0,
     };
 
     let (_, mut rx) = match handle.generate_stream(add_req).await {
@@ -2704,7 +2755,7 @@ async fn handle_completions(
         return Ok(resp);
     }
 
-    let (all_tokens, done_stats, first_token_ms, done_comp) =
+    let (all_tokens, _all_logprobs, done_stats, first_token_ms, done_comp) =
         match collect_non_streaming_events(&mut rx, request_started).await {
             Ok(res) => res,
             Err(e) => {
@@ -2899,6 +2950,7 @@ mod tests {
         tx.send(EngineEvent::Tokens {
             tokens: vec![0, 1],
             in_think: false,
+            logprobs: None,
         })
         .await
         .unwrap();
@@ -2923,6 +2975,7 @@ mod tests {
         tx.send(EngineEvent::Tokens {
             tokens: vec![0, 1],
             in_think: false,
+            logprobs: None,
         })
         .await
         .unwrap();

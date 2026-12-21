@@ -33,6 +33,8 @@ constexpr uint32_t FLAG_CANCELLED   = 1u << 0;
 constexpr uint32_t FLAG_HAS_VIS_SHM = 1u << 1;
 constexpr uint32_t FLAG_HAS_GRAMMAR = 1u << 2;
 constexpr uint32_t FLAG_IN_THINK    = 1u << 3;
+constexpr uint32_t FLAG_LOGPROBS    = 1u << 4;
+constexpr uint8_t  MAX_TOP_LOGPROBS = 20u;
 
 // Opcodes (u16)
 enum class Opcode : uint16_t {
@@ -577,6 +579,50 @@ public:
             put_le32(scratch_.data() + 4u + static_cast<size_t>(i) * 4u, token_ids[i]);
         }
         return send_frame(Opcode::TOK, req_id, flags, scratch_.data(), len);
+    }
+
+    struct TokLogprobEntry {
+        float    logprob = 0.0f;
+        uint8_t  n_top   = 0;
+        uint32_t top_ids[MAX_TOP_LOGPROBS]{};
+        float    top_lps[MAX_TOP_LOGPROBS]{};
+    };
+
+    bool send_tok_with_logprobs(
+        uint64_t req_id,
+        uint32_t flags,
+        const uint32_t* token_ids,
+        const TokLogprobEntry* logprobs,
+        uint16_t count
+    ) {
+        if (!logprobs) {
+            return send_tok(req_id, flags & ~FLAG_LOGPROBS, token_ids, count);
+        }
+        size_t len = 4u + static_cast<size_t>(count) * 4u;
+        for (uint16_t i = 0; i < count; ++i) {
+            uint8_t nt = logprobs[i].n_top > MAX_TOP_LOGPROBS ? MAX_TOP_LOGPROBS : logprobs[i].n_top;
+            len += 5u + static_cast<size_t>(nt) * 8u;
+        }
+        if (len > ZKIP_MAX_PAYLOAD) return false;
+        scratch_.resize(len);
+        put_le16(scratch_.data() + 0, count);
+        put_le16(scratch_.data() + 2, 0u);
+        for (uint16_t i = 0; i < count; ++i) {
+            put_le32(scratch_.data() + 4u + static_cast<size_t>(i) * 4u, token_ids[i]);
+        }
+        size_t off = 4u + static_cast<size_t>(count) * 4u;
+        for (uint16_t i = 0; i < count; ++i) {
+            uint8_t nt = logprobs[i].n_top > MAX_TOP_LOGPROBS ? MAX_TOP_LOGPROBS : logprobs[i].n_top;
+            put_f32_le(scratch_.data() + off, logprobs[i].logprob);
+            off += 4u;
+            scratch_[off++] = nt;
+            for (uint8_t j = 0; j < nt; ++j) {
+                put_le32(scratch_.data() + off, logprobs[i].top_ids[j]);
+                put_f32_le(scratch_.data() + off + 4u, logprobs[i].top_lps[j]);
+                off += 8u;
+            }
+        }
+        return send_frame(Opcode::TOK, req_id, flags | FLAG_LOGPROBS, scratch_.data(), static_cast<uint32_t>(len));
     }
 
     bool send_done(uint64_t req_id, uint32_t flags, const ZkipDone& done) {

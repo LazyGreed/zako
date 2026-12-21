@@ -16,7 +16,7 @@ use crate::domain::{ModelPoolEntry, WorkerError, WorkerResult};
 /// Streaming events emitted by an engine slot during generation.
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
-    Tokens { tokens: Vec<u32>, in_think: bool },
+    Tokens { tokens: Vec<u32>, in_think: bool, logprobs: Option<Vec<zako_ipc::TokenLogprob>> },
     Done(DoneStats),
     Error { code: u16, message: String },
 }
@@ -882,7 +882,25 @@ impl EngineHandle {
                         }
                         let in_think = (frame.flags & zako_ipc::FLAG_IN_THINK) != 0;
                         if tx
-                            .send(EngineEvent::Tokens { tokens, in_think })
+                            .send(EngineEvent::Tokens { tokens, in_think, logprobs: None })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    ZkipMessage::TokLogprobs { tokens, logprobs } => {
+                        if first_token {
+                            first_token = false;
+                            recorder.mark(StreamPhase::FirstToken);
+                        }
+                        let in_think = (frame.flags & zako_ipc::FLAG_IN_THINK) != 0;
+                        if tx
+                            .send(EngineEvent::Tokens {
+                                tokens,
+                                in_think,
+                                logprobs: Some(logprobs),
+                            })
                             .await
                             .is_err()
                         {
@@ -1375,6 +1393,7 @@ mod tests {
             prompt_ids: vec![1, 2, 3],
             vis_shm: String::new(),
             schema_keys: String::new(),
+            top_logprobs: 0,
         }
     }
 

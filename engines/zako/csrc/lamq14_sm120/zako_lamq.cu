@@ -123,6 +123,49 @@ public:
                                        tbl.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         }
     }
+
+    void compute_row_logprobs(int row, int chosen, uint8_t n_top, zako_ipc::ZkipUdsClient::TokLogprobEntry& out) {
+        out.logprob = 0.0f;
+        out.n_top = 0;
+        if (!d_logits || !h_logits_pin || chosen < 0 || chosen >= VOCAB) return;
+        const size_t nbytes = (size_t)VOCAB * sizeof(float);
+        CUDA_CHECK(cudaMemcpyAsync(h_logits_pin, d_logits + (size_t)row * VOCAB, nbytes, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        float max_v = h_logits_pin[0];
+        for (int i = 1; i < VOCAB; ++i) {
+            if (h_logits_pin[i] > max_v) max_v = h_logits_pin[i];
+        }
+        double sum_exp = 0.0;
+        for (int i = 0; i < VOCAB; ++i) {
+            sum_exp += std::exp((double)h_logits_pin[i] - (double)max_v);
+        }
+        const double lse = (double)max_v + std::log(std::max(1e-30, sum_exp));
+        out.logprob = static_cast<float>((double)h_logits_pin[chosen] - lse);
+        const uint8_t k = n_top > zako_ipc::MAX_TOP_LOGPROBS ? zako_ipc::MAX_TOP_LOGPROBS : n_top;
+        out.n_top = k;
+        if (k > 0) {
+            float top_v[zako_ipc::MAX_TOP_LOGPROBS];
+            uint32_t top_i[zako_ipc::MAX_TOP_LOGPROBS];
+            for (uint8_t j = 0; j < k; ++j) { top_v[j] = -1e30f; top_i[j] = 0u; }
+            for (int i = 0; i < VOCAB; ++i) {
+                float v = h_logits_pin[i];
+                if (v > top_v[k - 1]) {
+                    int pos = (int)k - 1;
+                    while (pos > 0 && v > top_v[pos - 1]) {
+                        top_v[pos] = top_v[pos - 1];
+                        top_i[pos] = top_i[pos - 1];
+                        --pos;
+                    }
+                    top_v[pos] = v;
+                    top_i[pos] = (uint32_t)i;
+                }
+            }
+            for (uint8_t j = 0; j < k; ++j) {
+                out.top_ids[j] = top_i[j];
+                out.top_lps[j] = static_cast<float>((double)top_v[j] - lse);
+            }
+        }
+    }
     int max_slots = 1;
     int bound_slot = 0;
 
@@ -626,6 +669,8 @@ int main(int argc, char** argv) {
                 bool in_think = false;
                 int think_tokens_generated = 0;
                 bool has_grammar = false;
+        bool want_logprobs = false;
+        uint8_t top_logprobs = 0;
                 zako_grammar::JsonGrammarMask grammar;
             };
             std::vector<IpcSlot> slots(eng.max_slots);
@@ -768,6 +813,8 @@ int main(int argc, char** argv) {
                     const int req_max_new = std::max(1, zako_ipc::clamp_u32_to_i32(areq.hdr.max_new));
                     st.n_gen = std::max(1, std::min(req_max_new, eng.slot_caches[free_si].max_seq - static_cast<int>(pids.size())));
                     st.in_think = st.sp.detect_in_think_from_prompt(pids);
+                    st.want_logprobs = (hdr.flags & zako_ipc::FLAG_LOGPROBS) != 0;
+                    st.top_logprobs = static_cast<uint8_t>(std::min<uint32_t>(areq.hdr._pad0 & 0xFFu, zako_ipc::MAX_TOP_LOGPROBS));
 
                     eng.bind_slot(free_si);
                     eng.ensure_kv_pages_for_slot(free_si, 0, (int)pids.size() + 1);
@@ -796,7 +843,13 @@ int main(int argc, char** argv) {
                     st.active = true;
 
                     uint32_t tok_u32 = static_cast<uint32_t>(tok);
-                    if (!client.send_tok(st.req_id, 0u, &tok_u32, 1u)) { running = false; break; }
+                    if (st.want_logprobs) {
+                        zako_ipc::ZkipUdsClient::TokLogprobEntry lp_entry;
+                        eng.compute_row_logprobs(0, tok, st.top_logprobs, lp_entry);
+                        if (!client.send_tok_with_logprobs(st.req_id, 0u, &tok_u32, &lp_entry, 1u)) { running = false; break; }
+                    } else {
+                        if (!client.send_tok(st.req_id, 0u, &tok_u32, 1u)) { running = false; break; }
+                    }
                     bool hit_stop = false;
                     for (int sid : st.stop_ids) if (tok == sid) { hit_stop = true; break; }
                     if (hit_stop || st.emitted >= st.n_gen || (st.has_grammar && st.grammar.is_done())) {
@@ -846,7 +899,13 @@ int main(int argc, char** argv) {
                     st.emitted++;
                     st.token_counts[tok]++;
                     uint32_t tok_u32 = static_cast<uint32_t>(tok);
-                    if (!client.send_tok(st.req_id, 0u, &tok_u32, 1u)) { running = false; break; }
+                    if (st.want_logprobs) {
+                        zako_ipc::ZkipUdsClient::TokLogprobEntry lp_entry;
+                        eng.compute_row_logprobs((int)bi, tok, st.top_logprobs, lp_entry);
+                        if (!client.send_tok_with_logprobs(st.req_id, 0u, &tok_u32, &lp_entry, 1u)) { running = false; break; }
+                    } else {
+                        if (!client.send_tok(st.req_id, 0u, &tok_u32, 1u)) { running = false; break; }
+                    }
                     bool hit_stop = false;
                     for (int sid : st.stop_ids) if (tok == sid) { hit_stop = true; break; }
                     if (hit_stop || st.emitted >= st.n_gen || (st.has_grammar && st.grammar.is_done())) {
