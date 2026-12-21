@@ -375,14 +375,32 @@ private:
 //    Header-only C++17 RFC 8259 JSON validator + subword bitmask generator.
 // ============================================================================
 enum class GrammarMode : int {
-    NONE        = 0,
-    JSON_OBJECT = 1,
-    JSON_VALUE  = 2,
+    NONE             = 0,
+    JSON_OBJECT      = 1,
+    JSON_VALUE       = 2,
+    TOOL_CALL_GEMMA4 = 3,
+    TOOL_CALL_QWEN   = 4,
 };
 
+inline bool is_tool_call_grammar(GrammarMode mode) {
+    return mode == GrammarMode::TOOL_CALL_GEMMA4 || mode == GrammarMode::TOOL_CALL_QWEN;
+}
+
+inline GrammarMode grammar_mode_from_u8(uint8_t raw) {
+    switch (raw) {
+        case 1: return GrammarMode::JSON_OBJECT;
+        case 2: return GrammarMode::JSON_VALUE;
+        case 3: return GrammarMode::TOOL_CALL_GEMMA4;
+        case 4: return GrammarMode::TOOL_CALL_QWEN;
+        default: return GrammarMode::NONE;
+    }
+}
+
 inline GrammarMode parse_grammar_mode_str(const std::string& raw) {
-    if (raw == "json_object") return GrammarMode::JSON_OBJECT;
-    if (raw == "json_value")  return GrammarMode::JSON_VALUE;
+    if (raw == "json_object")      return GrammarMode::JSON_OBJECT;
+    if (raw == "json_value")       return GrammarMode::JSON_VALUE;
+    if (raw == "tool_call_gemma4") return GrammarMode::TOOL_CALL_GEMMA4;
+    if (raw == "tool_call_qwen")   return GrammarMode::TOOL_CALL_QWEN;
     return GrammarMode::NONE;
 }
 
@@ -407,6 +425,15 @@ public:
 
     struct ParserState {
         JsonState state = JsonState::OBJECT_START;
+        // Tool-call wrapper phases (active only when is_tool_call_grammar(mode_)):
+        //   0 = inside JSON arguments object
+        //   1 = matching prefix literal ("<|call>call:" or "<tool_call>{\"name\":\"")
+        //   2 = matching allowed tool name
+        //   3 = matching mid literal (Qwen: ",\"arguments\":")
+        //   4 = matching suffix literal ("<call|>" or "}</tool_call>")
+        //   5 = complete (only EOS or trailing whitespace permitted)
+        uint8_t     tool_phase = 0;
+        std::string tool_buf;
         uint8_t   stack[kMaxStackDepth]{}; // 0 = object, 1 = array
         int       depth = 0;
         bool      can_close_container = false;
@@ -476,6 +503,9 @@ public:
             ps_.state = JsonState::OBJECT_START;
         } else if (mode_ == GrammarMode::JSON_VALUE) {
             ps_.state = JsonState::OBJECT_VALUE;
+        } else if (is_tool_call_grammar(mode_)) {
+            ps_.tool_phase = 1;
+            ps_.state = JsonState::OBJECT_START;
         } else {
             ps_.state = JsonState::DONE;
         }
@@ -489,12 +519,14 @@ public:
 
     bool is_done() const {
         if (mode_ == GrammarMode::NONE) return false;
+        if (is_tool_call_grammar(mode_)) return ps_.tool_phase == 5;
         return ps_.state == JsonState::DONE;
     }
 
-    // True when EOS is legally permitted (JSON value is structurally complete).
+    // True when EOS is legally permitted (JSON value or tool call is structurally complete).
     bool can_finish() const {
         if (mode_ == GrammarMode::NONE) return true;
+        if (is_tool_call_grammar(mode_)) return ps_.tool_phase == 5;
         if (ps_.state == JsonState::DONE) return true;
         if (mode_ == GrammarMode::JSON_VALUE && ps_.depth == 0 && ps_.state == JsonState::NUMBER) {
             return ps_.num_phase == 1 || ps_.num_phase == 2 || ps_.num_phase == 4 || ps_.num_phase == 7;
@@ -521,6 +553,7 @@ public:
         if (is_eos_token_[static_cast<size_t>(token_id)]) {
             if (!can_finish()) return false;
             ps_.state = JsonState::DONE;
+            if (is_tool_call_grammar(mode_)) ps_.tool_phase = 5;
             return true;
         }
         const std::string& piece = vocab_[static_cast<size_t>(token_id)];
@@ -547,8 +580,9 @@ public:
 
         // Fast path: unconstrained STRING state (handles ~95% of 262K vocab in a single memcpy!)
         const bool key_restricted =
+            mode_ == GrammarMode::JSON_OBJECT &&
             ps_.string_is_key && ps_.depth == 1 && !allowed_top_level_keys_.empty();
-        if (ps_.state == JsonState::STRING && ps_.unicode_hex_remaining == 0 && !key_restricted) {
+        if (ps_.tool_phase == 0 && ps_.state == JsonState::STRING && ps_.unicode_hex_remaining == 0 && !key_restricted) {
             std::memcpy(out_mask, string_safe_mask_.data(),
                         static_cast<size_t>(mask_words_) * sizeof(uint32_t));
             int allowed_count = 0;
@@ -606,9 +640,32 @@ private:
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
     }
 
-    static inline void after_value(ParserState& s) {
+    inline const char* tool_prefix() const {
+        return mode_ == GrammarMode::TOOL_CALL_GEMMA4
+            ? "<|call>call:"
+            : "<tool_call>{\"name\":\"";
+    }
+
+    inline const char* tool_mid() const {
+        return mode_ == GrammarMode::TOOL_CALL_QWEN ? ",\"arguments\":" : "";
+    }
+
+    inline const char* tool_suffix() const {
+        return mode_ == GrammarMode::TOOL_CALL_GEMMA4 ? "<call|>" : "}</tool_call>";
+    }
+
+    inline unsigned char tool_name_delim() const {
+        return mode_ == GrammarMode::TOOL_CALL_GEMMA4 ? '{' : '"';
+    }
+
+    inline void after_value(ParserState& s) const {
         if (s.depth <= 0) {
-            s.state = JsonState::DONE;
+            if (is_tool_call_grammar(mode_)) {
+                s.tool_phase = 4;
+                s.tool_buf.clear();
+            } else {
+                s.state = JsonState::DONE;
+            }
         } else if (s.stack[s.depth - 1] == 0) {
             s.state = JsonState::OBJECT_COMMA_OR_END;
         } else {
@@ -640,6 +697,76 @@ private:
     }
 
     bool feed_byte(ParserState& s, unsigned char c) const {
+        if (is_tool_call_grammar(mode_) && s.tool_phase != 0) {
+            if (s.tool_phase == 1) {
+                const char* lit = tool_prefix();
+                const size_t n = std::strlen(lit);
+                if (s.tool_buf.size() >= n || static_cast<unsigned char>(lit[s.tool_buf.size()]) != c) {
+                    return false;
+                }
+                s.tool_buf.push_back(static_cast<char>(c));
+                if (s.tool_buf.size() == n) {
+                    s.tool_phase = 2;
+                    s.tool_buf.clear();
+                }
+                return true;
+            }
+            if (s.tool_phase == 2) {
+                if (c == tool_name_delim()) {
+                    bool exact = allowed_top_level_keys_.empty()
+                        ? !s.tool_buf.empty()
+                        : key_exact_allowed(s.tool_buf);
+                    if (!exact) return false;
+                    s.tool_buf.clear();
+                    if (mode_ == GrammarMode::TOOL_CALL_GEMMA4) {
+                        s.tool_phase = 0;
+                        s.state = JsonState::OBJECT_START;
+                        return feed_byte(s, '{');
+                    } else {
+                        s.tool_phase = 3;
+                        return true;
+                    }
+                }
+                if (c < 0x20 || c == '"' || c == '\\' || c == '{' || c == '}') return false;
+                std::string candidate = s.tool_buf;
+                candidate.push_back(static_cast<char>(c));
+                if (!allowed_top_level_keys_.empty() && !key_prefix_allowed(candidate)) {
+                    return false;
+                }
+                s.tool_buf = std::move(candidate);
+                return true;
+            }
+            if (s.tool_phase == 3) {
+                const char* lit = tool_mid();
+                const size_t n = std::strlen(lit);
+                if (s.tool_buf.size() >= n || static_cast<unsigned char>(lit[s.tool_buf.size()]) != c) {
+                    return false;
+                }
+                s.tool_buf.push_back(static_cast<char>(c));
+                if (s.tool_buf.size() == n) {
+                    s.tool_phase = 0;
+                    s.tool_buf.clear();
+                    s.state = JsonState::OBJECT_START;
+                }
+                return true;
+            }
+            if (s.tool_phase == 4) {
+                const char* lit = tool_suffix();
+                const size_t n = std::strlen(lit);
+                if (s.tool_buf.size() >= n || static_cast<unsigned char>(lit[s.tool_buf.size()]) != c) {
+                    return false;
+                }
+                s.tool_buf.push_back(static_cast<char>(c));
+                if (s.tool_buf.size() == n) {
+                    s.tool_phase = 5;
+                    s.tool_buf.clear();
+                    s.state = JsonState::DONE;
+                }
+                return true;
+            }
+            // tool_phase == 5: done
+            return is_ws(c);
+        }
         switch (s.state) {
             case JsonState::OBJECT_START:
                 if (is_ws(c)) return true;
@@ -779,6 +906,7 @@ private:
                 }
                 if (c < 0x20) return false;
                 const bool key_restricted =
+                    mode_ == GrammarMode::JSON_OBJECT &&
                     s.string_is_key && s.depth == 1 && !allowed_top_level_keys_.empty();
                 if (c == '"') {
                     if (s.string_is_key) {
@@ -910,6 +1038,42 @@ private:
             }
         };
 
+        if (is_tool_call_grammar(mode_) && s.tool_phase != 0) {
+            if (s.tool_phase == 1) {
+                const char* lit = tool_prefix();
+                if (s.tool_buf.size() < std::strlen(lit)) {
+                    ok[static_cast<unsigned char>(lit[s.tool_buf.size()])] = 1;
+                }
+            } else if (s.tool_phase == 2) {
+                if (allowed_top_level_keys_.empty()) {
+                    for (int c = 0x20; c < 127; ++c) {
+                        if (c != '"' && c != '\\' && c != '{' && c != '}') ok[static_cast<size_t>(c)] = 1;
+                    }
+                    if (!s.tool_buf.empty()) ok[tool_name_delim()] = 1;
+                } else {
+                    if (key_exact_allowed(s.tool_buf)) ok[tool_name_delim()] = 1;
+                    for (const auto& k : allowed_top_level_keys_) {
+                        if (k.size() > s.tool_buf.size() &&
+                            k.compare(0, s.tool_buf.size(), s.tool_buf) == 0) {
+                            ok[static_cast<unsigned char>(k[s.tool_buf.size()])] = 1;
+                        }
+                    }
+                }
+            } else if (s.tool_phase == 3) {
+                const char* lit = tool_mid();
+                if (s.tool_buf.size() < std::strlen(lit)) {
+                    ok[static_cast<unsigned char>(lit[s.tool_buf.size()])] = 1;
+                }
+            } else if (s.tool_phase == 4) {
+                const char* lit = tool_suffix();
+                if (s.tool_buf.size() < std::strlen(lit)) {
+                    ok[static_cast<unsigned char>(lit[s.tool_buf.size()])] = 1;
+                }
+            } else {
+                allow_ws();
+            }
+            return;
+        }
         switch (s.state) {
             case JsonState::OBJECT_START:
                 allow_ws();
@@ -950,7 +1114,7 @@ private:
             case JsonState::STRING:
                 if (s.unicode_hex_remaining > 0) {
                     allow_hex();
-                } else if (s.string_is_key && s.depth == 1 && !allowed_top_level_keys_.empty()) {
+                } else if (mode_ == GrammarMode::JSON_OBJECT && s.string_is_key && s.depth == 1 && !allowed_top_level_keys_.empty()) {
                     if (key_exact_allowed(s.current_key)) ok['"'] = 1;
                     for (const auto& k : allowed_top_level_keys_) {
                         if (k.size() > s.current_key.size() &&

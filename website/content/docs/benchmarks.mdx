@@ -94,3 +94,7 @@ Raw JSON receipts checked into `docs/`:
 - Equivalence gates: `equivalence_gates_sm121.json`, `equivalence_gates_sm120.json`, `equivalence_gates_sm86.json`
 - 256K release certification: `release_cert_gemma4_256k_sm121.json`, `release_cert_256k_sm120.json`, `release_cert_256k_sm86.json`
 - Long-context & soak receipts: `long_context_eval_sm121.json`, `long_context_eval_sm120.json`, `soak_cert_sm121.json`, `soak_cert_sm120.json`
+
+### A–B–A Kernel & Multi-Turn KV Append-Distortion Harness
+
+- `benchmarks/bench_aba_kv_drift.py`: Automated `stock -> candidate -> stock` A–B–A timing protocol with thermal/clock drift gating (default `3%`), turn-0 static parity checks (greedy match, logprob max abs diff, cosine similarity), and multi-turn Append-Observational Distortion (AOD, arXiv:2612.27765) continuation-fidelity checks for `fp4`, `turbo4`, and `nvfp4` KV modes against `fp8`/`bf16` reference (`--dry-run`, `--fixture`, or live `--ref-url`/`--cand-url`).

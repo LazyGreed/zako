@@ -59,3 +59,7 @@ description: "OpenAI-compatible /v1 inference endpoints, SSE streaming, tool cal
 ## `GET /health`
 
 Non-waking probe (never triggers lazy model loads). When auth is configured on `zako-fe`, unauthenticated requests receive only a redacted summary (`status`, `draining`, `healthy_nodes`, `total_nodes`). Authorized callers receive full cluster status (`ok` / `degraded`), healthy worker count, total free slots, and per-worker model states (`loaded`, `unloaded`, `active_requests`, `max_slots`, `available_slots`, `mem_gib`).
+
+### Strict `tool_choice` Grammar Enforcement
+
+- `tool_choice: "required"` and named-function objects (`{"type":"function","function":{"name":"..."}}`) enforce GPU logit-mask grammar decoding (`gpu_grammar_mask.cuh` modes `TOOL_CALL_GEMMA4 = 3` and `TOOL_CALL_QWEN = 4` via `zako-ipc`) on grammar-enabled engines (`zako-gemma4`, `zako-lamq14`), falling back to system-prompt steering on engines without grammar masking.

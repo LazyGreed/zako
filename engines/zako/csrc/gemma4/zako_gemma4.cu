@@ -303,8 +303,7 @@ int main(int argc, char** argv) {
             req_sp.has_seed        = (areq.hdr.seed != 0ULL);
             req_sp.think_budget    = static_cast<int>(areq.hdr.think_budget);
             req_sp.starts_in_think = (hdr.flags & zako_ipc::FLAG_IN_THINK) != 0u;
-            if (areq.hdr.grammar_mode == 1)      req_sp.grammar_mode = zako_grammar::GrammarMode::JSON_OBJECT;
-            else if (areq.hdr.grammar_mode == 2) req_sp.grammar_mode = zako_grammar::GrammarMode::JSON_VALUE;
+            req_sp.grammar_mode = zako_grammar::grammar_mode_from_u8(areq.hdr.grammar_mode);
             if (!areq.schema_keys.empty()) {
                 gemma4::Gemma4Engine::parse_csv_strings(areq.schema_keys, req_sp.schema_keys);
             }

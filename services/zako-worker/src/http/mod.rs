@@ -200,15 +200,60 @@ fn sse_error_payload(message: &str, error_type: &str, code: u16) -> serde_json::
     })
 }
 
+/// Extract declared function names from OpenAI `tools` definitions.
+fn extract_tool_names(tools: Option<&[serde_json::Value]>) -> Vec<String> {
+    let Some(list) = tools else {
+        return Vec::new();
+    };
+    let mut names = Vec::with_capacity(list.len());
+    for t in list {
+        if let Some(name) = t
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| t.get("name").and_then(serde_json::Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// Resolve `(grammar_mode, schema_keys)` combining `tool_choice` grammar enforcement and `response_format`.
+/// For engines that wire `gpu_grammar_mask.cuh` (Gemma 4 / LAMQ14), forced tool_choice (`"required"` or
+/// named function) takes precedence over `response_format` and constrains decoding at the logit mask level.
+fn resolve_request_grammar(
+    is_gemma4: bool,
+    is_lamq14: bool,
+    response_format: Option<&serde_json::Value>,
+    forced_tool_names: Option<&[String]>,
+) -> (u8, String) {
+    if let Some(names) = forced_tool_names.filter(|n| !n.is_empty()) {
+        if is_gemma4 {
+            return (zako_ipc::GRAMMAR_MODE_TOOL_CALL_GEMMA4, names.join(","));
+        }
+        if is_lamq14 {
+            return (zako_ipc::GRAMMAR_MODE_TOOL_CALL_QWEN, names.join(","));
+        }
+    }
+    parse_response_format(response_format)
+}
+
 /// Resolve OpenAI `tool_choice` ("none" | "auto" | "required" | {"type":"function","function":{"name":...}}).
-/// NOTE: `"required"` and named-function choices currently use system-prompt steering
-/// (no grammar engine constraint is wired yet).
+/// Returns `(effective_tools, forced_tool_hint, forced_tool_names)` where `forced_tool_names` drives
+/// GPU grammar-constrained decoding on supported engines (Gemma 4 / LAMQ14) and `forced_tool_hint`
+/// provides prompt steering fallback on engines without grammar masking.
 fn resolve_tool_choice(
     tool_choice: Option<&serde_json::Value>,
     tools: Option<&[serde_json::Value]>,
-) -> WorkerResult<(Option<Vec<serde_json::Value>>, Option<String>)> {
+) -> WorkerResult<(Option<Vec<serde_json::Value>>, Option<String>, Option<Vec<String>>)> {
     let mut effective_tools: Option<Vec<serde_json::Value>> = tools.map(|t| t.to_vec());
     let mut forced_tool_hint: Option<String> = None;
+    let mut forced_tool_names: Option<Vec<String>> = None;
 
     if let Some(tc) = tool_choice {
         if let Some(s) = tc.as_str() {
@@ -223,6 +268,13 @@ fn resolve_tool_choice(
                             "tool_choice=\"required\" requires non-empty tools".into(),
                         ));
                     }
+                    let names = extract_tool_names(effective_tools.as_deref());
+                    if names.is_empty() {
+                        return Err(WorkerError::BadRequest(
+                            "tool_choice=\"required\" requires tools with non-empty function names".into(),
+                        ));
+                    }
+                    forced_tool_names = Some(names);
                     forced_tool_hint = Some(
                         "You MUST call one of the provided tools in this response.".into(),
                     );
@@ -270,6 +322,7 @@ fn resolve_tool_choice(
                 )));
             }
             effective_tools = Some(filtered);
+            forced_tool_names = Some(vec![name.to_string()]);
             forced_tool_hint = Some(format!(
                 "You MUST call the `{name}` tool in this response."
             ));
@@ -280,7 +333,7 @@ fn resolve_tool_choice(
         }
     }
 
-    Ok((effective_tools, forced_tool_hint))
+    Ok((effective_tools, forced_tool_hint, forced_tool_names))
 }
 
 async fn auth_middleware(
@@ -1656,7 +1709,7 @@ async fn handle_chat_completions(
     }
 
     let mut prompt_messages = prune_historical_reasoning(&mm.messages, req.preserve_thinking);
-    let (effective_tools, forced_tool_hint) =
+    let (effective_tools, forced_tool_hint, forced_tool_names) =
         match resolve_tool_choice(req.tool_choice.as_ref(), req.tools.as_deref()) {
             Ok(res) => res,
             Err(e) => {
@@ -1774,7 +1827,12 @@ async fn handle_chat_completions(
         sampling.max_new,
     );
 
-    let (grammar_mode, schema_keys) = parse_response_format(req.response_format.as_ref());
+    let (grammar_mode, schema_keys) = resolve_request_grammar(
+        entry.is_gemma4(),
+        entry.is_lamq14(),
+        req.response_format.as_ref(),
+        forced_tool_names.as_deref(),
+    );
 
     let add_req = AddRequest {
         max_new: sampling.max_new,
@@ -3211,7 +3269,7 @@ mod tests {
 
 #[cfg(test)]
 mod finish_reason_tests {
-    use super::{compute_finish_reason, resolve_tool_choice, sse_error_payload};
+    use super::{compute_finish_reason, resolve_request_grammar, resolve_tool_choice, sse_error_payload};
     use crate::domain::{CompletionChunk, CompletionRequest, UsageStats, WorkerError};
 
     #[test]
@@ -3254,13 +3312,42 @@ mod finish_reason_tests {
             assert_eq!(err.http_status(), 400);
         }
 
-        let (filtered, hint) = resolve_tool_choice(
+        let (filtered, hint, forced_names) = resolve_tool_choice(
             Some(&serde_json::json!({"type": "function", "function": {"name": "get_weather"}})),
             Some(&tools),
         )
         .expect("valid named tool_choice");
         assert_eq!(filtered.unwrap().len(), 1);
         assert!(hint.unwrap().contains("get_weather"));
+        assert_eq!(forced_names, Some(vec!["get_weather".to_string()]));
+
+        let (_, _, req_names) = resolve_tool_choice(
+            Some(&serde_json::json!("required")),
+            Some(&tools),
+        )
+        .expect("required tool_choice");
+        assert_eq!(req_names, Some(vec!["get_weather".to_string()]));
+    }
+
+    #[test]
+    fn resolve_request_grammar_enforces_tool_choice_on_grammar_engines() {
+        let forced = vec!["get_weather".to_string(), "get_time".to_string()];
+        let (mode, keys) = resolve_request_grammar(
+            true,
+            false,
+            Some(&serde_json::json!({"type": "json_object"})),
+            Some(&forced),
+        );
+        assert_eq!(mode, zako_ipc::GRAMMAR_MODE_TOOL_CALL_GEMMA4);
+        assert_eq!(keys, "get_weather,get_time");
+
+        let (mode_q, keys_q) = resolve_request_grammar(false, true, None, Some(&forced[..1]));
+        assert_eq!(mode_q, zako_ipc::GRAMMAR_MODE_TOOL_CALL_QWEN);
+        assert_eq!(keys_q, "get_weather");
+
+        let (mode_fb, keys_fb) = resolve_request_grammar(false, false, None, Some(&forced));
+        assert_eq!(mode_fb, zako_ipc::GRAMMAR_MODE_NONE);
+        assert!(keys_fb.is_empty());
     }
 
     #[test]

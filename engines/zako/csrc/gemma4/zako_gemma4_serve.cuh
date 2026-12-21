@@ -786,8 +786,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                 req.sp.has_seed        = (areq.hdr.seed != 0ULL);
                 req.sp.think_budget    = zako_ipc::clamp_u32_to_i32(areq.hdr.think_budget);
                 req.sp.starts_in_think = (hdr.flags & zako_ipc::FLAG_IN_THINK) != 0u;
-                if (areq.hdr.grammar_mode == 1)      req.sp.grammar_mode = zako_grammar::GrammarMode::JSON_OBJECT;
-                else if (areq.hdr.grammar_mode == 2) req.sp.grammar_mode = zako_grammar::GrammarMode::JSON_VALUE;
+                req.sp.grammar_mode = zako_grammar::grammar_mode_from_u8(areq.hdr.grammar_mode);
                 if (!areq.schema_keys.empty()) {
                     parse_csv_strings(areq.schema_keys, req.sp.schema_keys);
                 }

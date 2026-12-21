@@ -16,6 +16,12 @@ pub const KV_DELTA_HEADER_LEN: usize = 12;
 pub const FLAG_CANCELLED: u32 = 1 << 0;
 pub const FLAG_HAS_VIS_SHM: u32 = 1 << 1;
 pub const FLAG_HAS_GRAMMAR: u32 = 1 << 2;
+
+pub const GRAMMAR_MODE_NONE: u8 = 0;
+pub const GRAMMAR_MODE_JSON_OBJECT: u8 = 1;
+pub const GRAMMAR_MODE_JSON_VALUE: u8 = 2;
+pub const GRAMMAR_MODE_TOOL_CALL_GEMMA4: u8 = 3;
+pub const GRAMMAR_MODE_TOOL_CALL_QWEN: u8 = 4;
 pub const FLAG_IN_THINK: u32 = 1 << 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

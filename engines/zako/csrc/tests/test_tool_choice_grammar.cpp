@@ -1,0 +1,152 @@
+// Host unit tests for zako_grammar::JsonGrammarMask strict tool_choice modes
+// (TOOL_CALL_GEMMA4 and TOOL_CALL_QWEN) + backwards-compatible JSON modes.
+#include <cassert>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "../include/gpu_grammar_mask.cuh"
+
+using zako_grammar::GrammarMode;
+using zako_grammar::JsonGrammarMask;
+using zako_grammar::grammar_mode_from_u8;
+
+static std::vector<std::string> build_test_vocab() {
+    return {
+        "<eos>",                       // 0 (EOS)
+        "<|call>",                     // 1
+        "call:",                       // 2
+        "get_weather",                 // 3
+        "get_time",                    // 4
+        "evil_tool",                   // 5
+        "{",                           // 6
+        "\"city\"",                    // 7
+        ":",                           // 8
+        "\"Phnom Penh\"",              // 9
+        "}",                           // 10
+        "<call|>",                     // 11
+        "<tool_call>",                 // 12
+        "{\"name\":\"",                // 13
+        "\",\"arguments\":",           // 14
+        "}</tool_call>",               // 15
+        "Hello world",                 // 16
+        "\"",                          // 17
+    };
+}
+
+static bool bit_set(const std::vector<uint32_t>& mask, int tid) {
+    return (mask[static_cast<size_t>(tid >> 5)] & (1u << (tid & 31))) != 0u;
+}
+
+static void test_gemma4_named_tool_choice() {
+    auto vocab = build_test_vocab();
+    JsonGrammarMask g;
+    g.init(vocab, {0});
+    g.reset(GrammarMode::TOOL_CALL_GEMMA4, {"get_weather"});
+
+    std::vector<uint32_t> mask(static_cast<size_t>(g.mask_words()), 0);
+    assert(!g.can_finish());
+    g.build_bitmask(mask.data());
+    assert(bit_set(mask, 1));   // <|call> allowed
+    assert(!bit_set(mask, 0));  // EOS blocked
+    assert(!bit_set(mask, 16)); // plain prose blocked
+
+    assert(g.advance(1)); // <|call>
+    assert(g.advance(2)); // call:
+
+    g.build_bitmask(mask.data());
+    assert(bit_set(mask, 3));  // get_weather allowed
+    assert(!bit_set(mask, 4)); // get_time blocked (only get_weather allowed)
+    assert(!bit_set(mask, 5)); // evil_tool blocked
+
+    assert(g.advance(3));  // get_weather
+    assert(g.advance(6));  // {
+    assert(g.advance(7));  // "city"
+    assert(g.advance(8));  // :
+    assert(g.advance(9));  // "Phnom Penh"
+    assert(g.advance(10)); // }
+    assert(!g.can_finish()); // must emit <call|> before EOS!
+
+    g.build_bitmask(mask.data());
+    assert(bit_set(mask, 11)); // <call|> allowed
+    assert(!bit_set(mask, 0)); // EOS still blocked
+
+    assert(g.advance(11)); // <call|>
+    assert(g.can_finish());
+    assert(g.is_done());
+
+    g.build_bitmask(mask.data());
+    assert(bit_set(mask, 0)); // EOS now allowed
+    assert(g.advance(0));
+}
+
+static void test_gemma4_required_multiple_tools() {
+    auto vocab = build_test_vocab();
+    JsonGrammarMask g;
+    g.init(vocab, {0});
+    g.reset(GrammarMode::TOOL_CALL_GEMMA4, {"get_weather", "get_time"});
+
+    assert(g.advance(1)); // <|call>
+    assert(g.advance(2)); // call:
+    assert(g.can_accept_token(3));  // get_weather
+    assert(g.can_accept_token(4));  // get_time
+    assert(!g.can_accept_token(5)); // evil_tool rejected
+    assert(g.advance(4));           // get_time
+    assert(g.advance(6));           // {
+    assert(g.advance(10));          // }
+    assert(g.advance(11));          // <call|>
+    assert(g.can_finish());
+}
+
+static void test_qwen_tool_choice() {
+    auto vocab = build_test_vocab();
+    JsonGrammarMask g;
+    g.init(vocab, {0});
+    g.reset(GrammarMode::TOOL_CALL_QWEN, {"get_weather"});
+
+    assert(!g.can_accept_token(16)); // plain prose rejected
+    assert(!g.can_accept_token(0));  // EOS rejected
+    assert(g.advance(12));           // <tool_call>
+    assert(g.advance(13));           // {"name":"
+    assert(g.can_accept_token(3));   // get_weather allowed
+    assert(!g.can_accept_token(4));  // get_time blocked
+    assert(g.advance(3));            // get_weather
+    assert(g.advance(14));           // ","arguments":
+    assert(g.advance(6));            // {
+    assert(g.advance(7));            // "city"
+    assert(g.advance(8));            // :
+    assert(g.advance(9));            // "Phnom Penh"
+    assert(g.advance(10));           // }
+    assert(!g.can_finish());         // must emit }</tool_call>
+    assert(g.advance(15));           // }</tool_call>
+    assert(g.can_finish());
+    assert(g.advance(0));            // EOS
+}
+
+static void test_json_object_still_restricts_keys() {
+    auto vocab = build_test_vocab();
+    JsonGrammarMask g;
+    g.init(vocab, {0});
+    g.reset(GrammarMode::JSON_OBJECT, {"city"});
+
+    assert(grammar_mode_from_u8(1) == GrammarMode::JSON_OBJECT);
+    assert(grammar_mode_from_u8(3) == GrammarMode::TOOL_CALL_GEMMA4);
+    assert(grammar_mode_from_u8(4) == GrammarMode::TOOL_CALL_QWEN);
+
+    assert(g.advance(6));  // {
+    assert(g.advance(7));  // "city"
+    assert(g.advance(8));  // :
+    assert(g.advance(9));  // "Phnom Penh"
+    assert(g.advance(10)); // }
+    assert(g.can_finish());
+}
+
+int main() {
+    test_gemma4_named_tool_choice();
+    test_gemma4_required_multiple_tools();
+    test_qwen_tool_choice();
+    test_json_object_still_restricts_keys();
+    std::cout << "test_tool_choice_grammar: ALL 4 TESTS PASSED\n";
+    return 0;
+}
