@@ -431,6 +431,7 @@ pub struct RoutingGroupState {
 pub struct WarmScheduleDecision {
     pub node_name: String,
     pub model_id: String,
+    pub enabled: bool,
     pub is_warm: bool,
     pub cold_idle_timeout_sec: i64,
     pub unload_on_cold: bool,
@@ -1447,6 +1448,7 @@ pub fn evaluate_warm_schedules(
             WarmScheduleDecision {
                 node_name: s.node_name.clone(),
                 model_id: s.model_id.clone(),
+                enabled: s.enabled,
                 is_warm,
                 cold_idle_timeout_sec: s.cold_idle_timeout_sec,
                 unload_on_cold: s.unload_on_cold,
@@ -1520,6 +1522,9 @@ pub fn decide_warm_reconcile_action(
     dec: &WarmScheduleDecision,
     model_meta: Option<&Value>,
 ) -> Option<WarmReconcileAction> {
+    if !dec.enabled {
+        return None;
+    }
     let meta = model_meta?;
     let state_str = meta
         .get("state")
@@ -1546,8 +1551,22 @@ pub fn decide_warm_reconcile_action(
         } else {
             None
         }
-    } else if dec.unload_on_cold && is_loaded && !is_pinned {
-        Some(WarmReconcileAction::Unload)
+    } else if is_loaded && !is_pinned {
+        if dec.unload_on_cold {
+            Some(WarmReconcileAction::Unload)
+        } else if dec.cold_idle_timeout_sec > 0 {
+            let idle_secs = meta
+                .get("idle_seconds")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            if idle_secs >= dec.cold_idle_timeout_sec as f64 {
+                Some(WarmReconcileAction::Unload)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -1939,8 +1958,9 @@ mod tests {
         let warm_dec = WarmScheduleDecision {
             node_name: "dgx".into(),
             model_id: "gemma-4-26b-a4b-it".into(),
+            enabled: true,
             is_warm: true,
-            cold_idle_timeout_sec: 0,
+            cold_idle_timeout_sec: 300,
             unload_on_cold: true,
             local_day: "mon".into(),
             local_hhmm: "09:00".into(),
@@ -1949,20 +1969,30 @@ mod tests {
             is_warm: false,
             ..warm_dec.clone()
         };
-        let unloaded = serde_json::json!({"state": "unloaded", "engine_loaded": false, "active_requests": 0, "pin": false});
-        let ready = serde_json::json!({"state": "ready", "engine_loaded": true, "active_requests": 0, "pin": false});
+        let unloaded = serde_json::json!({"state": "unloaded", "engine_loaded": false, "active_requests": 0, "pin": false, "idle_seconds": 0.0});
+        let ready_fresh = serde_json::json!({"state": "ready", "engine_loaded": true, "active_requests": 0, "pin": false, "idle_seconds": 120.0});
+        let ready_stale = serde_json::json!({"state": "ready", "engine_loaded": true, "active_requests": 0, "pin": false, "idle_seconds": 305.0});
         let loading = serde_json::json!({"state": "loading", "engine_loaded": false, "active_requests": 0, "pin": false});
-        let busy = serde_json::json!({"state": "ready", "engine_loaded": true, "active_requests": 2, "pin": false});
-        let pinned = serde_json::json!({"state": "ready", "engine_loaded": true, "active_requests": 0, "pin": true});
+        let busy = serde_json::json!({"state": "ready", "engine_loaded": true, "active_requests": 2, "pin": false, "idle_seconds": 999.0});
+        let pinned = serde_json::json!({"state": "ready", "engine_loaded": true, "active_requests": 0, "pin": true, "idle_seconds": 999.0});
 
         assert_eq!(decide_warm_reconcile_action(&warm_dec, Some(&unloaded)), Some(WarmReconcileAction::Warm));
-        assert_eq!(decide_warm_reconcile_action(&warm_dec, Some(&ready)), None);
+        assert_eq!(decide_warm_reconcile_action(&warm_dec, Some(&ready_fresh)), None);
         assert_eq!(decide_warm_reconcile_action(&warm_dec, Some(&loading)), None);
-        assert_eq!(decide_warm_reconcile_action(&cold_dec, Some(&ready)), Some(WarmReconcileAction::Unload));
+        // Immediate unload on cold
+        assert_eq!(decide_warm_reconcile_action(&cold_dec, Some(&ready_fresh)), Some(WarmReconcileAction::Unload));
         assert_eq!(decide_warm_reconcile_action(&cold_dec, Some(&busy)), None);
         assert_eq!(decide_warm_reconcile_action(&cold_dec, Some(&pinned)), None);
-        let cold_no_unload = WarmScheduleDecision { unload_on_cold: false, ..cold_dec };
-        assert_eq!(decide_warm_reconcile_action(&cold_no_unload, Some(&ready)), None);
+        // Disabled schedule must never warm or unload
+        let disabled = WarmScheduleDecision { enabled: false, ..cold_dec.clone() };
+        assert_eq!(decide_warm_reconcile_action(&disabled, Some(&ready_stale)), None);
+        // Cold with unload_on_cold=false honors cold_idle_timeout_sec
+        let cold_timeout = WarmScheduleDecision { unload_on_cold: false, cold_idle_timeout_sec: 300, ..cold_dec.clone() };
+        assert_eq!(decide_warm_reconcile_action(&cold_timeout, Some(&ready_fresh)), None);
+        assert_eq!(decide_warm_reconcile_action(&cold_timeout, Some(&ready_stale)), Some(WarmReconcileAction::Unload));
+        // Cold with unload_on_cold=false and timeout=0 stays loaded
+        let cold_never = WarmScheduleDecision { unload_on_cold: false, cold_idle_timeout_sec: 0, ..cold_dec };
+        assert_eq!(decide_warm_reconcile_action(&cold_never, Some(&ready_stale)), None);
         assert_eq!(decide_warm_reconcile_action(&warm_dec, None), None);
     }
 
