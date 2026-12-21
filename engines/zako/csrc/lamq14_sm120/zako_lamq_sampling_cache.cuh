@@ -1152,6 +1152,7 @@
         for (int b = 0; b < B; ++b) {
             batch_pos[b] = slot_caches[slots[b]].seen_tokens;
             if (batch_pos[b] >= slot_caches[slots[b]].max_seq) return out;
+            ensure_kv_pages_for_slot(slots[b], batch_pos[b], batch_pos[b] + 1);
         }
         std::vector<int64_t> batch_ple_p0(B);
         std::vector<int64_t> batch_ple_p1(B);

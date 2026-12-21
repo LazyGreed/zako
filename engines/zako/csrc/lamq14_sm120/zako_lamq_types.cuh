@@ -388,6 +388,11 @@ struct EngineCache {
     int kv_vram_cap = 0;
     int kv_uva_cap = 0;
     int kv_mode = 1; // 1=q8_0, 3=fp4
+    // Optional shared dynamic VRAM KV page table (ZAKO_DYNAMIC_KV=1 in multi-slot mode).
+    // nullptr => legacy contiguous two-tier [0..kv_vram_cap) VRAM / [kv_vram_cap..max_seq) UVA.
+    int32_t* d_vram_page_tbl = nullptr; // [kv_max_log_pages], phys_page or -1 (UVA spill)
+    int kv_page_shift = 0;
+    int kv_max_log_pages = 0;
     size_t kv_bpt() const { return kv_mode == 3 ? 128ULL : 256ULL; }
 
     // GDN states (30 layers)

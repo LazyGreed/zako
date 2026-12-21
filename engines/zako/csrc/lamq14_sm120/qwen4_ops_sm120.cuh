@@ -1417,7 +1417,8 @@ __global__ void qwen4_kv_write_q8_sm120_kernel(
     __half* __restrict__ k_sc_uva,   // [2, uva_cap, 8]
     int8_t* __restrict__ v_q8_uva,   // [2, uva_cap, 256]
     __half* __restrict__ v_sc_uva,   // [2, uva_cap, 8]
-    int T, int vram_cap, int uva_cap, float eps
+    int T, int vram_cap, int uva_cap, float eps,
+    const int* __restrict__ vram_page_tbl = nullptr, int page_shift = 0, int max_log_pages = 0
 ) {
     int th = blockIdx.x; // 0 .. T*2 - 1
     int t = th >> 1;
@@ -1469,6 +1470,17 @@ __global__ void qwen4_kv_write_q8_sm120_kernel(
     }
     bool in_v = (pos < vram_cap);
     int lp = in_v ? pos : (pos - vram_cap);
+    if (vram_page_tbl != nullptr) {
+        int log_p = pos >> page_shift;
+        int pp = (log_p >= 0 && log_p < max_log_pages) ? vram_page_tbl[log_p] : -1;
+        if (pp >= 0) {
+            in_v = true;
+            lp = (pp << page_shift) | (pos & ((1 << page_shift) - 1));
+        } else {
+            in_v = false;
+            lp = pos;
+        }
+    }
     int stride = in_v ? vram_cap : uva_cap;
     __half k_sc_h, v_sc_h;
     if constexpr (FP4_KV) {
@@ -2691,7 +2703,8 @@ __global__ void qwen4_qsa_attend_gqa8_splitk_kernel(
     float* __restrict__ part_m,                // [T, 16, QSA_SPLITS]
     float* __restrict__ part_l,                // [T, 16, QSA_SPLITS]
     float* __restrict__ part_o,                // [T, 16, QSA_SPLITS, 256]
-    int T, int vram_cap, int uva_cap, int n_splits = QSA_SPLITS
+    int T, int vram_cap, int uva_cap, int n_splits = QSA_SPLITS,
+    const int* __restrict__ vram_page_tbl = nullptr, int page_shift = 0, int max_log_pages = 0
 ) {
     // Grid: (2 kv_heads, QSA_SPLITS, T), Block: 128 threads = 8 half-warps (16 lanes each)
     // Wait: 16 lanes x 16 elems = 256 dims! Each half-warp handles 1 of the 8 Q heads?
@@ -2774,6 +2787,17 @@ __global__ void qwen4_qsa_attend_gqa8_splitk_kernel(
             int kv_pos = (idx < n_grp * 4) ? ((tg[idx >> 2] << 2) + (idx & 3)) : (tail_start + (idx - n_grp * 4));
             bool in_v = (kv_pos < vram_cap);
             int lp = in_v ? kv_pos : (kv_pos - vram_cap);
+            if (vram_page_tbl != nullptr) {
+                int log_p = kv_pos >> page_shift;
+                int pp = (log_p >= 0 && log_p < max_log_pages) ? vram_page_tbl[log_p] : -1;
+                if (pp >= 0) {
+                    in_v = true;
+                    lp = (pp << page_shift) | (kv_pos & ((1 << page_shift) - 1));
+                } else {
+                    in_v = false;
+                    lp = kv_pos;
+                }
+            }
             if (hw < 4) {
                 const int8_t* kp = in_v ? kh_q8 : kh_q8_u;
                 const __half* ksp = in_v ? kh_sc : kh_sc_u;
@@ -3030,7 +3054,8 @@ __global__ void qwen4_qsa_attend_gqa8_direct_kernel(
     const __half* __restrict__ st_k_sc = nullptr,
     const int8_t* __restrict__ st_v_q8 = nullptr,
     const __half* __restrict__ st_v_sc = nullptr,
-    int max_stage_g = 0
+    int max_stage_g = 0,
+    const int* __restrict__ vram_page_tbl = nullptr, int page_shift = 0, int max_log_pages = 0
 ) {
     int kv_h = blockIdx.x;   // 0..1
     int t    = blockIdx.y;   // 0..T-1
@@ -3095,7 +3120,17 @@ __global__ void qwen4_qsa_attend_gqa8_direct_kernel(
                 int lp;
                 const int8_t* kp; const __half* ksp;
                 const int8_t* vp; const __half* vsp;
-                if (in_v) {
+                if (vram_page_tbl != nullptr) {
+                    int log_p = kv_pos >> page_shift;
+                    int pp = (log_p >= 0 && log_p < max_log_pages) ? vram_page_tbl[log_p] : -1;
+                    if (pp >= 0) {
+                        lp = (pp << page_shift) | (kv_pos & ((1 << page_shift) - 1));
+                        kp = kh_q8; ksp = kh_sc; vp = vh_q8; vsp = vh_sc;
+                    } else {
+                        lp = kv_pos;
+                        kp = kh_q8_u; ksp = kh_sc_u; vp = vh_q8_u; vsp = vh_sc_u;
+                    }
+                } else if (in_v) {
                     lp = kv_pos;
                     kp = kh_q8; ksp = kh_sc; vp = vh_q8; vsp = vh_sc;
                 } else {

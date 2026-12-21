@@ -34,6 +34,7 @@
 #include "qwen4_ops_sm120.cuh"
 #include "ple_embed_cpu.hpp"
 #include "lamq_alloc_ledger.hpp"
+#include "lamq_shared_kv_pool.hpp"
 #include "lamq_dflash2_sm120.cuh"
 #include "../core/engine_contracts.hpp"
 #include "../include/expert_residency.hpp"
@@ -99,6 +100,29 @@ public:
 
     EngineCache cache;
     std::vector<EngineCache> slot_caches;
+    zako_lamq_kv::SharedKvPagePool shared_kv_pool;
+
+    void ensure_kv_pages_for_slot(int si, int start_pos, int end_pos) {
+        if (si < 0 || si >= (int)slot_caches.size()) return;
+        EngineCache& sc = slot_caches[si];
+        if (!sc.d_vram_page_tbl) return;
+        if (shared_kv_pool.ensure_range(si, start_pos, end_pos) > 0 && shared_kv_pool.consume_dirty(si)) {
+            const auto& tbl = shared_kv_pool.page_tables[(size_t)si];
+            CUDA_CHECK(cudaMemcpyAsync(sc.d_vram_page_tbl, tbl.data(),
+                                       tbl.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        }
+    }
+
+    void release_kv_pages_for_slot(int si) {
+        if (si < 0 || si >= (int)slot_caches.size()) return;
+        EngineCache& sc = slot_caches[si];
+        if (!sc.d_vram_page_tbl) return;
+        if (shared_kv_pool.release_slot(si) > 0 && shared_kv_pool.consume_dirty(si)) {
+            const auto& tbl = shared_kv_pool.page_tables[(size_t)si];
+            CUDA_CHECK(cudaMemcpyAsync(sc.d_vram_page_tbl, tbl.data(),
+                                       tbl.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        }
+    }
     int max_slots = 1;
     int bound_slot = 0;
 
@@ -622,6 +646,7 @@ int main(int argc, char** argv) {
                 done.think_loop_cuts   = static_cast<uint32_t>(std::max(0, st.sp.think_loop_guard.loop_cuts));
                 const uint32_t done_flags = cancelled ? zako_ipc::FLAG_CANCELLED : 0u;
                 const bool ok = client.send_done(st.req_id, done_flags, done);
+                eng.release_kv_pages_for_slot(si);
                 st.active = false;
                 st.req_id = 0;
                 st.token_counts.clear();
@@ -745,6 +770,7 @@ int main(int argc, char** argv) {
                     st.in_think = st.sp.detect_in_think_from_prompt(pids);
 
                     eng.bind_slot(free_si);
+                    eng.ensure_kv_pages_for_slot(free_si, 0, (int)pids.size() + 1);
                     const auto tp0 = std::chrono::steady_clock::now();
                     int tok = eng.prefill(pids, st.sp, st.token_counts, st.rng, active_grammar);
                     eng.sync_bound_slot();

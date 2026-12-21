@@ -273,13 +273,13 @@
                                 d_k_raw + (size_t)b * 512, d_v_raw + (size_t)b * 512, L.d_k_norm, d_cos_tbl, d_sin_tbl, nullptr, sp_b,
                                 sc.k_q8[fi], sc.k_sc[fi], sc.v_q8[fi], sc.v_sc[fi],
                                 sc.k_q8_uva_dev[fi], sc.k_sc_uva_dev[fi], sc.v_q8_uva_dev[fi], sc.v_sc_uva_dev[fi],
-                                1, sc.kv_vram_cap, sc.kv_uva_cap, EPS);
+                                1, sc.kv_vram_cap, sc.kv_uva_cap, EPS, sc.d_vram_page_tbl, sc.kv_page_shift, sc.kv_max_log_pages);
                         } else {
                             qwen4_kv_write_q8_sm120_kernel<false><<<2, 256, 0, stream>>>(
                                 d_k_raw + (size_t)b * 512, d_v_raw + (size_t)b * 512, L.d_k_norm, d_cos_tbl, d_sin_tbl, nullptr, sp_b,
                                 sc.k_q8[fi], sc.k_sc[fi], sc.v_q8[fi], sc.v_sc[fi],
                                 sc.k_q8_uva_dev[fi], sc.k_sc_uva_dev[fi], sc.v_q8_uva_dev[fi], sc.v_sc_uva_dev[fi],
-                                1, sc.kv_vram_cap, sc.kv_uva_cap, EPS);
+                                1, sc.kv_vram_cap, sc.kv_uva_cap, EPS, sc.d_vram_page_tbl, sc.kv_page_shift, sc.kv_max_log_pages);
                         }
                     }
 
@@ -327,13 +327,13 @@
                                 d_q + (size_t)b * 4096, sc.k_q8[fi], sc.k_sc[fi], sc.v_q8[fi], sc.v_sc[fi],
                                 sc.k_q8_uva_dev[fi], sc.k_sc_uva_dev[fi], sc.v_q8_uva_dev[fi], sc.v_sc_uva_dev[fi],
                                 d_qsa_top_g, d_qsa_top_c, nullptr, sp_b,
-                                d_qsa_pm, d_qsa_pl, d_qsa_po, 1, sc.kv_vram_cap, sc.kv_uva_cap, n_sp);
+                                d_qsa_pm, d_qsa_pl, d_qsa_po, 1, sc.kv_vram_cap, sc.kv_uva_cap, n_sp, sc.d_vram_page_tbl, sc.kv_page_shift, sc.kv_max_log_pages);
                         } else {
                             qwen4_qsa_attend_gqa8_splitk_kernel<false><<<dim3(2, n_sp, 1), 128, 0, stream>>>(
                                 d_q + (size_t)b * 4096, sc.k_q8[fi], sc.k_sc[fi], sc.v_q8[fi], sc.v_sc[fi],
                                 sc.k_q8_uva_dev[fi], sc.k_sc_uva_dev[fi], sc.v_q8_uva_dev[fi], sc.v_sc_uva_dev[fi],
                                 d_qsa_top_g, d_qsa_top_c, nullptr, sp_b,
-                                d_qsa_pm, d_qsa_pl, d_qsa_po, 1, sc.kv_vram_cap, sc.kv_uva_cap, n_sp);
+                                d_qsa_pm, d_qsa_pl, d_qsa_po, 1, sc.kv_vram_cap, sc.kv_uva_cap, n_sp, sc.d_vram_page_tbl, sc.kv_page_shift, sc.kv_max_log_pages);
                         }
                         qwen4_qsa_splitk_reduce_kernel<<<dim3(16, 1), 256, 0, stream>>>(
                             d_qsa_pm, d_qsa_pl, d_qsa_po, d_gate + (size_t)b * 4096, d_bf16_d + (size_t)b * 4096, 1, n_sp);
@@ -356,12 +356,12 @@
                         qwen4_kv_write_q8_sm120_kernel<true><<<2, 256, 0, stream>>>(
                             d_k_raw, d_v_raw, L.d_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
                             k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
-                            k_q8_u, k_sc_u, v_q8_u, v_sc_u, 1, cache.kv_vram_cap, cache.kv_uva_cap, EPS);
+                            k_q8_u, k_sc_u, v_q8_u, v_sc_u, 1, cache.kv_vram_cap, cache.kv_uva_cap, EPS, cache.d_vram_page_tbl, cache.kv_page_shift, cache.kv_max_log_pages);
                     } else {
                         qwen4_kv_write_q8_sm120_kernel<false><<<2, 256, 0, stream>>>(
                             d_k_raw, d_v_raw, L.d_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
                             k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
-                            k_q8_u, k_sc_u, v_q8_u, v_sc_u, 1, cache.kv_vram_cap, cache.kv_uva_cap, EPS);
+                            k_q8_u, k_sc_u, v_q8_u, v_sc_u, 1, cache.kv_vram_cap, cache.kv_uva_cap, EPS, cache.d_vram_page_tbl, cache.kv_page_shift, cache.kv_max_log_pages);
                     }
                     qwen4_indexer_prep_sm120_kernel<<<4, 128, 0, stream>>>(
                         d_bf16_d2, L.d_idx_q_norm, L.d_idx_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
@@ -394,12 +394,12 @@
                         qwen4_kv_write_q8_sm120_kernel<true><<<T * 2, 256, 0, stream>>>(
                             d_k_raw, d_v_raw, L.d_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
                             k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
-                            k_q8_u, k_sc_u, v_q8_u, v_sc_u, T, cache.kv_vram_cap, cache.kv_uva_cap, EPS);
+                            k_q8_u, k_sc_u, v_q8_u, v_sc_u, T, cache.kv_vram_cap, cache.kv_uva_cap, EPS, cache.d_vram_page_tbl, cache.kv_page_shift, cache.kv_max_log_pages);
                     } else {
                         qwen4_kv_write_q8_sm120_kernel<false><<<T * 2, 256, 0, stream>>>(
                             d_k_raw, d_v_raw, L.d_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
                             k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
-                            k_q8_u, k_sc_u, v_q8_u, v_sc_u, T, cache.kv_vram_cap, cache.kv_uva_cap, EPS);
+                            k_q8_u, k_sc_u, v_q8_u, v_sc_u, T, cache.kv_vram_cap, cache.kv_uva_cap, EPS, cache.d_vram_page_tbl, cache.kv_page_shift, cache.kv_max_log_pages);
                     }
                     qwen4_indexer_prep_sm120_kernel<<<T * 4, 128, 0, stream>>>(
                         d_bf16_d2, L.d_idx_q_norm, L.d_idx_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
@@ -418,12 +418,12 @@
                         qwen4_kv_write_q8_sm120_kernel<true><<<T * 2, 256, 0, stream>>>(
                             d_k_raw, d_v_raw, L.d_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
                             k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
-                            k_q8_u, k_sc_u, v_q8_u, v_sc_u, T, cache.kv_vram_cap, cache.kv_uva_cap, EPS);
+                            k_q8_u, k_sc_u, v_q8_u, v_sc_u, T, cache.kv_vram_cap, cache.kv_uva_cap, EPS, cache.d_vram_page_tbl, cache.kv_page_shift, cache.kv_max_log_pages);
                     } else {
                         qwen4_kv_write_q8_sm120_kernel<false><<<T * 2, 256, 0, stream>>>(
                             d_k_raw, d_v_raw, L.d_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
                             k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
-                            k_q8_u, k_sc_u, v_q8_u, v_sc_u, T, cache.kv_vram_cap, cache.kv_uva_cap, EPS);
+                            k_q8_u, k_sc_u, v_q8_u, v_sc_u, T, cache.kv_vram_cap, cache.kv_uva_cap, EPS, cache.d_vram_page_tbl, cache.kv_page_shift, cache.kv_max_log_pages);
                     }
                     run_bf16_linear(L.d_idx_qk_w, d_h_in, d_bf16_b, 640, H, T);
                     qwen4_indexer_prep_sm120_kernel<<<T * 4, 128, 0, stream>>>(
@@ -541,14 +541,14 @@
                                 k_q8_u, k_sc_u, v_q8_u, v_sc_u,
                                 d_qsa_top_g, d_qsa_top_c, p_tile, sp_tile,
                                 d_gate + (size_t)qt0 * 4096, d_bf16_d + (size_t)qt0 * 4096, nt, cache.kv_vram_cap, cache.kv_uva_cap,
-                                d_uva_map_arg, st_k_q8_arg, st_k_sc_arg, st_v_q8_arg, st_v_sc_arg, stage_g_arg);
+                                d_uva_map_arg, st_k_q8_arg, st_k_sc_arg, st_v_q8_arg, st_v_sc_arg, stage_g_arg, cache.d_vram_page_tbl, cache.kv_page_shift, cache.kv_max_log_pages);
                         } else {
                             qwen4_qsa_attend_gqa8_direct_kernel<false><<<dim3(2, nt), 128, 0, stream>>>(
                                 d_q + (size_t)qt0 * 4096, k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
                                 k_q8_u, k_sc_u, v_q8_u, v_sc_u,
                                 d_qsa_top_g, d_qsa_top_c, p_tile, sp_tile,
                                 d_gate + (size_t)qt0 * 4096, d_bf16_d + (size_t)qt0 * 4096, nt, cache.kv_vram_cap, cache.kv_uva_cap,
-                                d_uva_map_arg, st_k_q8_arg, st_k_sc_arg, st_v_q8_arg, st_v_sc_arg, stage_g_arg);
+                                d_uva_map_arg, st_k_q8_arg, st_k_sc_arg, st_v_q8_arg, st_v_sc_arg, stage_g_arg, cache.d_vram_page_tbl, cache.kv_page_shift, cache.kv_max_log_pages);
                         }
                     } else {
                         for (int q0 = 0; q0 < nt; q0 += 16) {
@@ -561,14 +561,14 @@
                                     k_q8_u, k_sc_u, v_q8_u, v_sc_u,
                                     d_qsa_top_g + (size_t)q0 * 512, d_qsa_top_c + q0,
                                     (pos_dev ? (pos_dev + gq) : nullptr), start_pos + gq,
-                                    d_qsa_pm, d_qsa_pl, d_qsa_po, nq, cache.kv_vram_cap, cache.kv_uva_cap, n_sp);
+                                    d_qsa_pm, d_qsa_pl, d_qsa_po, nq, cache.kv_vram_cap, cache.kv_uva_cap, n_sp, cache.d_vram_page_tbl, cache.kv_page_shift, cache.kv_max_log_pages);
                             } else {
                                 qwen4_qsa_attend_gqa8_splitk_kernel<false><<<dim3(2, n_sp, nq), 128, 0, stream>>>(
                                     d_q + (size_t)gq * 4096, k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
                                     k_q8_u, k_sc_u, v_q8_u, v_sc_u,
                                     d_qsa_top_g + (size_t)q0 * 512, d_qsa_top_c + q0,
                                     (pos_dev ? (pos_dev + gq) : nullptr), start_pos + gq,
-                                    d_qsa_pm, d_qsa_pl, d_qsa_po, nq, cache.kv_vram_cap, cache.kv_uva_cap, n_sp);
+                                    d_qsa_pm, d_qsa_pl, d_qsa_po, nq, cache.kv_vram_cap, cache.kv_uva_cap, n_sp, cache.d_vram_page_tbl, cache.kv_page_shift, cache.kv_max_log_pages);
                             }
                             qwen4_qsa_splitk_reduce_kernel<<<dim3(16, nq), 256, 0, stream>>>(
                                 d_qsa_pm, d_qsa_pl, d_qsa_po, d_gate + (size_t)gq * 4096, d_bf16_d + (size_t)gq * 4096, nq, n_sp);

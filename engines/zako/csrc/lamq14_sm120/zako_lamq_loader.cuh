@@ -440,12 +440,51 @@
             const size_t bytes_per_tok = 10ULL * 2ULL * (2ULL * bpt + 2ULL * 8ULL * 2ULL);
             const size_t per_slot_host_bytes = ((size_t)std::max(0, host_kv_cap_mib) * 1024ULL * 1024ULL) / (size_t)max_slots;
             const int max_uva_tok = (bytes_per_tok > 0) ? (int)std::min<size_t>((size_t)max_seq, per_slot_host_bytes / bytes_per_tok) : 0;
-            const int slot_uva_tok = std::min(std::max(0, max_seq - slot_vram_tok), max_uva_tok) & ~3;
-            for (int si = 0; si < max_slots; ++si) {
-                slot_caches[si].init(slot_vram_tok + slot_uva_tok, kv_mode, slot_vram_tok, slot_uva_tok);
+            const char* dyn_env = std::getenv("ZAKO_DYNAMIC_KV");
+            const bool use_shared_kv = dyn_env && (dyn_env[0] == '1' || dyn_env[0] == 't' || dyn_env[0] == 'T')
+                                       && (max_uva_tok >= max_seq) && (total_vram_tok >= 1024);
+            if (use_shared_kv) {
+                const int pool_vram_tok = (total_vram_tok / zako_lamq_kv::SharedKvPagePool::kPageTok)
+                                          * zako_lamq_kv::SharedKvPagePool::kPageTok;
+                const int slot_uva_full = max_seq & ~3;
+                shared_kv_pool.init(max_slots, pool_vram_tok, slot_uva_full);
+                const size_t kv_v_bytes = (size_t)2 * pool_vram_tok * bpt;
+                const size_t sc_v_bytes = (size_t)2 * pool_vram_tok * 8 * 2;
+                std::vector<int8_t*> sh_kq(10, nullptr), sh_vq(10, nullptr);
+                std::vector<__half*> sh_ks(10, nullptr), sh_vs(10, nullptr);
+                for (int fi = 0; fi < 10; ++fi) {
+                    sh_kq[fi] = (int8_t*)gpu_alloc_zero(kv_v_bytes, AllocCat::VRAM_KV);
+                    sh_ks[fi] = (__half*)gpu_alloc_zero(sc_v_bytes, AllocCat::VRAM_KV);
+                    sh_vq[fi] = (int8_t*)gpu_alloc_zero(kv_v_bytes, AllocCat::VRAM_KV);
+                    sh_vs[fi] = (__half*)gpu_alloc_zero(sc_v_bytes, AllocCat::VRAM_KV);
+                }
+                for (int si = 0; si < max_slots; ++si) {
+                    slot_caches[si].init(slot_uva_full, kv_mode, 0, slot_uva_full);
+                    slot_caches[si].kv_vram_cap = pool_vram_tok;
+                    slot_caches[si].kv_page_shift = zako_lamq_kv::SharedKvPagePool::kPageShift;
+                    slot_caches[si].kv_max_log_pages = shared_kv_pool.max_log_pages;
+                    for (int fi = 0; fi < 10; ++fi) {
+                        slot_caches[si].k_q8[fi] = sh_kq[fi];
+                        slot_caches[si].k_sc[fi] = sh_ks[fi];
+                        slot_caches[si].v_q8[fi] = sh_vq[fi];
+                        slot_caches[si].v_sc[fi] = sh_vs[fi];
+                    }
+                    std::vector<int32_t> init_tbl((size_t)shared_kv_pool.max_log_pages, -1);
+                    CUDA_CHECK(lamq_cuda_malloc((void**)&slot_caches[si].d_vram_page_tbl,
+                                                init_tbl.size() * sizeof(int32_t), AllocCat::VRAM_KV));
+                    CUDA_CHECK(cudaMemcpy(slot_caches[si].d_vram_page_tbl, init_tbl.data(),
+                                          init_tbl.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                }
+                fprintf(stderr, "[zako-lamq] multi-slot SHARED-KV: max_slots=%d slot_max_seq=%d (shared_vram_pool=%d tok / %d pages, uva_backing=%d/slot) host_kv_cap_mib=%d\n",
+                        max_slots, slot_caches[0].max_seq, pool_vram_tok, shared_kv_pool.total_pages, slot_uva_full, host_kv_cap_mib);
+            } else {
+                const int slot_uva_tok = std::min(std::max(0, max_seq - slot_vram_tok), max_uva_tok) & ~3;
+                for (int si = 0; si < max_slots; ++si) {
+                    slot_caches[si].init(slot_vram_tok + slot_uva_tok, kv_mode, slot_vram_tok, slot_uva_tok);
+                }
+                fprintf(stderr, "[zako-lamq] multi-slot: max_slots=%d slot_max_seq=%d (vram=%d uva=%d) host_kv_cap_mib=%d\n",
+                        max_slots, slot_caches[0].max_seq, slot_vram_tok, slot_uva_tok, host_kv_cap_mib);
             }
-            fprintf(stderr, "[zako-lamq] multi-slot: max_slots=%d slot_max_seq=%d (vram=%d uva=%d) host_kv_cap_mib=%d\n",
-                    max_slots, slot_caches[0].max_seq, slot_vram_tok, slot_uva_tok, host_kv_cap_mib);
         }
         cache = slot_caches[0];
         bound_slot = 0;
