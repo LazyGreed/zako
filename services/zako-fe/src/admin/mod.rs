@@ -2151,13 +2151,11 @@ pub fn handle_admin_route_with_peer(
             "available_targets": targets,
         })));
     }
-    if (path == "/admin/api/warm-schedules" || path == "/admin/api/cluster/schedules")
-        && *method == Method::POST
-    {
-        let node_name = body.get("node_name").and_then(Value::as_str).unwrap_or("").trim();
-        let model_id = body.get("model_id").and_then(Value::as_str).unwrap_or("").trim();
+    let upsert_warm_schedule = |node_name: &str, model_id: &str| -> Response<RespBody> {
+        let node_name = node_name.trim();
+        let model_id = model_id.trim();
         if node_name.is_empty() || model_id.is_empty() {
-            return Some(bad_req("node_name and model_id required"));
+            return bad_req("node_name and model_id required");
         }
         let rec = WarmScheduleRecord {
             node_name: node_name.to_string(),
@@ -2189,26 +2187,48 @@ pub fn handle_admin_route_with_peer(
             )?;
             Ok(())
         });
-        return Some(ok_json(json!({"warm_schedule": rec})));
+        ok_json(json!({"warm_schedule": rec, "schedule": rec}))
+    };
+
+    if (path == "/admin/api/warm-schedules" || path == "/admin/api/cluster/schedules")
+        && (*method == Method::POST || *method == Method::PUT)
+    {
+        let node_name = body.get("node_name").and_then(Value::as_str).unwrap_or("");
+        let model_id = body.get("model_id").and_then(Value::as_str).unwrap_or("");
+        return Some(upsert_warm_schedule(node_name, model_id));
     }
     if let Some(raw_id) = path
         .strip_prefix("/admin/api/warm-schedules/")
         .or_else(|| path.strip_prefix("/admin/api/cluster/schedules/"))
     {
-        if *method == Method::DELETE {
-            let pair = if let Some((n, m)) = raw_id.split_once(':').or_else(|| raw_id.split_once('/')) {
+        let parse_pair = || -> Result<Option<(String, String)>, Response<RespBody>> {
+            if let Some((n, m)) = raw_id.split_once(':').or_else(|| raw_id.split_once('/')) {
                 match (decode_segment(n), decode_segment(m)) {
-                    (Some(dn), Some(dm)) => Some((dn, dm)),
-                    _ => return Some(bad_req("Invalid warm schedule identifier")),
+                    (Some(dn), Some(dm)) => Ok(Some((dn, dm))),
+                    _ => Err(bad_req("Invalid warm schedule identifier")),
                 }
             } else {
                 let Some(decoded) = decode_segment(raw_id) else {
-                    return Some(bad_req("Invalid warm schedule identifier"));
+                    return Err(bad_req("Invalid warm schedule identifier"));
                 };
-                decoded
+                Ok(decoded
                     .split_once(':')
                     .or_else(|| decoded.split_once('/'))
-                    .map(|(n, m)| (n.to_string(), m.to_string()))
+                    .map(|(n, m)| (n.to_string(), m.to_string())))
+            }
+        };
+        if *method == Method::PUT || *method == Method::POST || *method == Method::PATCH {
+            let pair = match parse_pair() {
+                Ok(Some(p)) => p,
+                Ok(None) => return Some(bad_req("Invalid warm schedule identifier")),
+                Err(resp) => return Some(resp),
+            };
+            return Some(upsert_warm_schedule(&pair.0, &pair.1));
+        }
+        if *method == Method::DELETE {
+            let pair = match parse_pair() {
+                Ok(p) => p,
+                Err(resp) => return Some(resp),
             };
             if let Some((node_name, model_id)) = pair {
                 let _ = store.with_conn(|conn| {
