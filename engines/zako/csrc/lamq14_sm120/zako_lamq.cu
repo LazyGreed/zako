@@ -32,6 +32,7 @@
 #include "lamq_fast_dense_sm120.cuh"
 #include "lamq_moe_ptr_sm120.cuh"
 #include "qwen4_ops_sm120.cuh"
+#include "../include/gdn_state_quant.h"
 #include "ple_embed_cpu.hpp"
 #include "lamq_alloc_ledger.hpp"
 #include "lamq_shared_kv_pool.hpp"
@@ -341,7 +342,10 @@ public:
         int64_t ple_p1 = 0, ple_p2 = 0;
         std::vector<uint16_t> ple_conv;
         std::vector<uint16_t> gdn_conv[40];
-        std::vector<float> gdn_rec[40];
+        bool gdn_rec_q8_mode = true;
+        std::vector<int8_t> gdn_rec_q8[40];
+        std::vector<float> gdn_rec_sc[40];
+        std::vector<float> gdn_rec_fp32[40];
         std::vector<int8_t> k_q8[10][2], v_q8[10][2];
         std::vector<__half> k_sc[10][2], v_sc[10][2];
         std::vector<__nv_bfloat16> qsa_k_raw[10], qsa_k_cmp[10];

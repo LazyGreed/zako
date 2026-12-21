@@ -43,7 +43,7 @@ CORE_DEPS := csrc/core/engine_iq.cu $(wildcard csrc/core/engine_iq_*.cuh) $(wild
              csrc/include/kv_page_pool.hpp \
              csrc/include/adaptive_spec_controller.hpp
 
-LAMQ14_DEPS := csrc/lamq14_sm120/zako_lamq.cu $(wildcard csrc/lamq14_sm120/zako_lamq_*.cuh) \
+LAMQ14_DEPS := csrc/include/gdn_state_quant.h csrc/lamq14_sm120/zako_lamq.cu $(wildcard csrc/lamq14_sm120/zako_lamq_*.cuh) \
                csrc/core/engine_contracts.hpp \
                csrc/lamq14_sm120/lamq_kernels_sm120.cuh \
                csrc/lamq14_sm120/lamq_extra_kernels_sm120.cuh \
@@ -129,6 +129,7 @@ test:
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -pthread -I csrc/include tests/test_ipc_uds.cpp -o $(TEST_TMP)/zako_test_ipc_uds && $(TEST_TMP)/zako_test_ipc_uds
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include tests/test_think_guard.cpp -o $(TEST_TMP)/zako_test_think_guard && $(TEST_TMP)/zako_test_think_guard
 	$(CXX) -O2 -std=c++17 -Wall -Wextra tests/test_adaptive_spec.cpp -o $(TEST_TMP)/zako_test_adaptive_spec && $(TEST_TMP)/zako_test_adaptive_spec
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include tests/test_gdn_state_quant.cpp -o $(TEST_TMP)/zako_test_gdn_state_quant && $(TEST_TMP)/zako_test_gdn_state_quant
 	@if command -v $(NVCC) >/dev/null 2>&1 || [ -x "$(NVCC)" ]; then \
 		$(NVCC) -O3 -std=c++17 -arch=$(ARCH) --use_fast_math -diag-suppress 177 -I csrc/core tests/test_split_moe_gu.cu -o $(TEST_TMP)/zako_test_split_moe_gu && $(TEST_TMP)/zako_test_split_moe_gu; \
 	else \
