@@ -973,7 +973,7 @@ public:
         if (!d_vis_all || total_vis == 0) {
             int lim = std::min(n - 1, static_cast<int>(hist.size()));
             while (match < lim && hist[match] == prompt[match]) ++match;
-            if (static_cast<int>(hist.size()) > cfg.sliding_window) match = 0;
+            if (static_cast<int>(hist.size()) > cfg.sliding_window && match < static_cast<int>(hist.size())) match = 0;
         }
         if (match > 0) {
             prefix_hit_ns = static_cast<uint64_t>(
@@ -1205,7 +1205,7 @@ public:
         if (max_match > 0) {
             max_match = std::min(max_match, static_cast<int>(prompt.size()) - 1);
             while (reuse < max_match && prompt[reuse] == cached_tokens_hist[reuse]) ++reuse;
-            if (static_cast<int>(cached_tokens_hist.size()) > cfg.sliding_window) reuse = 0;
+            if (static_cast<int>(cached_tokens_hist.size()) > cfg.sliding_window && reuse < static_cast<int>(cached_tokens_hist.size())) reuse = 0;
             if (assistant.loaded && assistant.ctx_frontier < reuse) reuse = 0;
         }
         if (assistant.loaded) {
@@ -2033,7 +2033,7 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-ids")  prompt_csv     = next_val();
         else if (a == "--max-seq")     max_seq        = std::stoi(next_val());
         else if (a == "--max-new")     sp.max_new     = std::stoi(next_val());
-        else if (a == "--temp")        sp.temperature = std::stof(next_val());
+        else if (a == "--temp")        sp.temperature = std::max(0.0f, std::stof(next_val()));
         else if (a == "--top-p")       sp.top_p       = std::stof(next_val());
         else if (a == "--top-k")       sp.top_k       = std::stoi(next_val());
         else if (a == "--seed")        sp.seed        = std::stoull(next_val());

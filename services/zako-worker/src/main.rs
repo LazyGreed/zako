@@ -305,6 +305,14 @@ async fn main() {
     }
 
     let _cluster_task = if cluster.is_enabled() {
+        let (kv_tx, mut kv_rx) = tokio::sync::mpsc::channel::<(String, zako_ipc::KvDelta)>(1024);
+        zako_worker::engine::install_kv_delta_sender(kv_tx);
+        let kv_cluster = cluster.clone();
+        tokio::spawn(async move {
+            while let Some((model_id, delta)) = kv_rx.recv().await {
+                let _ = kv_cluster.send_kv_delta(&model_id, &delta).await;
+            }
+        });
         Some(cluster.spawn_heartbeat_loop(shutdown_rx.clone()))
     } else {
         None

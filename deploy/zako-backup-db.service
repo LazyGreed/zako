@@ -1,14 +1,18 @@
 [Unit]
 Description=Zako SQLite access.db Online Backup (VACUUM INTO + Integrity Check)
+# Optional failure alert hook (override via drop-in ~/.config/systemd/user/zako-backup-db.service.d/):
+# OnFailure=zako-backup-notify@%n.service
 
 [Service]
 Type=oneshot
 UMask=0077
-WorkingDirectory=%h/zako
+WorkingDirectory=%h/gemini-workspace/zako
 Environment=ZAKO_ACCESS_DB=%h/.config/zako/access.db
 Environment=ZAKO_BACKUP_DIR=%h/.local/share/zako-backups
 Environment=ZAKO_BACKUP_RETENTION_DAYS=14
-ExecStart=%h/zako/deploy/zako-backup-db.sh
+# Optional off-host copy command (receives ZAKO_BACKUP_FILE=<path>):
+# Environment=ZAKO_BACKUP_OFFHOST_CMD=
+ExecStart=%h/gemini-workspace/zako/deploy/zako-backup-db.sh
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict

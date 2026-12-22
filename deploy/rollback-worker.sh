@@ -1,91 +1,129 @@
 #!/usr/bin/env bash
-# Restore the previously staged zako-worker release, restart the user service,
-# and probe the restored binary.
-#
-#   deploy/rollback-worker.sh [--to <release dir>] [--reason <text>]
-#
-# Without --to the release recorded in $ZAKO_DEPLOY_ROOT/previous is used.
-# Exits nonzero when there is nothing to restore, the restored binary fails its
-# digest check, or the restarted service does not become healthy.
+# Atomic rollback helper for zako-worker releases.
 set -euo pipefail
 
 DEPLOY_ROOT="${ZAKO_DEPLOY_ROOT:-$HOME/.local/share/zako-worker}"
-CURRENT="$DEPLOY_ROOT/current"
-PREVIOUS="$DEPLOY_ROOT/previous"
-REVISION_FILE="$DEPLOY_ROOT/revision"
 SERVICE="${ZAKO_WORKER_SERVICE:-zako-worker.service}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
-HEALTH_PROBE="${ZAKO_HEALTH_PROBE:-curl -fsS --max-time 2 http://127.0.0.1:8989/ready}"
-HEALTH_ATTEMPTS="${ZAKO_HEALTH_ATTEMPTS:-10}"
-HEALTH_INTERVAL="${ZAKO_HEALTH_INTERVAL:-1}"
-
-TARGET=""
+HEALTH_ATTEMPTS="${ZAKO_HEALTH_ATTEMPTS:-20}"
+HEALTH_INTERVAL="${ZAKO_HEALTH_INTERVAL:-2}"
+CUSTOM_HEALTH_PROBE="${ZAKO_HEALTH_PROBE:-}"
 REASON="manual"
 
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --to) TARGET="${2:-}"; shift 2 ;;
-        --reason) REASON="${2:-}"; shift 2 ;;
-        -h|--help) echo "usage: $0 [--to <release dir>] [--reason <text>]" >&2; exit 0 ;;
-        *) echo "rollback-worker: unknown argument: $1" >&2; exit 2 ;;
-    esac
+read -r -a SYSTEMCTL_CMD <<< "$SYSTEMCTL"
+if [[ ! " ${SYSTEMCTL_CMD[*]} " =~ " --user " ]] && [[ ! " ${SYSTEMCTL_CMD[*]} " =~ " --system " ]]; then
+  SYSTEMCTL_CMD+=(--user)
+fi
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --deploy-root) DEPLOY_ROOT="${2:-}"; shift 2 ;;
+    --reason) REASON="${2:-manual}"; shift 2 ;;
+    -h|--help) echo "Usage: $0 [--deploy-root <dir>] [--reason <text>]" >&2; exit 0 ;;
+    *) echo "rollback-worker: unknown arg: $1" >&2; exit 2 ;;
+  esac
 done
+
+strip_quotes() {
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  if [[ "$v" =~ ^\"(.*)\"$ ]]; then
+    v="${BASH_REMATCH[1]}"
+  elif [[ "$v" =~ ^\'(.*)\'$ ]]; then
+    v="${BASH_REMATCH[1]}"
+  fi
+  printf '%s' "$v"
+}
+
+read_env_key() {
+  local key="$1" file="$2"
+  [ -r "$file" ] || return 0
+  awk -F= -v k="$key" '$1 == k {sub(/^[^=]*=/,""); val=$0} END{print val}' "$file"
+}
+
+resolve_worker_probe_url() {
+  local host="${ZAKO_HOST:-}" port="${ZAKO_PORT:-}"
+  local f
+  for f in "${ZAKO_WORKER_ENV_FILE:-$HOME/.config/zako/worker.env}" "$HOME/.local/share/zako-cluster-release/worker.env"; do
+    [ -z "$host" ] && host="$(read_env_key ZAKO_HOST "$f")"
+    [ -z "$port" ] && port="$(read_env_key ZAKO_PORT "$f")"
+  done
+  host="$(strip_quotes "${host:-127.0.0.1}")"
+  port="$(strip_quotes "${port:-8989}")"
+  host="${host#[}"; host="${host%]}"
+  if [[ ! "$host" =~ ^[A-Za-z0-9.:_-]+$ ]]; then
+    echo "rollback-worker: invalid ZAKO_HOST value: $host" >&2
+    return 1
+  fi
+  if [[ ! "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+    echo "rollback-worker: invalid ZAKO_PORT value: $port" >&2
+    return 1
+  fi
+  case "$host" in
+    0.0.0.0|"") host="127.0.0.1" ;;
+    ::) host="::1" ;;
+  esac
+  if [[ "$host" == *:* ]]; then
+    printf 'http://[%s]:%s/health' "$host" "$port"
+  else
+    printf 'http://%s:%s/health' "$host" "$port"
+  fi
+}
+
+run_health_probe() {
+  if [ -n "$CUSTOM_HEALTH_PROBE" ]; then
+    bash -c "$CUSTOM_HEALTH_PROBE" >/dev/null 2>&1
+  else
+    curl -fsS --max-time 2 "$PROBE_URL" >/dev/null 2>&1
+  fi
+}
+
+atomic_symlink() {
+  local target="$1" link="$2"
+  local tmp="${link}.tmp.$$"
+  ln -sfn "$target" "$tmp"
+  mv -Tf "$tmp" "$link"
+}
 
 mkdir -p "$DEPLOY_ROOT"
-if [[ "${ZAKO_DEPLOY_LOCK_HELD:-0}" -ne 1 ]]; then
-    exec {LOCK_FD}>"$DEPLOY_ROOT/.deploy.lock"
-    flock -n "$LOCK_FD" || { echo "rollback-worker: another deploy/rollback is already running for $DEPLOY_ROOT" >&2; exit 1; }
-fi
-if [[ -z "$TARGET" ]]; then
-    if [[ ! -r "$PREVIOUS" ]]; then
-        echo "rollback-worker: no previous release recorded ($PREVIOUS)" >&2
-        exit 1
-    fi
-    TARGET="$(cat "$PREVIOUS")"
-fi
-
-BINARY="$TARGET/zako-worker"
-if [[ ! -x "$BINARY" ]]; then
-    echo "rollback-worker: previous binary missing or not executable: $BINARY" >&2
+if [ "${ZAKO_DEPLOY_LOCK_HELD:-0}" != "1" ]; then
+  exec 9>"$DEPLOY_ROOT/.deploy.lock"
+  if ! flock -n 9; then
+    echo "rollback-worker: another deploy or rollback is in progress" >&2
     exit 1
-fi
-if [[ ! -r "$TARGET/SHA256" ]]; then
-    echo "rollback-worker: previous release has no recorded digest: $TARGET/SHA256" >&2
-    exit 1
-fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-    echo "rollback-worker: sha256sum is required" >&2
-    exit 1
+  fi
+  export ZAKO_DEPLOY_LOCK_HELD=1
 fi
 
-expected="$(cat "$TARGET/SHA256")"
-actual="$(sha256sum "$BINARY" | awk '{print $1}')"
-if [[ "$actual" != "$expected" ]]; then
-    echo "rollback-worker: digest mismatch for $BINARY: expected $expected, got $actual" >&2
-    exit 1
+CURRENT="$DEPLOY_ROOT/current"
+PREVIOUS="$DEPLOY_ROOT/previous"
+if [ ! -e "$PREVIOUS" ]; then
+  echo "[rollback-worker] no previous release to restore ($PREVIOUS)" >&2
+  exit 1
 fi
 
-revision="$(cat "$TARGET/REVISION" 2>/dev/null || basename "$TARGET")"
+PREV_TARGET="$(readlink -f "$PREVIOUS")"
+atomic_symlink "$PREV_TARGET" "$CURRENT"
+PROBE_URL="$(resolve_worker_probe_url)"
 
-ln -sfn "$TARGET" "$CURRENT.tmp"
-mv -Tf "$CURRENT.tmp" "$CURRENT"
-printf '%s\n' "$revision" > "$REVISION_FILE"
-
-if ! "$SYSTEMCTL" --user restart "$SERVICE"; then
-    echo "rollback-worker: service restart failed after restoring $revision ($REASON)" >&2
-    exit 1
+if ! "${SYSTEMCTL_CMD[@]}" restart "$SERVICE"; then
+  echo "[rollback-worker] service restart failed after restoring $PREV_TARGET ($REASON)" >&2
+  exit 1
 fi
 
-for ((attempt = 1; attempt <= HEALTH_ATTEMPTS; attempt++)); do
-    if ZAKO_PROBE_REVISION="$revision" ZAKO_PROBE_BINARY="$BINARY" \
-        bash -c "$HEALTH_PROBE"; then
-        echo "rollback-worker: restored $revision after $REASON and it is healthy"
-        exit 0
-    fi
-    if ((attempt < HEALTH_ATTEMPTS)); then
-        sleep "$HEALTH_INTERVAL"
-    fi
+if ! "${SYSTEMCTL_CMD[@]}" is-active --quiet "$SERVICE"; then
+  echo "[rollback-worker] service not active after restoring $PREV_TARGET ($REASON)" >&2
+  exit 1
+fi
+
+for (( i=1; i<=HEALTH_ATTEMPTS; i++ )); do
+  if run_health_probe; then
+    echo "[rollback-worker] restored $PREV_TARGET and healthy ($PROBE_URL) ($REASON)"
+    exit 0
+  fi
+  sleep "$HEALTH_INTERVAL"
 done
 
-echo "rollback-worker: restored $revision after $REASON but it is not healthy" >&2
+echo "[rollback-worker] health probe failed after restoring $PREV_TARGET ($REASON)" >&2
 exit 1

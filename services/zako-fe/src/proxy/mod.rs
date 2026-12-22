@@ -329,6 +329,63 @@ pub async fn handle_cluster_deregister(
     )
 }
 
+/// Handle `POST /internal/cluster/kv-delta` (forwarded `ZkipMessage::KvDelta`).
+pub async fn handle_cluster_kv_delta(
+    state: Arc<FeState>,
+    headers: &HeaderMap,
+    body_bytes: Bytes,
+) -> Response<RespBody> {
+    if let Some(auth) = &state.auth {
+        let provided = headers
+            .get("x-zako-worker-secret")
+            .and_then(|v| v.to_str().ok());
+        if !auth.verify_worker_header(provided) {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                error_envelope("invalid worker secret", "auth_error", None, "invalid_worker_secret"),
+            );
+        }
+    }
+    let payload: Value = serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}));
+    let Some(name) = payload
+        .get("node_id")
+        .or_else(|| payload.get("name"))
+        .or_else(|| payload.get("node"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            error_envelope("Field 'node_id' is required", "invalid_request_error", Some("node_id"), "missing_parameter"),
+        );
+    };
+    let model_id = payload
+        .get("model_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let clear = payload.get("clear").and_then(Value::as_bool).unwrap_or(false);
+    let inserted: Vec<u64> = payload
+        .get("inserted")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    let evicted: Vec<u64> = payload
+        .get("evicted")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    let count = state
+        .cluster
+        .apply_kv_delta(name, model_id, clear, &inserted, &evicted);
+    json_response(
+        StatusCode::OK,
+        json!({"status": "ok", "node": name, "prefix_blocks": count}).to_string(),
+    )
+}
+
+
 /// Normalize a model metadata object so `/v1/models` always exposes complete,
 /// consistent capability fields matching Python `model_discovery.public_model` + `chat_ui.js`.
 fn normalize_public_model(

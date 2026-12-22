@@ -270,17 +270,32 @@ fn fail_pending_waiters(drained: HashMap<u64, PendingReq>, err_msg: &str) {
     }
 }
 
+static KV_DELTA_TX: std::sync::OnceLock<tokio::sync::mpsc::Sender<(String, zako_ipc::KvDelta)>> =
+    std::sync::OnceLock::new();
+
+/// Register a non-blocking channel sink that forwards engine `ZkipMessage::KvDelta`
+/// frames to the cluster gateway without ever stalling inference.
+pub fn install_kv_delta_sender(tx: tokio::sync::mpsc::Sender<(String, zako_ipc::KvDelta)>) {
+    let _ = KV_DELTA_TX.set(tx);
+}
+
 fn spawn_reader_task(
     mut reader: ZkipReader,
     pending: Arc<std::sync::Mutex<PendingTable>>,
     alive: Arc<AtomicBool>,
     slots: Arc<Semaphore>,
+    model_id: String,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             match reader.read_frame().await {
                 Ok(frame) => {
-                    if matches!(frame.message, ZkipMessage::KvDelta(_)) {
+                    if let ZkipMessage::KvDelta(delta) = frame.message {
+                        if delta.clear || !delta.inserted.is_empty() || !delta.evicted.is_empty() {
+                            if let Some(tx) = KV_DELTA_TX.get() {
+                                let _ = tx.try_send((model_id.clone(), delta));
+                            }
+                        }
                         continue;
                     }
                     let req_id = frame.req_id;
@@ -456,6 +471,7 @@ impl EngineHandle {
             Arc::clone(&pending),
             Arc::clone(&alive),
             Arc::clone(&slots),
+            uds_path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_owned(),
         );
 
         Ok(Self {

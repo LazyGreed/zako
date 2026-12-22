@@ -39,3 +39,20 @@ engines/zako/zako-apx-bench
 target/
 services/zako-fe/target/
 engines/zako/zako-glimmer
+
+# Secrets, env files, databases & keys
+.env
+*.env
+*.db*
+*.sqlite*
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+
+# Local vision / quantized model artifacts
+*.g4vis
+*.glfp4
+*.glvis
+*.glas
+*.q4vis

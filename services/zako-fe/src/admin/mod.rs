@@ -1803,8 +1803,8 @@ pub fn handle_admin_route_with_peer(
             .get("password")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if effective_pw.len() < 8 {
-            return Some(bad_req("password must be at least 8 characters"));
+        if effective_pw.trim().len() < 8 {
+            return Some(bad_req("password must be at least 8 non-whitespace characters"));
         }
         let pw_hash = match hash_password(effective_pw) {
             Ok(h) => Some(h),

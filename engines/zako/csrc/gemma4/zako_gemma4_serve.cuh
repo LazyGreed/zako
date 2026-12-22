@@ -146,6 +146,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
         bool prefill_started = false;
         int  prefill_cached_len = 0;
         int  prefill_pos = 0;
+    int prefill_skip_count = 0;
         std::chrono::steady_clock::time_point t_pf0{};
 
         // Multimodal vision/audio prefill state (nullptr/false for text-only requests)
@@ -591,7 +592,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
             r.has_next_tok = false;
             r.prefill_started = false;
             r.prefill_cached_len = 0;
-            r.prefill_pos = 0;
+            r.prefill_pos = 0; r.prefill_skip_count = 0;
             r.plan = std::move(req.plan);
             r.has_vision = req.has_vision;
             r.vis_pkt = std::move(req.vis_pkt);
@@ -1171,25 +1172,47 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
         //    - Run 1 chunk per outer-loop tick (interleave_chunk when decode is active, full
         //      chunk_cap when decode is idle) so newly arriving short requests on UDS are
         //      admitted within one chunk without losing cold-prefill throughput.
+        static const int srpt_max_wait_chunks = []() {
+            const char* env = std::getenv("ZAKO_GEMMA4_SRPT_MAX_WAIT_CHUNKS");
+            return std::max(1, (env && env[0] != '\0') ? std::atoi(env) : 4);
+        }();
         int active_decode_count = 0;
+        int prefill_candidate_count = 0;
         int best_prefill_sid = -1;
         int best_prefill_rem = INT32_MAX;
+        int starved_sid = -1;
+        int max_skip_seen = -1;
         for (int sid = 0; sid < total_kv_slots; ++sid) {
             if (slot_retention.state(sid) != SlotRetentionState::ACTIVE) continue;
             const auto& st = slots[static_cast<size_t>(sid)];
             if (st.status == zako_grammar::SlotStatus::DECODE) {
                 active_decode_count++;
             } else if (st.status == zako_grammar::SlotStatus::PREFILL) {
+                prefill_candidate_count++;
                 const auto& r_cand = rt[static_cast<size_t>(sid)];
                 const int plen = static_cast<int>(st.prompt_tokens.size());
                 const int pos = r_cand.prefill_started
                     ? r_cand.prefill_pos
                     : std::min(std::max(0, plen - 1), std::max(0, r_cand.prematched_reuse_len));
                 const int rem = std::max(0, plen - pos);
+                if (r_cand.prefill_skip_count >= srpt_max_wait_chunks &&
+                    r_cand.prefill_skip_count > max_skip_seen) {
+                    max_skip_seen = r_cand.prefill_skip_count;
+                    starved_sid = sid;
+                }
                 if (rem < best_prefill_rem) {
                     best_prefill_rem = rem;
                     best_prefill_sid = sid;
                 }
+            }
+        }
+        if (starved_sid >= 0) best_prefill_sid = starved_sid;
+        if (best_prefill_sid >= 0) {
+            for (int sid = 0; sid < total_kv_slots; ++sid) {
+                if (slot_retention.state(sid) != SlotRetentionState::ACTIVE) continue;
+                if (slots[static_cast<size_t>(sid)].status != zako_grammar::SlotStatus::PREFILL) continue;
+                if (sid == best_prefill_sid) rt[static_cast<size_t>(sid)].prefill_skip_count = 0;
+                else                         rt[static_cast<size_t>(sid)].prefill_skip_count++;
             }
         }
 
@@ -1312,9 +1335,11 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                 }
                 r.prefill_pos += c;
                 last_h_norm_slot = -1;
-                // Yield after 1 chunk (chunk_cap when idle, interleave_chunk when decoding)
-                // so UDS admission + SRPT can preempt long prefills for short interactive turns.
-                break;
+                // Yield after 1 chunk when decode is active or other prefills/pending work wait;
+                // when decode is idle and this is the sole prefill, keep streaming without loop overhead.
+                if (active_decode_count > 0 || prefill_candidate_count > 1 || !pending.empty()) {
+                    break;
+                }
             }
             if (prefill_oom) {
                 break;

@@ -219,10 +219,11 @@ __global__ void glimmer_qk_norm_rope_kv_write_kernel(
 
     // Split-half NeoX RoPE on sliding layers ONLY (global layers are NoPE!)
     if (is_sliding) {
-        float inv_freq = powf(rope_theta, -static_cast<float>(2 * tid) / static_cast<float>(head_dim));
-        float angle = static_cast<float>(pos) * inv_freq;
-        float c, s;
-        __sincosf(angle, &s, &c);
+        double inv_freq = pow(static_cast<double>(rope_theta), -static_cast<double>(2 * tid) / static_cast<double>(head_dim));
+        double angle = static_cast<double>(pos) * inv_freq;
+        double cd, sd;
+        sincos(angle, &sd, &cd);
+        float c = static_cast<float>(cd), s = static_cast<float>(sd);
         float rx0 = x0 * c - x1 * s;
         float rx1 = x1 * c + x0 * s;
         x0 = rx0;
@@ -765,10 +766,11 @@ __global__ void glimmer_batched_qk_norm_rope_kv_write_kernel(
     x1 *= inv_rms;
 
     if (is_sliding) {
-        float inv_freq = powf(rope_theta, -static_cast<float>(2 * tid) / static_cast<float>(head_dim));
-        float angle = static_cast<float>(pos) * inv_freq;
-        float c, s;
-        __sincosf(angle, &s, &c);
+        double inv_freq = pow(static_cast<double>(rope_theta), -static_cast<double>(2 * tid) / static_cast<double>(head_dim));
+        double angle = static_cast<double>(pos) * inv_freq;
+        double cd, sd;
+        sincos(angle, &sd, &cd);
+        float c = static_cast<float>(cd), s = static_cast<float>(sd);
         float rx0 = x0 * c - x1 * s;
         float rx1 = x1 * c + x0 * s;
         x0 = rx0;
@@ -986,10 +988,11 @@ __global__ void glimmer_qk_norm_rope_kv_write_fp8_kernel(
     x1 *= inv_rms;
 
     if (is_sliding) {
-        float inv_freq = powf(rope_theta, -static_cast<float>(2 * tid) / static_cast<float>(head_dim));
-        float angle = static_cast<float>(pos) * inv_freq;
-        float c, s;
-        __sincosf(angle, &s, &c);
+        double inv_freq = pow(static_cast<double>(rope_theta), -static_cast<double>(2 * tid) / static_cast<double>(head_dim));
+        double angle = static_cast<double>(pos) * inv_freq;
+        double cd, sd;
+        sincos(angle, &sd, &cd);
+        float c = static_cast<float>(cd), s = static_cast<float>(sd);
         float rx0 = x0 * c - x1 * s;
         float rx1 = x1 * c + x0 * s;
         x0 = rx0;
@@ -1233,10 +1236,11 @@ __global__ void glimmer_batched_qk_norm_rope_kv_write_fp8_kernel(
     x1 *= inv_rms;
 
     if (is_sliding) {
-        float inv_freq = powf(rope_theta, -static_cast<float>(2 * tid) / static_cast<float>(head_dim));
-        float angle = static_cast<float>(pos) * inv_freq;
-        float c, s;
-        __sincosf(angle, &s, &c);
+        double inv_freq = pow(static_cast<double>(rope_theta), -static_cast<double>(2 * tid) / static_cast<double>(head_dim));
+        double angle = static_cast<double>(pos) * inv_freq;
+        double cd, sd;
+        sincos(angle, &sd, &cd);
+        float c = static_cast<float>(cd), s = static_cast<float>(sd);
         float rx0 = x0 * c - x1 * s;
         float rx1 = x1 * c + x0 * s;
         x0 = rx0;

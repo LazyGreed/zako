@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use super::ClusterNode;
 
+pub const DEFAULT_SESSION_IDLE_EVICT_MIN_AGE_SECS: u64 = 5;
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 300;
 pub const DEFAULT_SESSION_QUEUE_TIMEOUT_MS: u64 = 2_000;
 pub const DEFAULT_PREFIX_HIT_RATE_MIN: f64 = 0.30;
@@ -21,6 +22,7 @@ pub struct SessionConfig {
     pub hit_rate_min_samples: usize,
     pub hit_rate_window_size: usize,
     pub hit_rate_window_ttl: Duration,
+    pub idle_evict_min_age: Duration,
 }
 
 impl Default for SessionConfig {
@@ -33,6 +35,7 @@ impl Default for SessionConfig {
             hit_rate_min_samples: DEFAULT_PREFIX_HIT_MIN_SAMPLES,
             hit_rate_window_size: DEFAULT_PREFIX_HIT_WINDOW_SIZE,
             hit_rate_window_ttl: Duration::from_secs(DEFAULT_PREFIX_HIT_WINDOW_TTL_SECS),
+            idle_evict_min_age: Duration::from_secs(DEFAULT_SESSION_IDLE_EVICT_MIN_AGE_SECS),
         }
     }
 }
@@ -69,6 +72,11 @@ impl SessionConfig {
                 if n > 0 {
                     cfg.hit_rate_min_samples = n;
                 }
+            }
+        }
+        if let Ok(raw) = std::env::var("ZAKO_FE_SESSION_IDLE_EVICT_MIN_AGE_SECS") {
+            if let Ok(secs) = raw.trim().parse::<u64>() {
+                cfg.idle_evict_min_age = Duration::from_secs(secs);
             }
         }
         cfg
@@ -111,14 +119,23 @@ impl PoolSessionState {
         });
     }
 
-    fn evict_oldest_idle(&mut self) -> bool {
-        let oldest_idle = self
+    fn evict_oldest_idle(&mut self, now: Instant, min_age: Duration) -> bool {
+        let eligible_oldest = self
             .sessions
             .iter()
-            .filter(|(_, entry)| entry.in_flight == 0)
+            .filter(|(_, entry)| {
+                entry.in_flight == 0 && now.saturating_duration_since(entry.last_seen) >= min_age
+            })
             .min_by_key(|(_, entry)| entry.last_seen)
             .map(|(hash, _)| *hash);
-        if let Some(hash) = oldest_idle {
+        let target = eligible_oldest.or_else(|| {
+            self.sessions
+                .iter()
+                .filter(|(_, entry)| entry.in_flight == 0)
+                .min_by_key(|(_, entry)| entry.last_seen)
+                .map(|(hash, _)| *hash)
+        });
+        if let Some(hash) = target {
             self.sessions.remove(&hash);
             return true;
         }
@@ -276,7 +293,7 @@ impl SessionTracker {
         } else {
             if cap > 0 {
                 while pool.sessions.len() >= cap {
-                    if !pool.evict_oldest_idle() {
+                    if !pool.evict_oldest_idle(now, self.config.idle_evict_min_age) {
                         break;
                     }
                 }

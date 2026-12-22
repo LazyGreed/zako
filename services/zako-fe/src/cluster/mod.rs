@@ -446,6 +446,49 @@ pub struct WarmScheduleDecision {
     pub local_hhmm: String,
 }
 
+pub const MAX_PREFIX_BLOCKS_PER_NODE: usize = 16_384;
+
+#[derive(Debug, Default)]
+struct NodePrefixBlocks {
+    order: std::collections::VecDeque<(String, u64)>,
+    set: HashSet<(String, u64)>,
+}
+
+impl NodePrefixBlocks {
+    fn apply_delta(&mut self, model: &str, clear: bool, inserted: &[u64], evicted: &[u64], cap: usize) {
+        if clear {
+            if model.is_empty() {
+                self.order.clear();
+                self.set.clear();
+            } else {
+                self.set.retain(|(m, _)| m != model);
+                self.order.retain(|(m, _)| m != model);
+            }
+        }
+        for &h in evicted {
+            let key = (model.to_owned(), h);
+            if self.set.remove(&key) {
+                self.order.retain(|k| k != &key);
+            }
+        }
+        for &h in inserted {
+            let key = (model.to_owned(), h);
+            if self.set.insert(key.clone()) {
+                self.order.push_back(key);
+                while self.order.len() > cap {
+                    if let Some(old) = self.order.pop_front() {
+                        self.set.remove(&old);
+                    }
+                }
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ClusterStatus {
     pub node_count: usize,
@@ -453,6 +496,7 @@ pub struct ClusterStatus {
     pub routable_count: usize,
     pub total_active_requests: usize,
     pub total_free_slots: usize,
+    pub total_prefix_blocks: usize,
     pub models: Vec<String>,
     pub routing_groups: Vec<RoutingGroupState>,
     pub nodes: Vec<ClusterNode>,
@@ -474,6 +518,7 @@ struct ClusterInner {
     routing_groups: BTreeMap<String, RoutingGroupState>,
     warm_reconcile: HashMap<(String, String), WarmReconcileRecord>,
     warm_suppressed: HashSet<(String, String)>,
+    prefix_blocks: BTreeMap<String, NodePrefixBlocks>,
 }
 
 impl ClusterInner {
@@ -518,6 +563,7 @@ impl ClusterState {
                 routing_groups: BTreeMap::new(),
                 warm_reconcile: HashMap::new(),
                 warm_suppressed: HashSet::new(),
+                prefix_blocks: BTreeMap::new(),
             })),
             rr_cursor: Arc::new(AtomicUsize::new(0)),
             serial_models: Arc::new(serial::parse_models(
@@ -840,16 +886,41 @@ impl ClusterState {
         let routable_count = nodes.iter().filter(|n| n.is_routable()).count();
         let total_active_requests = nodes.iter().map(|n| n.active_requests).sum();
         let total_free_slots = nodes.iter().map(|n| n.free_slots).sum();
+        let total_prefix_blocks = self.prefix_block_counts().values().sum();
         ClusterStatus {
             node_count: nodes.len(),
             healthy_count,
             routable_count,
             total_active_requests,
             total_free_slots,
+            total_prefix_blocks,
             models,
             routing_groups,
             nodes,
         }
+    }
+
+    pub fn apply_kv_delta(
+        &self,
+        node_name: &str,
+        model_id: &str,
+        clear: bool,
+        inserted: &[u64],
+        evicted: &[u64],
+    ) -> usize {
+        let mut inner = self.inner.write().unwrap();
+        let entry = inner.prefix_blocks.entry(node_name.to_owned()).or_default();
+        entry.apply_delta(model_id, clear, inserted, evicted, MAX_PREFIX_BLOCKS_PER_NODE);
+        entry.len()
+    }
+
+    pub fn prefix_block_counts(&self) -> BTreeMap<String, usize> {
+        let inner = self.inner.read().unwrap();
+        inner
+            .prefix_blocks
+            .iter()
+            .map(|(k, v)| (k.clone(), v.len()))
+            .collect()
     }
 
     fn record_probe_ok(&self, target: &ClusterNode, body: Option<&Value>, now_secs: f64) -> Option<ClusterNode> {
@@ -2687,6 +2758,7 @@ mod tests {
             hit_rate_min_samples: 4,
             hit_rate_window_size: 8,
             hit_rate_window_ttl: Duration::from_secs(60),
+            idle_evict_min_age: Duration::from_secs(0),
         });
         cluster.apply_heartbeat(
             "node-a",

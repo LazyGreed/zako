@@ -25,7 +25,7 @@ use crate::auth::{AuthError, Authenticator};
 use crate::cluster::ClusterState;
 use crate::config::FeConfig;
 use crate::proxy::{
-    handle_anthropic_count_tokens, handle_audio_transcription, handle_cluster_deregister,
+    handle_anthropic_count_tokens, handle_audio_transcription, handle_cluster_deregister, handle_cluster_kv_delta,
     handle_cluster_drain, handle_cluster_heartbeat, handle_inference, handle_list_models,
 };
 use crate::router::{estimate_prompt_tokens_from_json, WorkerPool, WorkerSnapshot};
@@ -508,6 +508,14 @@ async fn handle_request_inner(
                 out.push_str(&format!("zako_fe_prefix_hit_ratio{{node=\"{nm}\",model=\"{ml}\"}} {ratio:.6}\n"));
             }
         }
+        let prefix_counts = state.cluster.prefix_block_counts();
+        if !prefix_counts.is_empty() {
+            out.push_str("# HELP zako_fe_node_prefix_blocks Tracked KV prefix block hashes per node.\n# TYPE zako_fe_node_prefix_blocks gauge\n");
+            for (node_name, count) in &prefix_counts {
+                let nm = prom_escape(node_name);
+                out.push_str(&format!("zako_fe_node_prefix_blocks{{node=\"{nm}\"}} {count}\n"));
+            }
+        }
         out.push_str("# HELP zako_fe_worker_in_flight In-flight proxy requests per worker.\n# TYPE zako_fe_worker_in_flight gauge\n");
         out.push_str("# HELP zako_fe_worker_requests_total Total proxy requests per worker.\n# TYPE zako_fe_worker_requests_total counter\n");
         out.push_str("# HELP zako_fe_sse_chunks_total Total SSE chunks streamed per worker.\n# TYPE zako_fe_sse_chunks_total counter\n");
@@ -634,6 +642,9 @@ async fn handle_request_inner(
         }
         if method == Method::POST && path == "/internal/cluster/deregister" {
             return Ok(handle_cluster_deregister(state, &orig_headers, body_bytes).await);
+        }
+        if method == Method::POST && path == "/internal/cluster/kv-delta" {
+            return Ok(handle_cluster_kv_delta(state, &orig_headers, body_bytes).await);
         }
         if method == Method::GET && (path == "/v1/models" || path == "/models") {
             return Ok(handle_list_models(state, &orig_headers));

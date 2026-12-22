@@ -416,18 +416,16 @@
         showToast("User updated.", "ok");
       } else {
         const rawPw = ((document.getElementById("u-password") || {}).value || "");
-        if (rawPw && rawPw.length < 6) {
-          errEl.textContent = "Initial password must be at least 6 characters (or leave blank for default).";
+        if (rawPw.trim().length < 8) {
+          errEl.textContent = "Initial password must be at least 8 non-whitespace characters.";
           errEl.hidden = false;
           return;
         }
         body.username = username;
-        if (rawPw) body.password = rawPw;
+        body.password = rawPw;
+        body.must_change_password = false;
         await apiRequest("POST", "/admin/api/users", body);
-        showToast(
-          rawPw ? "User " + username + " created." : "User " + username + " created (default password: zako666).",
-          "ok"
-        );
+        showToast("User " + username + " created.", "ok");
       }
       closeUserModal();
       await Z.refreshSummary(true);

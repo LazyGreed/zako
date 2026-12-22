@@ -119,6 +119,17 @@ impl ClusterClient {
         payload
     }
 
+    pub async fn send_kv_delta(&self, model_id: &str, delta: &zako_ipc::KvDelta) -> Result<(), String> {
+        let payload = json!({
+            "node_id": self.cfg.node_name,
+            "model_id": model_id,
+            "clear": delta.clear,
+            "inserted": delta.inserted,
+            "evicted": delta.evicted,
+        });
+        self.post_json("/internal/cluster/kv-delta", &payload).await
+    }
+
     async fn post_json(&self, path: &str, payload: &Value) -> Result<(), String> {
         let Some(base) = self.cfg.gateway_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(());

@@ -1,46 +1,86 @@
 #!/usr/bin/env bash
 # Atomic, SHA-256 digest-verified release deployer for zako-fe.
-# Stages into a temporary directory, validates the revision name, keeps the
-# previous symlink intact on same-revision redeploys, probes /health after
-# restart, and automatically rolls back via rollback-fe.sh on failure.
+# Stages into a temporary directory, validates revision + 64-hex SHA-256,
+# acquires flock, atomically swaps current symlink, probes /health via direct
+# curl argv, and automatically rolls back via rollback-fe.sh on failure.
 set -euo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEPLOY_ROOT="${ZAKO_FE_DEPLOY_ROOT:-$HOME/.local/share/zako-fe}"
 SERVICE="${ZAKO_FE_SERVICE:-zako-fe.service}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
+HEALTH_ATTEMPTS="${ZAKO_FE_HEALTH_ATTEMPTS:-15}"
+HEALTH_INTERVAL="${ZAKO_FE_HEALTH_INTERVAL:-1}"
+CUSTOM_HEALTH_PROBE="${ZAKO_FE_HEALTH_PROBE:-}"
+REVISION=""
+BINARY=""
+EXPECTED_SHA256=""
+NO_RESTART=0
+
+read -r -a SYSTEMCTL_CMD <<< "$SYSTEMCTL"
+if [[ ! " ${SYSTEMCTL_CMD[*]} " =~ " --user " ]] && [[ ! " ${SYSTEMCTL_CMD[*]} " =~ " --system " ]]; then
+  SYSTEMCTL_CMD+=(--user)
+fi
+
+strip_quotes() {
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  if [[ "$v" =~ ^\"(.*)\"$ ]]; then
+    v="${BASH_REMATCH[1]}"
+  elif [[ "$v" =~ ^\'(.*)\'$ ]]; then
+    v="${BASH_REMATCH[1]}"
+  fi
+  printf '%s' "$v"
+}
+
 resolve_fe_probe_url() {
   local listen="${ZAKO_FE_LISTEN:-}" env_file="${ZAKO_FE_ENV_FILE:-$HOME/.config/zako/fe.env}"
   if [ -z "$listen" ] && [ -r "$env_file" ]; then
-    listen="$(awk -F= '/^ZAKO_FE_LISTEN=/{sub(/^[^=]*=/,""); print; exit}' "$env_file")"
+    listen="$(awk -F= '/^ZAKO_FE_LISTEN=/{sub(/^[^=]*=/,""); val=$0} END{print val}' "$env_file")"
   fi
-  listen="${listen:-127.0.0.1:8990}"
+  listen="$(strip_quotes "${listen:-127.0.0.1:8990}")"
   local host port
-  if [[ "$listen" =~ ^\[([^]]+)\]:([0-9]+)$ ]]; then
+  if [[ "$listen" =~ ^\[([0-9A-Fa-f:.]+)\]:([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"
+  elif [[ "$listen" =~ ^([A-Za-z0-9._-]+):([0-9]+)$ ]]; then
     host="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"
   else
-    host="${listen%:*}"; port="${listen##*:}"
+    echo "deploy-fe: invalid ZAKO_FE_LISTEN value: $listen" >&2
+    return 1
+  fi
+  if (( port < 1 || port > 65535 )); then
+    echo "deploy-fe: port out of range: $port" >&2
+    return 1
   fi
   case "$host" in
     0.0.0.0|"") host="127.0.0.1" ;;
     ::) host="::1" ;;
   esac
   if [[ "$host" == *:* ]]; then
-    printf 'http://[%s]:%s/ready' "$host" "$port"
+    printf 'http://[%s]:%s/health' "$host" "$port"
   else
-    printf 'http://%s:%s/ready' "$host" "$port"
+    printf 'http://%s:%s/health' "$host" "$port"
   fi
 }
-HEALTH_PROBE="${ZAKO_FE_HEALTH_PROBE:-curl -fsS --max-time 2 $(resolve_fe_probe_url)}" 
-HEALTH_ATTEMPTS="${ZAKO_FE_HEALTH_ATTEMPTS:-10}"
-HEALTH_INTERVAL="${ZAKO_FE_HEALTH_INTERVAL:-1}"
-REVISION=""
-BINARY=""
-EXPECTED_SHA256=""
-NO_RESTART=0
+
+run_health_probe() {
+  if [ -n "$CUSTOM_HEALTH_PROBE" ]; then
+    bash -c "$CUSTOM_HEALTH_PROBE" >/dev/null 2>&1
+  else
+    curl -fsS --max-time 2 "$PROBE_URL" >/dev/null 2>&1
+  fi
+}
+
+atomic_symlink() {
+  local target="$1" link="$2"
+  local tmp="${link}.tmp.$$"
+  ln -sfn "$target" "$tmp"
+  mv -Tf "$tmp" "$link"
+}
 
 usage() {
-  echo "Usage: $0 --revision <rev> --binary <path> --sha256 <hex> [--deploy-root <dir>] [--no-restart]" >&2
+  echo "Usage: $0 --revision <rev> --binary <path> --sha256 <hex64> [--deploy-root <dir>] [--no-restart]" >&2
 }
 
 while [ "$#" -gt 0 ]; do
@@ -59,152 +99,106 @@ done
   usage
   exit 2
 }
-if [[ ! "$REVISION" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$REVISION" =~ ^\.+$ ]]; then
-  echo "deploy-fe: invalid revision name: $REVISION" >&2
-  exit 2
-fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  echo "deploy-fe: sha256sum is required" >&2
-  exit 2
-fi
 
-EXPECTED_SHA256="${EXPECTED_SHA256,,}"
-
-actual_sha="$(sha256sum "$BINARY" | awk '{print $1}')"
-if [ "${actual_sha,,}" != "$EXPECTED_SHA256" ]; then
-  echo "deploy-fe: SHA-256 mismatch: expected $EXPECTED_SHA256, got $actual_sha" >&2
-  exit 1
+if [[ ! "$REVISION" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "deploy-fe: invalid revision: $REVISION" >&2
+  exit 2
 fi
 
 EXPECTED_SHA256="${EXPECTED_SHA256,,}"
 if [[ ! "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-  echo "deploy-fe: invalid SHA-256 digest (expected 64 hex chars)" >&2
+  echo "deploy-fe: expected 64-hex sha256 digest" >&2
   exit 2
 fi
-mkdir -p "$DEPLOY_ROOT"
-exec {LOCK_FD}>"$DEPLOY_ROOT/.deploy.lock"
-flock -n "$LOCK_FD" || { echo "deploy-fe: another deploy/rollback is already running for $DEPLOY_ROOT" >&2; exit 1; }
-export ZAKO_DEPLOY_LOCK_HELD=1
-RELEASES="$DEPLOY_ROOT/releases" 
-CURRENT="$DEPLOY_ROOT/current"
-PREVIOUS="$DEPLOY_ROOT/previous"
 
-prev=""
-if [ -L "$CURRENT" ]; then
-  prev="$(readlink -f "$CURRENT" 2>/dev/null || readlink "$CURRENT")"
-fi
-prior_previous=""
-if [ -L "$PREVIOUS" ]; then
-  prior_previous="$(readlink -f "$PREVIOUS" 2>/dev/null || readlink "$PREVIOUS")"
-fi
-
-probe_health() {
-  local release="$1" rev="$2" attempt
-  for ((attempt = 1; attempt <= HEALTH_ATTEMPTS; attempt++)); do
-    if ZAKO_PROBE_REVISION="$rev" ZAKO_PROBE_BINARY="$release/zako-fe" \
-      bash -c "$HEALTH_PROBE"; then
-      return 0
-    fi
-    if ((attempt < HEALTH_ATTEMPTS)); then
-      sleep "$HEALTH_INTERVAL"
-    fi
-  done
-  return 1
-}
-
-restore_previous_link() {
-  rm -f "$PREVIOUS.next"
-  if [ -n "$prior_previous" ]; then
-    ln -sfn "$prior_previous" "$PREVIOUS.next"
-    mv -Tf "$PREVIOUS.next" "$PREVIOUS"
-  else
-    rm -f "$PREVIOUS"
-  fi
-}
-
-restore_on_failure() {
-  local reason="$1"
-  rm -f "$CURRENT.next"
-  if [ -n "$prev" ] && [ -x "$prev/zako-fe" ] && [ -r "$prev/SHA256SUMS" ]; then
-    if ZAKO_FE_DEPLOY_ROOT="$DEPLOY_ROOT" \
-      ZAKO_FE_SERVICE="$SERVICE" \
-      SYSTEMCTL="$SYSTEMCTL" \
-      ZAKO_FE_HEALTH_PROBE="$HEALTH_PROBE" \
-      ZAKO_FE_HEALTH_ATTEMPTS="$HEALTH_ATTEMPTS" \
-      ZAKO_FE_HEALTH_INTERVAL="$HEALTH_INTERVAL" \
-      "$SELF_DIR/rollback-fe.sh" --to "$prev" --reason "$reason"; then
-      restore_previous_link
-      echo "[deploy-fe] rollback to $(basename "$prev") succeeded ($reason)" >&2
-      return 0
-    fi
-    echo "[deploy-fe] ROLLBACK FAILED for $prev ($reason)" >&2
-    return 1
-  fi
-  rm -f "$CURRENT"
-  if [ -n "$prev" ]; then
-    ln -sfn "$prev" "$CURRENT.next"
-    mv -Tf "$CURRENT.next" "$CURRENT"
-  fi
-  restore_previous_link
-  if [ -n "$prev" ]; then
-    if "$SYSTEMCTL" --user restart "$SERVICE"; then
-      echo "[deploy-fe] restored prior link $prev ($reason)" >&2
-      return 0
-    fi
-    echo "[deploy-fe] ROLLBACK FAILED: restart of restored $prev failed ($reason)" >&2
-    return 1
-  fi
-  echo "[deploy-fe] no previous release; restored empty install state ($reason)" >&2
-  return 0
-}
-
-mkdir -p "$RELEASES"
-staging="$(mktemp -d "$RELEASES/.staging.XXXXXX")"
-trap 'rm -rf "$staging"' EXIT
-
-install -m 0755 "$BINARY" "$staging/zako-fe"
-staged_sha="$(sha256sum "$staging/zako-fe" | awk '{print $1}')"
-if [ "$staged_sha" != "$EXPECTED_SHA256" ]; then
-  echo "deploy-fe: staged binary SHA-256 mismatch: expected $EXPECTED_SHA256, got $staged_sha" >&2
+ACTUAL_SHA256="$(sha256sum "$BINARY" | awk '{print $1}')"
+ACTUAL_SHA256="${ACTUAL_SHA256,,}"
+if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+  echo "deploy-fe: sha256 mismatch (expected $EXPECTED_SHA256, got $ACTUAL_SHA256)" >&2
   exit 1
 fi
-printf '%s  zako-fe\n' "$staged_sha" > "$staging/SHA256SUMS"
 
-rel_dir="$RELEASES/$REVISION"
-if [ -e "$rel_dir" ]; then
-  existing_expected="$(awk '$2 == "zako-fe" || $2 == "./zako-fe" { print $1; exit }' "$rel_dir/SHA256SUMS" 2>/dev/null || true)"
-  existing_actual="$(sha256sum "$rel_dir/zako-fe" 2>/dev/null | awk '{print $1}' || true)"
-  if [ "${existing_expected,,}" != "$EXPECTED_SHA256" ] || [ "${existing_actual,,}" != "$EXPECTED_SHA256" ]; then
-    echo "deploy-fe: release $REVISION already exists with a different digest" >&2
+PROBE_URL="$(resolve_fe_probe_url)"
+
+RELEASES_DIR="$DEPLOY_ROOT/releases"
+CURRENT="$DEPLOY_ROOT/current"
+PREVIOUS="$DEPLOY_ROOT/previous"
+mkdir -p "$RELEASES_DIR"
+
+if [ "${ZAKO_DEPLOY_LOCK_HELD:-0}" != "1" ]; then
+  exec 9>"$DEPLOY_ROOT/.deploy.lock"
+  if ! flock -n 9; then
+    echo "deploy-fe: another deploy or rollback is in progress" >&2
     exit 1
   fi
+  export ZAKO_DEPLOY_LOCK_HELD=1
+fi
+
+TARGET_DIR="$RELEASES_DIR/$REVISION"
+STAGE_DIR="$(mktemp -d "$RELEASES_DIR/.stage-${REVISION}.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+
+install -m 0755 "$BINARY" "$STAGE_DIR/zako-fe"
+printf '%s  zako-fe\n' "$ACTUAL_SHA256" > "$STAGE_DIR/SHA256SUMS"
+printf '%s\n' "$REVISION" > "$STAGE_DIR/REVISION"
+
+if [ -d "$TARGET_DIR" ]; then
+  OLD_DIR="$RELEASES_DIR/.replaced-${REVISION}.$$"
+  mv "$TARGET_DIR" "$OLD_DIR"
+  mv "$STAGE_DIR" "$TARGET_DIR"
+  rm -rf "$OLD_DIR"
 else
-  mv "$staging" "$rel_dir"
+  mv "$STAGE_DIR" "$TARGET_DIR"
 fi
-target="$(readlink -f "$rel_dir")"
+trap - EXIT
 
-# A redeploy of the active release must not clobber the previous rollback symlink.
-if [ -n "$prev" ] && [ "$prev" != "$target" ] && [ -x "$prev/zako-fe" ]; then
-  ln -sfn "$prev" "$PREVIOUS.next"
-  mv -Tf "$PREVIOUS.next" "$PREVIOUS"
+PREV_TARGET=""
+if [ -L "$CURRENT" ] || [ -e "$CURRENT" ]; then
+  PREV_TARGET="$(readlink -f "$CURRENT" 2>/dev/null || true)"
 fi
 
-ln -sfn "$target" "$CURRENT.next"
-mv -Tf "$CURRENT.next" "$CURRENT"
-echo "[deploy-fe] staged $REVISION ($actual_sha) -> $CURRENT"
-
-if [ "$NO_RESTART" -eq 0 ]; then
-  if ! "$SYSTEMCTL" --user restart "$SERVICE"; then
-    echo "[deploy-fe] service restart failed; restoring previous release" >&2
-    if restore_on_failure restart-failed; then exit 1; else exit 3; fi
-  fi
-  if ! "$SYSTEMCTL" --user is-active --quiet "$SERVICE"; then
-    echo "[deploy-fe] $SERVICE is not active after restart; restoring previous release" >&2
-    if restore_on_failure not-active; then exit 1; else exit 3; fi
-  fi
-  if ! probe_health "$target" "$REVISION"; then
-    echo "[deploy-fe] revision $REVISION failed health probe; restoring previous release" >&2
-    if restore_on_failure health-failed; then exit 1; else exit 3; fi
-  fi
-  echo "[deploy-fe] $SERVICE active and healthy"
+if [ "$NO_RESTART" -eq 0 ] && [ -n "$PREV_TARGET" ] && [ "$PREV_TARGET" != "$TARGET_DIR" ]; then
+  atomic_symlink "$PREV_TARGET" "$PREVIOUS"
 fi
+
+atomic_symlink "$TARGET_DIR" "$CURRENT"
+echo "[deploy-fe] staged $REVISION ($ACTUAL_SHA256) -> $CURRENT"
+
+if [ "$NO_RESTART" -eq 1 ]; then
+  exit 0
+fi
+
+trigger_rollback() {
+  local reason="$1"
+  echo "[deploy-fe] $reason; restoring previous release" >&2
+  if ZAKO_FE_DEPLOY_ROOT="$DEPLOY_ROOT" \
+     ZAKO_FE_SERVICE="$SERVICE" \
+     SYSTEMCTL="${SYSTEMCTL_CMD[*]}" \
+     ZAKO_FE_HEALTH_PROBE="$CUSTOM_HEALTH_PROBE" \
+     ZAKO_FE_HEALTH_ATTEMPTS="$HEALTH_ATTEMPTS" \
+     ZAKO_FE_HEALTH_INTERVAL="$HEALTH_INTERVAL" \
+     "$SELF_DIR/rollback-fe.sh" --reason "$reason"; then
+    exit 1
+  else
+    echo "[deploy-fe] ROLLBACK FAILED ($reason)" >&2
+    exit 3
+  fi
+}
+
+if ! "${SYSTEMCTL_CMD[@]}" restart "$SERVICE"; then
+  trigger_rollback "restart-failed"
+fi
+
+if ! "${SYSTEMCTL_CMD[@]}" is-active --quiet "$SERVICE"; then
+  trigger_rollback "service-not-active"
+fi
+
+for (( i=1; i<=HEALTH_ATTEMPTS; i++ )); do
+  if run_health_probe; then
+    echo "[deploy-fe] healthy ($PROBE_URL) on attempt $i/$HEALTH_ATTEMPTS"
+    exit 0
+  fi
+  sleep "$HEALTH_INTERVAL"
+done
+
+trigger_rollback "health-probe-failed"

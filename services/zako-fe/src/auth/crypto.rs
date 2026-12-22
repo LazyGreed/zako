@@ -126,9 +126,9 @@ mod tests {
 
     #[test]
     fn scrypt_verifies_python_hashlib_vector() {
-        let py_hash = "scrypt$0102030405060708090a0b0c0d0e0f10$cdef9db64beef32a3e5db3ebae0800b144d0170758c782deb51f81426fc5ec3f";
-        assert!(verify_password("zako666", py_hash));
-        assert!(!verify_password("zako667", py_hash));
+        let py_hash = "scrypt$0102030405060708090a0b0c0d0e0f10$740aa539aec478bf13e8e3c7ad29bace7667db23e0853a0446c8da355426b527";
+        assert!(verify_password("test-vector-pw", py_hash));
+        assert!(!verify_password("test-vector-pX", py_hash));
     }
 
     #[test]

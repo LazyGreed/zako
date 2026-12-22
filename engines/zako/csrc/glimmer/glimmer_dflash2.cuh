@@ -82,10 +82,11 @@ __global__ void dflash2_head_rmsnorm_rope_kernel(
     x1 = x1 * inv_rms * __bfloat162float(w[tid + half_d]);
 
     int pos = pos_start + b;
-    float inv_freq = powf(rope_theta, -static_cast<float>(2 * tid) / static_cast<float>(head_dim));
-    float angle = static_cast<float>(pos) * inv_freq;
-    float c, s;
-    __sincosf(angle, &s, &c);
+    double inv_freq = pow(static_cast<double>(rope_theta), -static_cast<double>(2 * tid) / static_cast<double>(head_dim));
+    double angle = static_cast<double>(pos) * inv_freq;
+    double cd, sd;
+    sincos(angle, &sd, &cd);
+    float c = static_cast<float>(cd), s = static_cast<float>(sd);
     xh[tid]          = x0 * c - x1 * s;
     xh[tid + half_d] = x1 * c + x0 * s;
 }

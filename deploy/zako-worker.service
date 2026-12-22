@@ -10,7 +10,7 @@
 #   systemctl --user enable --now zako-worker.service
 #
 # Notes:
-#   - WorkingDirectory defaults to %h/zako. If your checkout lives elsewhere,
+#   - WorkingDirectory defaults to %h/gemini-workspace/zako. If your checkout lives elsewhere,
 #     override it in a user drop-in (~/.config/systemd/user/zako-worker.service.d/).
 #   - Optional MemoryMax=: consider setting MemoryMax= (e.g. 96G–110G via drop-in)
 #     especially on unified-memory (UMA) hosts such as DGX GB10 to reduce host OOM risk.
@@ -30,7 +30,7 @@ Wants=network-online.target
 UMask=0077
 Type=notify
 WatchdogSec=30
-WorkingDirectory=%h/zako
+WorkingDirectory=%h/gemini-workspace/zako
 
 # Default worker & durability parameters (override in ~/.config/zako/worker.env)
 Environment=ZAKO_DEPLOY_ROOT=%h/.local/share/zako-worker
