@@ -661,12 +661,7 @@ inline void Gemma4Engine::forward_device(
 
         // 6) Output projection + post_attention_layernorm + residual add
         gemm_f8_dispatch(d_attn_out, dl.o_proj, d_o_out, B);
-        launch_rmsnorm(d_o_out, dl.post_attn_layernorm, d_o_out, B, D, cfg.rms_norm_eps, 1.0f, stream);
-        {
-            int total = B * D;
-            residual_add_scale_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
-                d_h, d_h, d_o_out, total, 1.0f);
-        }
+        launch_rmsnorm_residual_add_scale(d_h, d_o_out, dl.post_attn_layernorm, B, D, cfg.rms_norm_eps, 1.0f, stream);
 
         // 7) Shared MLP branch (NVFP4 GeGLU; Tensor Core BF16 GEMM for B >= 16)
         launch_rmsnorm(d_h, dl.pre_ff_layernorm, d_h_norm, B, D, cfg.rms_norm_eps, 1.0f, stream);
@@ -674,8 +669,7 @@ inline void Gemma4Engine::forward_device(
         gemm_nvfp4_dispatch(d_h_norm, dl.mlp_up, d_mlp_up, B);
         {
             int n_act = B * dl.mlp_gate.N;
-            geglu_tanh_kernel<<<(n_act + 255) / 256, 256, 0, stream>>>(
-                d_mlp_gate, d_mlp_up, d_mlp_act, n_act);
+            geglu_tanh_kernel<<<(n_act + 255) / 256, 256, 0, stream>>>(d_mlp_gate, d_mlp_up, d_mlp_act, n_act);
         }
         gemm_nvfp4_dispatch(d_mlp_act, dl.mlp_down, d_mlp_out, B);
         if (dl.post_ff_layernorm_1 != nullptr) {
@@ -791,37 +785,28 @@ inline void Gemma4Engine::forward_device(
                 moe_reduce_topk_kernel<<<(B * D + 255) / 256, 256, 0, stream>>>(
                     d_exp_down_out, d_moe_out, B, cfg.top_k_experts, D);
             } else {
-                dim3 g_gu((cfg.moe_intermediate_size + kWarpsPerBlock - 1) / kWarpsPerBlock, B * cfg.top_k_experts);
-                moe_nvfp4_gate_up_geglu_kernel<<<g_gu, kWarpsPerBlock * 32, 0, stream>>>(
-                    d_h_norm, d_topk_ids,
+                dim3 g_gu((cfg.moe_intermediate_size + kWarpsPerBlock * 2 - 1) / (kWarpsPerBlock * 2), B * cfg.top_k_experts);
+                moe_nvfp4_gate_up_geglu_kernel<<<g_gu, kWarpsPerBlock * 32, 0, stream>>>(d_h_norm, d_topk_ids,
                     dl.d_exp_gate_p, dl.d_exp_gate_s, dl.d_exp_gate_igs,
                     dl.d_exp_up_p, dl.d_exp_up_s, dl.d_exp_up_igs,
                     d_exp_act, B, cfg.top_k_experts, cfg.num_experts, cfg.moe_intermediate_size, D);
-                dim3 g_dn((D + kWarpsPerBlock - 1) / kWarpsPerBlock, B);
-                moe_nvfp4_down_accum_kernel<<<g_dn, kWarpsPerBlock * 32, 0, stream>>>(
-                    d_exp_act, d_topk_ids, d_topk_weights,
+                dim3 g_dn((D + kWarpsPerBlock * 2 - 1) / (kWarpsPerBlock * 2), B);
+                moe_nvfp4_down_accum_kernel<<<g_dn, kWarpsPerBlock * 32, 0, stream>>>(d_exp_act, d_topk_ids, d_topk_weights,
                     dl.d_exp_down_p, dl.d_exp_down_s, dl.d_exp_down_igs,
                     d_moe_out, B, cfg.top_k_experts, cfg.num_experts, D, cfg.moe_intermediate_size);
             }
 
             if (dl.post_ff_layernorm_2 != nullptr) {
-                launch_rmsnorm(d_moe_out, dl.post_ff_layernorm_2, d_moe_out, B, D, cfg.rms_norm_eps, 1.0f, stream);
+                launch_rmsnorm_residual_add_scale(d_mlp_out, d_moe_out, dl.post_ff_layernorm_2, B, D, cfg.rms_norm_eps, 1.0f, stream);
+            } else {
+                int total = B * D;
+                residual_add_scale_kernel<<<(total + 255) / 256, 256, 0, stream>>>(d_mlp_out, d_mlp_out, d_moe_out, total, 1.0f);
             }
-
-            // Combine shared MLP + MoE outputs
-            int total = B * D;
-            residual_add_scale_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
-                d_mlp_out, d_mlp_out, d_moe_out, total, 1.0f);
         }
         if (do_prof) CUDA_CHECK(cudaEventRecord(aux.profiler.ev_moe_end[static_cast<size_t>(l)], stream));
 
         // 9) post_feedforward_layernorm + residual add + layer_scalar
-        launch_rmsnorm(d_mlp_out, dl.post_ff_layernorm, d_mlp_out, B, D, cfg.rms_norm_eps, 1.0f, stream);
-        {
-            int total = B * D;
-            residual_add_scale_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
-                d_h, d_h, d_mlp_out, total, dl.layer_scalar);
-        }
+        launch_rmsnorm_residual_add_scale(d_h, d_mlp_out, dl.post_ff_layernorm, B, D, cfg.rms_norm_eps, dl.layer_scalar, stream);
     }
 
     if (do_prof) {
@@ -1560,12 +1545,7 @@ inline void launch_decode_batch_slots_kernels(
 
         // 6) Output projection + post_attention_layernorm + residual add
         eng.gemm_f8_dispatch(eng.d_attn_out, dl.o_proj, eng.d_o_out, B);
-        launch_rmsnorm(eng.d_o_out, dl.post_attn_layernorm, eng.d_o_out, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
-        {
-            int total = B * D;
-            residual_add_scale_kernel<<<(total + 255) / 256, 256, 0, eng.stream>>>(
-                eng.d_h, eng.d_h, eng.d_o_out, total, 1.0f);
-        }
+        launch_rmsnorm_residual_add_scale(eng.d_h, eng.d_o_out, dl.post_attn_layernorm, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
 
         // 7) Shared / Dense MLP branch (1x weight read via gemm_nvfp4_batch_kernel<8, SwizzledScale>)
         launch_rmsnorm(eng.d_h, dl.pre_ff_layernorm, eng.d_h_norm, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
@@ -1573,8 +1553,7 @@ inline void launch_decode_batch_slots_kernels(
         eng.gemm_nvfp4_dispatch(eng.d_h_norm, dl.mlp_up, eng.d_mlp_up, B);
         {
             int n_act = B * dl.mlp_gate.N;
-            geglu_tanh_kernel<<<(n_act + 255) / 256, 256, 0, eng.stream>>>(
-                eng.d_mlp_gate, eng.d_mlp_up, eng.d_mlp_act, n_act);
+            geglu_tanh_kernel<<<(n_act + 255) / 256, 256, 0, eng.stream>>>(eng.d_mlp_gate, eng.d_mlp_up, eng.d_mlp_act, n_act);
         }
         eng.gemm_nvfp4_dispatch(eng.d_mlp_act, dl.mlp_down, eng.d_mlp_out, B);
         if (dl.post_ff_layernorm_1 != nullptr) {
@@ -1631,15 +1610,13 @@ inline void launch_decode_batch_slots_kernels(
                 moe_reduce_topk_kernel<<<(B * D + 255) / 256, 256, 0, eng.stream>>>(
                     eng.d_exp_down_out, eng.d_moe_out, B, eng.cfg.top_k_experts, D);
             } else {
-                dim3 g_gu((eng.cfg.moe_intermediate_size + kWarpsPerBlock - 1) / kWarpsPerBlock, B * eng.cfg.top_k_experts);
-                moe_nvfp4_gate_up_geglu_kernel<<<g_gu, kWarpsPerBlock * 32, 0, eng.stream>>>(
-                    eng.d_h_norm, eng.d_topk_ids,
+                dim3 g_gu((eng.cfg.moe_intermediate_size + kWarpsPerBlock * 2 - 1) / (kWarpsPerBlock * 2), B * eng.cfg.top_k_experts);
+                moe_nvfp4_gate_up_geglu_kernel<<<g_gu, kWarpsPerBlock * 32, 0, eng.stream>>>(eng.d_h_norm, eng.d_topk_ids,
                     dl.d_exp_gate_p, dl.d_exp_gate_s, dl.d_exp_gate_igs,
                     dl.d_exp_up_p, dl.d_exp_up_s, dl.d_exp_up_igs,
                     eng.d_exp_act, B, eng.cfg.top_k_experts, eng.cfg.num_experts, eng.cfg.moe_intermediate_size, D);
-                dim3 g_dn((D + kWarpsPerBlock - 1) / kWarpsPerBlock, B);
-                moe_nvfp4_down_accum_kernel<<<g_dn, kWarpsPerBlock * 32, 0, eng.stream>>>(
-                    eng.d_exp_act, eng.d_topk_ids, eng.d_topk_weights,
+                dim3 g_dn((D + kWarpsPerBlock * 2 - 1) / (kWarpsPerBlock * 2), B);
+                moe_nvfp4_down_accum_kernel<<<g_dn, kWarpsPerBlock * 32, 0, eng.stream>>>(eng.d_exp_act, eng.d_topk_ids, eng.d_topk_weights,
                     dl.d_exp_down_p, dl.d_exp_down_s, dl.d_exp_down_igs,
                     eng.d_moe_out, B, eng.cfg.top_k_experts, eng.cfg.num_experts, D, eng.cfg.moe_intermediate_size);
             }
@@ -1648,17 +1625,11 @@ inline void launch_decode_batch_slots_kernels(
                 launch_rmsnorm(eng.d_moe_out, dl.post_ff_layernorm_2, eng.d_moe_out, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
             }
             int total = B * D;
-            residual_add_scale_kernel<<<(total + 255) / 256, 256, 0, eng.stream>>>(
-                eng.d_mlp_out, eng.d_mlp_out, eng.d_moe_out, total, 1.0f);
+            residual_add_scale_kernel<<<(total + 255) / 256, 256, 0, eng.stream>>>(eng.d_mlp_out, eng.d_mlp_out, eng.d_moe_out, total, 1.0f);
         }
 
         // 9) post_feedforward_layernorm + residual add + layer_scalar
-        launch_rmsnorm(eng.d_mlp_out, dl.post_ff_layernorm, eng.d_mlp_out, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
-        {
-            int total = B * D;
-            residual_add_scale_kernel<<<(total + 255) / 256, 256, 0, eng.stream>>>(
-                eng.d_h, eng.d_h, eng.d_mlp_out, total, dl.layer_scalar);
-        }
+        launch_rmsnorm_residual_add_scale(eng.d_h, eng.d_mlp_out, dl.post_ff_layernorm, B, D, eng.cfg.rms_norm_eps, dl.layer_scalar, eng.stream);
     }
 
     // 10) Final RMSNorm + Batched LM-head (B<=8 uses <8>, B=9..16 uses <16> for 1x weight read)

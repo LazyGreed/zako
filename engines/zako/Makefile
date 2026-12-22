@@ -86,17 +86,17 @@ zako-core: $(CORE_DEPS)
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) --use_fast_math -diag-suppress 177 -Xcompiler "$(CXXFLAGS_CORE)" -o $@ csrc/core/engine_iq.cu -lcublas -lcublasLt -lpthread
 
 zako-lamq14: $(LAMQ14_DEPS)
-	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/lamq14_sm120/zako_lamq.cu -lcublas -lpthread
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) --use_fast_math -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/lamq14_sm120/zako_lamq.cu -lcublas -lpthread
 
 GLIMMER_DEPS := csrc/glimmer/zako_glimmer.cu csrc/glimmer/glimmer_kernels.cuh csrc/glimmer/glimmer_dflash2.cuh \
                 csrc/gemma4/gemma4_format.hpp csrc/gemma4/gemma4_kernels.cuh \
                 csrc/include/zako_ipc_uds.hpp csrc/include/zako_think_guard.hpp
 
 zako-gemma4: $(GEMMA4_DEPS)
-	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/gemma4/zako_gemma4.cu -lcublas -lcublasLt -lpthread
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) --use_fast_math -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/gemma4/zako_gemma4.cu -lcublas -lcublasLt -lpthread
 
 zako-glimmer: $(GLIMMER_DEPS)
-	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/glimmer/zako_glimmer.cu -lcublas -lcublasLt -lpthread
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) --use_fast_math -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/glimmer/zako_glimmer.cu -lcublas -lcublasLt -lpthread
 
 zako-apx-bench: csrc/apx/bench_apx_gemm.cu
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/apx/bench_apx_gemm.cu -lcublas -lcublasLt
