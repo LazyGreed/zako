@@ -128,9 +128,14 @@ impl ReasoningToolParser {
         self.drain(true, &mut out);
         if self.mode == ParserMode::InAtemToolCall {
             let body = std::mem::take(&mut self.tool_buf);
-            let calls = self.parse_atem_function_calls(&body);
-            if !calls.is_empty() {
-                out.tool_calls.extend(calls);
+            let complete = body.contains("</atem:invoke>") || body.contains("</atem:function_calls>");
+            if complete {
+                let calls = self.parse_atem_function_calls(&body);
+                if !calls.is_empty() {
+                    out.tool_calls.extend(calls);
+                } else if !body.is_empty() {
+                    out.content.push_str(&body);
+                }
             } else if !body.is_empty() {
                 out.content.push_str(&body);
             }

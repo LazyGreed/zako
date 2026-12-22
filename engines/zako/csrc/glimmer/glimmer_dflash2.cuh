@@ -663,23 +663,26 @@ struct DFlash2Assistant {
 
     // Materialize `count` newly committed target positions starting at `pos_start`
     // from d_target_feats[0..count, 5*D] into draft layer context KV caches.
-    void materialize_context(int count, int pos_start, cudaStream_t stream) {
+    void materialize_context(int count, int pos_start, cudaStream_t stream, BlackwellFp4Lt* fp4_lt = nullptr) {
         if (!loaded || count <= 0) return;
+        auto ctx_lin = [&](const float* X, const DFlash2Nvfp4& w, float* Y, bool reuse_x = false) {
+            if (count >= 2 && fp4_lt) {
+                int m_pad = (count + 15) & ~15;
+                if (fp4_lt->gemm(X, w.w_packed, w.w_scale, w.swizzled, Y, count, m_pad, w.N, w.K, w.scale2, stream, reuse_x)) return;
+            }
+            gemma4::launch_gemm_nvfp4(
+                X, w.w_packed, w.w_scale, Y,
+                count, w.N, w.K, w.scale2, 1.0f, false, stream, w.swizzled);
+        };
         // 1. fc: [count, 33280] -> [count, 6656]
-        gemma4::launch_gemm_nvfp4(
-            d_target_feats, fc.w_packed, fc.w_scale, d_ctx,
-            count, fc.N, fc.K, fc.scale2, 1.0f, false, stream, fc.swizzled);
+        ctx_lin(d_target_feats, fc, d_ctx, false);
         // 2. hidden_norm
         launch_dflash2_rmsnorm(d_ctx, hidden_norm, d_ctx, count, kD, 1e-5f, stream);
         // 3. Per-layer K/V context projections + RoPE on K
         for (int l = 0; l < kNumLayers; ++l) {
             const auto& lw = layers[l];
-            gemma4::launch_gemm_nvfp4(
-                d_ctx, lw.k_proj.w_packed, lw.k_proj.w_scale, d_ctx_k,
-                count, lw.k_proj.N, lw.k_proj.K, lw.k_proj.scale2, 1.0f, false, stream, lw.k_proj.swizzled);
-            gemma4::launch_gemm_nvfp4(
-                d_ctx, lw.v_proj.w_packed, lw.v_proj.w_scale, d_ctx_v,
-                count, lw.v_proj.N, lw.v_proj.K, lw.v_proj.scale2, 1.0f, false, stream, lw.v_proj.swizzled);
+            ctx_lin(d_ctx, lw.k_proj, d_ctx_k, false);
+            ctx_lin(d_ctx, lw.v_proj, d_ctx_v, true);
             launch_dflash2_head_rmsnorm_rope(
                 d_ctx_k, lw.k_norm, count, kKVHeads, kHeadDim, pos_start, 500000.0f, 1e-5f, stream);
             launch_dflash2_write_ctx_kv(

@@ -664,6 +664,7 @@
     }
 
     int find_best_prefix_slot(const std::vector<int64_t>& prompt_ids) const {
+        if (!prefix_cache_enabled || cache.d_vram_page_tbl != nullptr) return -1;
         int total = (int)prompt_ids.size();
         int best_idx = -1;
         int best_len = 0;
@@ -703,7 +704,7 @@
     }
 
     void save_prefix_snapshot(const int64_t* toks, int plen, int matched_idx = -1) {
-        if (!prefix_cache_enabled || !prefix_cache_fits(plen)) return;
+        if (!prefix_cache_enabled || cache.d_vram_page_tbl != nullptr || !prefix_cache_fits(plen)) return;
         CUDA_CHECK(cudaStreamSynchronize(stream));
         const size_t need = prefix_cache_entry_bytes(plen);
         const size_t max_slots = prefix_cache_max_slots();

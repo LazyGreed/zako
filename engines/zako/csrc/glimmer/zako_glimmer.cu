@@ -983,7 +983,12 @@ public:
             prefix_hit_ns = 0;
         }
         if (capture_dflash && assistant.loaded) {
-            assistant.reset_context();
+            if (match == 0 || assistant.ctx_frontier < match) {
+                match = 0;
+                assistant.reset_context();
+            } else {
+                assistant.ctx_frontier = match;
+            }
         }
         int vis_cursor = 0;
         int pos = match;
@@ -994,7 +999,7 @@ public:
                                capture_dflash && assistant.loaded,
                                d_vis_all, total_vis, &vis_cursor);
             if (capture_dflash && assistant.loaded) {
-                assistant.materialize_context(B, pos, stream);
+                assistant.materialize_context(B, pos, stream, &fp4_lt);
             }
             pos += B;
         }
@@ -1670,8 +1675,14 @@ public:
                 {
                     std::lock_guard<std::mutex> lk(q_mu);
                     if (pending_adds.empty()) break;
-                    pa = std::move(pending_adds.front());
-                    pending_adds.pop_front();
+                    size_t best_idx = 0;
+                    for (size_t i = 1; i < pending_adds.size(); ++i) {
+                        if (pending_adds[i].req.prompt_ids.size() < pending_adds[best_idx].req.prompt_ids.size()) {
+                            best_idx = i;
+                        }
+                    }
+                    pa = std::move(pending_adds[best_idx]);
+                    pending_adds.erase(pending_adds.begin() + static_cast<std::ptrdiff_t>(best_idx));
                     more_pending = !pending_adds.empty();
                 }
 
