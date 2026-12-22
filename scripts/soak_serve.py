@@ -1170,6 +1170,13 @@ def run_soak(
         initial_cancelled = int(initial_health.get("requests_cancelled", 0))
         initial_restarts = int(initial_health.get("engine_restarts", 0))
         rss_baseline_mib = float(initial_health.get("rss_mib", 0.0))
+        initial_unloaded = (
+            initial_health.get("loaded_models") == 0
+            or initial_health.get("engine_loaded") is False
+        )
+        post_warmup_captured = False
+        post_warmup_sample_idx: Optional[int] = None
+        post_warmup_rss_mib: Optional[float] = None
         max_concurrent_srv = int(initial_health.get("max_concurrent", 1))
         max_queue_srv = int(initial_health.get("max_queue", 16))
         max_seq_srv = initial_health.get("max_seq")
@@ -1291,6 +1298,26 @@ def run_soak(
         def _record_error_reason(reason: str) -> None:
             error_breakdown[reason] = error_breakdown.get(reason, 0) + 1
 
+        def _maybe_capture_post_warmup_rss() -> None:
+            nonlocal post_warmup_captured, post_warmup_sample_idx, post_warmup_rss_mib
+            if not initial_unloaded or post_warmup_captured:
+                return
+            with health_lock:
+                if post_warmup_captured:
+                    return
+                post_warmup_captured = True
+                post_warmup_sample_idx = len(health_samples)
+            try:
+                st_w, snap_w = _http_get_json(host, port, "/health", timeout=3.0)
+                if st_w == 200 and snap_w.get("rss_mib") is not None:
+                    with health_lock:
+                        post_warmup_sample_idx = len(health_samples)
+                        post_warmup_rss_mib = float(snap_w["rss_mib"])
+                        health_samples.append(snap_w)
+                        _capture_sample(snap_w)
+            except Exception:
+                pass
+
         def _next_op(idx: int) -> str:
             if cancel_rate > 0.0 and rng.random() < cancel_rate:
                 return "cancel"
@@ -1309,6 +1336,7 @@ def run_soak(
                     if outcome == "ok":
                         counts["sync_ok"] += 1
                         counts["completed_ok"] += 1
+                        _maybe_capture_post_warmup_rss()
                         all_latencies_ms.append(lat)
                         latencies_by_op["sync"].append(lat)
                     elif outcome == "429":
@@ -1331,6 +1359,7 @@ def run_soak(
                     if outcome == "ok":
                         counts["sse_ok"] += 1
                         counts["completed_ok"] += 1
+                        _maybe_capture_post_warmup_rss()
                         all_latencies_ms.append(lat)
                         latencies_by_op["sse"].append(lat)
                     elif outcome == "429":
@@ -1665,21 +1694,32 @@ def run_soak(
         rss_vals = [float(s.get("rss_mib", 0.0)) for s in health_samples if s.get("rss_mib") is not None]
         # If the server started lazy/unloaded (loaded_models == 0 or engine_loaded is False),
         # re-baseline RSS at the first post-load sample so cold model load isn't miscounted as leak drift.
-        initial_unloaded = (
-            initial_health.get("loaded_models") == 0
-            or initial_health.get("engine_loaded") is False
-        )
+        drift_rss_vals = rss_vals
         if initial_unloaded:
-            for s in health_samples:
-                if s.get("rss_mib") is not None and (
-                    int(s.get("loaded_models", 0) or 0) > 0
-                    or s.get("engine_loaded") is True
-                ):
-                    rss_baseline_mib = max(rss_baseline_mib, float(s["rss_mib"]))
-                    break
+            if post_warmup_rss_mib is not None and post_warmup_sample_idx is not None:
+                rss_baseline_mib = max(rss_baseline_mib, post_warmup_rss_mib)
+                drift_rss_vals = [
+                    float(s.get("rss_mib", 0.0))
+                    for s in health_samples[post_warmup_sample_idx:]
+                    if s.get("rss_mib") is not None
+                ]
+            else:
+                for i, s in enumerate(health_samples):
+                    if s.get("rss_mib") is not None and (
+                        int(s.get("loaded_models", 0) or 0) > 0
+                        or s.get("engine_loaded") is True
+                    ):
+                        rss_baseline_mib = max(rss_baseline_mib, float(s["rss_mib"]))
+                        drift_rss_vals = [
+                            float(x.get("rss_mib", 0.0))
+                            for x in health_samples[i:]
+                            if x.get("rss_mib") is not None
+                        ]
+                        break
         rss_peak_mib = max(rss_vals) if rss_vals else rss_baseline_mib
+        rss_drift_peak_mib = max(drift_rss_vals) if drift_rss_vals else rss_baseline_mib
         rss_final_mib = float(final_health.get("rss_mib", rss_peak_mib))
-        rss_drift_mib = round(max(0.0, rss_peak_mib - rss_baseline_mib), 3)
+        rss_drift_mib = round(max(0.0, rss_drift_peak_mib - rss_baseline_mib), 3)
         rss_cap_ok = rss_peak_mib <= eff_max_rss_mib
 
         vram_peak_mib = max(vram_samples) if vram_samples else None
