@@ -99,6 +99,9 @@ zako-gemma4: $(GEMMA4_DEPS)
 zako-glimmer: $(GLIMMER_DEPS)
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) --use_fast_math -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/glimmer/zako_glimmer.cu -lcublas -lcublasLt -lpthread
 
+gemma4: zako-gemma4
+glimmer: zako-glimmer
+
 zako-apx-bench: csrc/apx/bench_apx_gemm.cu
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/apx/bench_apx_gemm.cu -lcublas -lcublasLt
 
