@@ -733,6 +733,7 @@ pub async fn handle_inference(
         .is_some_and(crate::router::request_has_audio_from_value);
     let mut min_ctx_tokens = est_tokens.saturating_add(output_reserve);
     let mut last_ctx_err: Option<(StatusCode, Bytes)> = None;
+    let mut last_mem_err: Option<(StatusCode, Bytes)> = None;
 
     for attempt in 0..max_attempts {
         let (node, mut lease) = match state.cluster.reserve_for_request_with_capabilities_parsed(
@@ -827,6 +828,23 @@ pub async fn handle_inference(
                         }
                         last_ctx_err = Some((status, body));
                         continue;
+                    }
+                    if status == StatusCode::INSUFFICIENT_STORAGE {
+                        let mem_body = if body.is_empty() {
+                            Bytes::from(error_envelope(
+                                "Insufficient worker memory to load this model",
+                                "server_error",
+                                None,
+                                "insufficient_memory",
+                            ))
+                        } else {
+                            body
+                        };
+                        last_mem_err = Some((status, mem_body));
+                        if attempt + 1 < max_attempts {
+                            continue;
+                        }
+                        break;
                     }
                     if matches!(
                         status,
@@ -1035,7 +1053,7 @@ pub async fn handle_inference(
         }
     }
 
-    if let Some((status, body)) = last_ctx_err {
+    if let Some((status, body)) = last_ctx_err.or(last_mem_err) {
         if let (Some(buf), Some(c)) = (&state.usage_buffer, &ctx) {
             buf.record(UsageEvent {
                 user_id: c.user_id.clone(),
@@ -2174,5 +2192,103 @@ mod tests {
         assert!(out.is_empty());
         assert!(over.saw_error);
         assert!(over.finished);
+    }
+
+    #[tokio::test]
+    async fn chat_completions_returns_507_insufficient_memory_and_fails_over_when_peer_available() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_mock_worker(status: u16, body: String) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let reason = if status == 507 { "Insufficient Storage" } else { "OK" };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            });
+            (origin, task)
+        }
+
+        let err_507 = json!({
+            "error": {
+                "message": "insufficient memory budget: need 42.00 GiB, budget 24.00 GiB",
+                "type": "server_error",
+                "code": "insufficient_memory"
+            }
+        })
+        .to_string();
+
+        // Case 1: single node returns 507 -> chat completions returns 507 with insufficient_memory
+        let (o1, t1) = spawn_mock_worker(507, err_507.clone()).await;
+        let state1 = Arc::new(FeState::new(crate::config::FeConfig::default()));
+        state1.cluster.apply_heartbeat(
+            "node-oom",
+            &json!({"url": o1, "ready": true, "free_slots": 1, "models": ["qwen4-35b-a3b"]}),
+            unix_now_f64(),
+        );
+        let req_body = Bytes::from(
+            json!({
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string(),
+        );
+        let resp1 = handle_inference(
+            Arc::clone(&state1),
+            Method::POST,
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+            HeaderMap::new(),
+            req_body.clone(),
+        )
+        .await;
+        t1.await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::INSUFFICIENT_STORAGE);
+        let b1: Value = serde_json::from_slice(
+            &BodyExt::collect(resp1.into_body()).await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(b1["error"]["code"], "insufficient_memory");
+
+        // Case 2: node A returns 507, node B returns 200 -> fails over to node B and returns 200
+        let (oa, ta) = spawn_mock_worker(507, err_507).await;
+        let ok_chat = json!({
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+        })
+        .to_string();
+        let (ob, tb) = spawn_mock_worker(200, ok_chat).await;
+        let state2 = Arc::new(FeState::new(crate::config::FeConfig::default()));
+        state2.cluster.apply_heartbeat(
+            "node-a",
+            &json!({"url": oa, "ready": true, "free_slots": 1, "models": ["qwen4-35b-a3b"]}),
+            unix_now_f64(),
+        );
+        state2.cluster.apply_heartbeat(
+            "node-b",
+            &json!({"url": ob, "ready": true, "free_slots": 1, "models": ["qwen4-35b-a3b"]}),
+            unix_now_f64(),
+        );
+        let resp2 = handle_inference(
+            Arc::clone(&state2),
+            Method::POST,
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+            HeaderMap::new(),
+            req_body,
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let _ = ta.await;
+        let _ = tb.await;
     }
 }
