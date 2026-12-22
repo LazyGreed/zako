@@ -318,6 +318,39 @@ def _wait_for_health(host: str, port: int, timeout_s: float) -> Dict[str, Any]:
     raise TimeoutError(f"Server at {host}:{port} did not become ready within {timeout_s}s (last: {last_err})")
 
 
+_ACTIVE_CHAT_MODEL: Optional[str] = None
+
+
+def _health_active(snap: Dict[str, Any], default: int = 0) -> int:
+    if "requests_active" in snap:
+        return int(snap.get("requests_active", default))
+    if "active_requests" in snap:
+        return int(snap.get("active_requests", default))
+    return default
+
+
+def _health_queued(snap: Dict[str, Any], default: int = 0) -> int:
+    if "queue_depth" in snap:
+        return int(snap.get("queue_depth", default))
+    if "queued_requests" in snap:
+        return int(snap.get("queued_requests", default))
+    return default
+
+
+def _health_model_view(snap: Dict[str, Any]) -> Dict[str, Any]:
+    if "engine_loaded" in snap or "idle_timeout_sec" in snap:
+        return snap
+    models = snap.get("models")
+    if isinstance(models, list) and models:
+        target = _ACTIVE_CHAT_MODEL or snap.get("default_model")
+        for m in models:
+            if isinstance(m, dict) and target and m.get("id") == target:
+                return m
+        if isinstance(models[0], dict):
+            return models[0]
+    return snap
+
+
 def _build_chat_payload(
     *,
     prompt: str,
@@ -336,6 +369,8 @@ def _build_chat_payload(
         "temperature": 0.0,
         "max_tokens": max_tokens,
     }
+    if _ACTIVE_CHAT_MODEL:
+        body["model"] = _ACTIVE_CHAT_MODEL
     if tools is not None:
         body["tools"] = tools
     return json.dumps(body).encode("utf-8")
@@ -808,7 +843,7 @@ def _run_timeout_recovery_suite(
     while time.monotonic() < drain_deadline:
         try:
             st, snap = _http_get_json(host, port, "/health", timeout=2.0)
-            if st == 200 and int(snap.get("requests_active", 0)) == 0 and int(snap.get("queue_depth", 0)) == 0:
+            if st == 200 and _health_active(snap, 0) == 0 and _health_queued(snap, 0) == 0:
                 drained = True
                 break
         except Exception:
@@ -847,9 +882,10 @@ def _run_idle_unload_wake_suite(
     if st0 != 200:
         return {"enabled": True, "passed": False, "error": f"initial /health HTTP {st0}"}
 
-    idle_timeout_srv = float(h0.get("idle_timeout_sec", 0.0) or 0.0)
-    unload_before = int(h0.get("unload_count", 0))
-    load_before = int(h0.get("load_count", 0))
+    m0 = _health_model_view(h0)
+    idle_timeout_srv = float(m0.get("idle_timeout_sec", 0.0) or 0.0)
+    unload_before = int(m0.get("unload_count", 0))
+    load_before = int(m0.get("load_count", 0))
     mode = "auto_idle_timeout" if idle_timeout_srv > 0.0 else "explicit_api_unload"
 
     unloaded_ok = False
@@ -858,10 +894,11 @@ def _run_idle_unload_wake_suite(
         deadline = time.monotonic() + max(wait_timeout_sec, idle_timeout_srv + 3.0)
         while time.monotonic() < deadline:
             st, snap = _http_get_json(host, port, "/health", timeout=3.0)
+            mv = _health_model_view(snap) if st == 200 else {}
             if st == 200 and (
-                snap.get("engine_loaded") is False
-                or snap.get("engine_state") == "unloaded"
-                or int(snap.get("unload_count", 0)) > unload_before
+                mv.get("engine_loaded") is False
+                or mv.get("engine_state") == "unloaded"
+                or int(mv.get("unload_count", 0)) > unload_before
             ):
                 unloaded_ok = True
                 break
@@ -894,13 +931,14 @@ def _run_idle_unload_wake_suite(
     wake_ms = round((time.monotonic() - t_wake) * 1000.0, 3)
 
     st_after, h_after = _http_get_json(host, port, "/health", timeout=5.0)
-    load_after = int(h_after.get("load_count", 0))
-    unload_after = int(h_after.get("unload_count", 0))
+    m_after = _health_model_view(h_after) if st_after == 200 else {}
+    load_after = int(m_after.get("load_count", 0))
+    unload_after = int(m_after.get("unload_count", 0))
     cold_wake_ok = (
         outcome == "ok"
         and code == 200
         and st_after == 200
-        and h_after.get("engine_loaded") is True
+        and m_after.get("engine_loaded") is True
         and load_after > load_before
     )
 
@@ -1126,6 +1164,9 @@ def run_soak(
 
     try:
         initial_health = _wait_for_health(host, port, startup_timeout)
+        global _ACTIVE_CHAT_MODEL
+        if not _ACTIVE_CHAT_MODEL and isinstance(initial_health.get("default_model"), str):
+            _ACTIVE_CHAT_MODEL = initial_health["default_model"]
         initial_cancelled = int(initial_health.get("requests_cancelled", 0))
         initial_restarts = int(initial_health.get("engine_restarts", 0))
         rss_baseline_mib = float(initial_health.get("rss_mib", 0.0))
@@ -1523,8 +1564,8 @@ def run_soak(
                         health_samples.append(snap)
                         _capture_sample(snap)
                     if (
-                        int(snap.get("requests_active", 0)) == 0
-                        and int(snap.get("queue_depth", 0)) == 0
+                        _health_active(snap, 0) == 0
+                        and _health_queued(snap, 0) == 0
                     ):
                         break
             except Exception as exc:
@@ -1532,8 +1573,8 @@ def run_soak(
             time.sleep(0.05)
 
         # Capture pre-restart counters before optional clean restart test
-        final_active = int(final_health.get("requests_active", -1))
-        final_queued = int(final_health.get("queue_depth", -1))
+        final_active = _health_active(final_health, -1)
+        final_queued = _health_queued(final_health, -1)
         final_cancelled = int(final_health.get("requests_cancelled", 0))
         observed_cancels = final_cancelled - initial_cancelled
         counts["observed_cancels"] = observed_cancels
@@ -1558,7 +1599,7 @@ def run_soak(
                         out_r == "ok"
                         and code_r == 200
                         and post_health.get("ready") is True
-                        and int(post_health.get("requests_active", -1)) == 0
+                        and _health_active(post_health, -1) == 0
                     )
                     fault_injection["clean_restart"] = {
                         "enabled": True,
@@ -1590,7 +1631,7 @@ def run_soak(
                         and out_r == "ok"
                         and code_r == 200
                         and post_health.get("ready") is True
-                        and int(post_health.get("requests_active", -1)) == 0
+                        and _health_active(post_health, -1) == 0
                     )
                     fault_injection["clean_restart"] = {
                         "enabled": True,
@@ -1641,7 +1682,7 @@ def run_soak(
         threads_cap_ok = True if (threads_peak is None or eff_max_threads is None) else (threads_peak <= eff_max_threads)
 
         max_obs_queue = max((int(s.get("queue_depth", 0)) for s in health_samples), default=0)
-        max_obs_active = max((int(s.get("requests_active", 0)) for s in health_samples), default=0)
+        max_obs_active = max((_health_active(s, 0) for s in health_samples), default=0)
         queue_bounded = max_obs_queue <= max_queue_srv
 
         pc_entries_vals: List[int] = []
@@ -1846,6 +1887,7 @@ def run_soak(
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Prolonged HTTP serving soak & reliability certification runner for zako-worker / zako-fe.")
     ap.add_argument("--url", default="http://127.0.0.1:8989", help="Target zako-worker / zako-fe base URL")
+    ap.add_argument("--model", default=None, help="Explicit model id to send in /v1/chat/completions (auto-detected from /health default_model if omitted)")
     ap.add_argument(
         "--spawn-cmd",
         default=None,
@@ -1901,6 +1943,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Enable full Issue #7 certification suite (extended mix, malformed, abrupt disconnect, timeout recovery, session isolation)",
     )
     args = ap.parse_args(argv)
+    global _ACTIVE_CHAT_MODEL
+    if args.model:
+        _ACTIVE_CHAT_MODEL = args.model
 
     cert = bool(args.cert_suite)
     report = run_soak(
