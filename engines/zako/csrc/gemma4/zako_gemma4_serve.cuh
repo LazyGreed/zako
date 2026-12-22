@@ -1165,22 +1165,36 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
             continue;
         }
 
-        // 1) Prefill ACTIVE slots in PREFILL state:
-        //    - When active_decode_count > 0: interleave at most 1 chunk (interleave_chunk) per loop tick
-        //      so active decode slots never stall behind long prompt prefills.
-        //    - When active_decode_count == 0: drain full prompt at full chunk_cap (zero cold TTFT regression).
+        // 1) Prefill ACTIVE slots in PREFILL state using Shortest-Remaining-Prefill-First (SRPT):
+        //    - Pick the PREFILL slot with the fewest remaining unprefilled tokens so short
+        //      interactive requests never suffer head-of-line blocking behind long batch prefills.
+        //    - Run 1 chunk per outer-loop tick (interleave_chunk when decode is active, full
+        //      chunk_cap when decode is idle) so newly arriving short requests on UDS are
+        //      admitted within one chunk without losing cold-prefill throughput.
         int active_decode_count = 0;
+        int best_prefill_sid = -1;
+        int best_prefill_rem = INT32_MAX;
         for (int sid = 0; sid < total_kv_slots; ++sid) {
-            if (slot_retention.state(sid) == SlotRetentionState::ACTIVE &&
-                slots[static_cast<size_t>(sid)].status == zako_grammar::SlotStatus::DECODE) {
+            if (slot_retention.state(sid) != SlotRetentionState::ACTIVE) continue;
+            const auto& st = slots[static_cast<size_t>(sid)];
+            if (st.status == zako_grammar::SlotStatus::DECODE) {
                 active_decode_count++;
+            } else if (st.status == zako_grammar::SlotStatus::PREFILL) {
+                const auto& r_cand = rt[static_cast<size_t>(sid)];
+                const int plen = static_cast<int>(st.prompt_tokens.size());
+                const int pos = r_cand.prefill_started
+                    ? r_cand.prefill_pos
+                    : std::min(std::max(0, plen - 1), std::max(0, r_cand.prematched_reuse_len));
+                const int rem = std::max(0, plen - pos);
+                if (rem < best_prefill_rem) {
+                    best_prefill_rem = rem;
+                    best_prefill_sid = sid;
+                }
             }
         }
 
-        for (int sid = 0; sid < total_kv_slots; ++sid) {
-            if (slot_retention.state(sid) != SlotRetentionState::ACTIVE) continue;
+        for (int sid = best_prefill_sid; sid >= 0; sid = -1) {
             auto& s = slots[static_cast<size_t>(sid)];
-            if (s.status != zako_grammar::SlotStatus::PREFILL) continue;
             auto& r = rt[static_cast<size_t>(sid)];
             bind_slot_kv(sid);
 
@@ -1298,14 +1312,14 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                 }
                 r.prefill_pos += c;
                 last_h_norm_slot = -1;
-                if (interleaved) break;
+                // Yield after 1 chunk (chunk_cap when idle, interleave_chunk when decoding)
+                // so UDS admission + SRPT can preempt long prefills for short interactive turns.
+                break;
             }
             if (prefill_oom) {
-                if (interleaved) break;
-                continue;
+                break;
             }
             if (r.prefill_pos < prompt_len) {
-                // Yield to active decode slots after 1 interleaved prefill chunk
                 break;
             }
 
