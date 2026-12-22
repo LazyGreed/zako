@@ -1929,20 +1929,60 @@ pub fn handle_admin_route_with_peer(
                 if let Some(role) = new_role {
                     conn.execute("UPDATE users SET role = ?1 WHERE id = ?2", params![role, uid])?;
                 }
+                if let Some(email_val) = body.get("email") {
+                    match email_val {
+                        Value::Null => {
+                            conn.execute("UPDATE users SET email = NULL WHERE id = ?1", params![uid])?;
+                        }
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                conn.execute("UPDATE users SET email = NULL WHERE id = ?1", params![uid])?;
+                            } else {
+                                conn.execute("UPDATE users SET email = ?1 WHERE id = ?2", params![trimmed, uid])?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(am) = body.get("allowed_models") {
                     conn.execute("UPDATE users SET allowed_models = ?1 WHERE id = ?2", params![am.to_string(), uid])?;
                 }
-                if let Some(v) = body.get("max_ctx").and_then(Value::as_i64) {
-                    conn.execute("UPDATE users SET max_ctx = ?1 WHERE id = ?2", params![v, uid])?;
+                match body.get("max_ctx") {
+                    Some(Value::Null) => {
+                        conn.execute("UPDATE users SET max_ctx = NULL WHERE id = ?1", params![uid])?;
+                    }
+                    Some(v) if v.as_i64().is_some() => {
+                        conn.execute("UPDATE users SET max_ctx = ?1 WHERE id = ?2", params![v.as_i64().unwrap(), uid])?;
+                    }
+                    _ => {}
                 }
-                if let Some(v) = body.get("max_tokens").and_then(Value::as_i64) {
-                    conn.execute("UPDATE users SET max_tokens = ?1 WHERE id = ?2", params![v, uid])?;
+                match body.get("max_tokens") {
+                    Some(Value::Null) => {
+                        conn.execute("UPDATE users SET max_tokens = NULL WHERE id = ?1", params![uid])?;
+                    }
+                    Some(v) if v.as_i64().is_some() => {
+                        conn.execute("UPDATE users SET max_tokens = ?1 WHERE id = ?2", params![v.as_i64().unwrap(), uid])?;
+                    }
+                    _ => {}
                 }
-                if let Some(v) = body.get("max_rpm").and_then(Value::as_i64) {
-                    conn.execute("UPDATE users SET max_rpm = ?1 WHERE id = ?2", params![v, uid])?;
+                match body.get("max_rpm") {
+                    Some(Value::Null) => {
+                        conn.execute("UPDATE users SET max_rpm = NULL WHERE id = ?1", params![uid])?;
+                    }
+                    Some(v) if v.as_i64().is_some() => {
+                        conn.execute("UPDATE users SET max_rpm = ?1 WHERE id = ?2", params![v.as_i64().unwrap(), uid])?;
+                    }
+                    _ => {}
                 }
-                if let Some(v) = body.get("max_concurrent").and_then(Value::as_i64) {
-                    conn.execute("UPDATE users SET max_concurrent = ?1 WHERE id = ?2", params![v, uid])?;
+                match body.get("max_concurrent") {
+                    Some(Value::Null) => {
+                        conn.execute("UPDATE users SET max_concurrent = NULL WHERE id = ?1", params![uid])?;
+                    }
+                    Some(v) if v.as_i64().is_some() => {
+                        conn.execute("UPDATE users SET max_concurrent = ?1 WHERE id = ?2", params![v.as_i64().unwrap(), uid])?;
+                    }
+                    _ => {}
                 }
                 if revoke_sessions {
                     conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![uid])?;

@@ -226,9 +226,13 @@ class EvalMetrics:
     zero_diff_ok: bool = True
     task_pass_count: int = 0
     task_total_count: int = 0
+    outputs: List[str] = dataclasses.field(default_factory=list)
+    zero_diff_diffs: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
-        return dataclasses.asdict(self)
+        d = dataclasses.asdict(self)
+        d.pop("outputs", None)
+        return d
 
 
 def normalize_profile(sm_arch: str) -> str:
@@ -499,8 +503,6 @@ def evaluate_regression_gate(
             "reason": reason,
         }
 
-    if not candidate.correctness_ok or not candidate.zero_diff_ok:
-        return _reject("rejected: correctness/0-DIFF gate failed")
     if candidate.peak_vram_mb > caps["max_vram_cap_mb"]:
         return _reject(
             f"rejected: peak_vram_mb={candidate.peak_vram_mb} > cap {caps['max_vram_cap_mb']}"
@@ -513,6 +515,10 @@ def evaluate_regression_gate(
         return _reject(
             f"rejected: peak_cpu_threads={candidate.peak_cpu_threads} > cap {caps['max_cpu_threads']}"
         )
+    if not candidate.zero_diff_ok:
+        return _reject("rejected: 0-DIFF greedy parity gate failed")
+    if not candidate.correctness_ok:
+        return _reject("rejected: correctness gate failed")
     if candidate.throughput_tps <= 0 or candidate.p95_latency_ms <= 0:
         return _reject("rejected: invalid non-positive throughput or latency")
     if baseline.p95_latency_ms > 0 and p95_delta > max_p95_regression_pct:
@@ -630,6 +636,7 @@ def detect_identity(
     model_name: str = "Qwen4-35B-A3B",
     weights_hash: Optional[str] = None,
     weights_path: Optional[str] = None,
+    dry_run: bool = True,
 ) -> Tuple[AutotuneIdentity, str]:
     git_sha = "unknown"
     try:
@@ -702,6 +709,11 @@ def detect_identity(
             h.update(chunk)
             h.update(str(pathlib.Path(weights_path).stat().st_size).encode("utf-8"))
         resolved_weights_hash = h.hexdigest()[:32]
+    if not dry_run and resolved_weights_hash == "dryrun-weights-sha256":
+        raise ValueError(
+            "Refusing placeholder weights_hash 'dryrun-weights-sha256' when dry_run=False; "
+            "provide --weights-path or --weights-hash."
+        )
 
     identity = AutotuneIdentity(
         gpu_name=gpu_name,
@@ -791,6 +803,7 @@ def http_server_evaluator(
     total_tokens = 0
     total_sec = 0.0
     passed = 0
+    outputs: List[str] = []
 
     for item in prompts:
         payload = json.dumps(
@@ -799,6 +812,7 @@ def http_server_evaluator(
                 "messages": [{"role": "user", "content": item["prompt"]}],
                 "max_tokens": int(item.get("max_tokens", 128)),
                 "temperature": 0.0,
+                "seed": 42,
                 "extra_body": {
                     "pf_chunk": candidate.pf_chunk,
                     "grouped_moe_mode": candidate.grouped_moe_mode,
@@ -819,6 +833,7 @@ def http_server_evaluator(
             body = json.loads(resp.read().decode("utf-8"))
         dt = max(1e-6, time.perf_counter() - t0)
         text = body["choices"][0]["message"]["content"]
+        outputs.append(text)
         comp_tokens = int(body.get("usage", {}).get("completion_tokens", 0))
         total_tokens += max(1, comp_tokens)
         total_sec += dt
@@ -851,9 +866,11 @@ def http_server_evaluator(
         peak_vram_mb=peak_vram,
         peak_ram_mb=min(caps["max_ram_cap_mb"], candidate.ram_budget_mb),
         peak_cpu_threads=candidate.cpu_threads,
-        zero_diff_ok=(passed == len(prompts)),
+        zero_diff_ok=True,
         task_pass_count=passed,
         task_total_count=len(prompts),
+        outputs=outputs,
+        zero_diff_diffs=[],
     )
 
 
@@ -943,9 +960,28 @@ def run_autotune(
         _ = eval_fn(default_cand, train_prompts[:1], "warmup", p)
 
     candidates = generate_bounded_search_space(p, max_candidates=max_candidates)
+    def _apply_zero_diff_parity(
+        baseline_outputs: Sequence[str],
+        cand_metrics: EvalMetrics,
+        prompt_list: Sequence[Dict[str, Any]],
+    ) -> None:
+        if not baseline_outputs or not cand_metrics.outputs:
+            return
+        diffs: List[Dict[str, Any]] = []
+        n = max(len(baseline_outputs), len(cand_metrics.outputs))
+        for idx in range(n):
+            b = baseline_outputs[idx] if idx < len(baseline_outputs) else None
+            c = cand_metrics.outputs[idx] if idx < len(cand_metrics.outputs) else None
+            if b != c:
+                pid = prompt_list[idx]["id"] if idx < len(prompt_list) and "id" in prompt_list[idx] else str(idx)
+                diffs.append({"prompt_id": pid, "baseline": b, "candidate": c})
+        cand_metrics.zero_diff_diffs = diffs
+        cand_metrics.zero_diff_ok = len(diffs) == 0
+
     train_results: List[Dict[str, Any]] = []
     best_cand: AutotuneCandidate = default_cand
     best_train_score = -1.0
+    train_baseline_outputs: List[str] = []
 
     for cand in candidates:
         elapsed = time.perf_counter() - t_start
@@ -965,13 +1001,17 @@ def run_autotune(
             continue
 
         m = eval_fn(cand, train_prompts, "train", p)
+        if cand == default_cand and m.outputs:
+            train_baseline_outputs = list(m.outputs)
+        elif train_baseline_outputs:
+            _apply_zero_diff_parity(train_baseline_outputs, m, train_prompts)
         caps = get_contract_caps(p)
         mem_ok = (
             m.peak_vram_mb <= caps["max_vram_cap_mb"]
             and m.peak_ram_mb <= caps["max_ram_cap_mb"]
             and m.peak_cpu_threads <= caps["max_cpu_threads"]
         )
-        eligible = m.correctness_ok and m.zero_diff_ok and mem_ok and m.throughput_tps > 0
+        eligible = mem_ok and m.zero_diff_ok and m.correctness_ok and m.throughput_tps > 0
         train_results.append(
             {
                 "candidate_id": cand.id_string(),
@@ -988,6 +1028,7 @@ def run_autotune(
     # Separate HELD-OUT evaluation: validated defaults vs winning training candidate
     heldout_baseline = eval_fn(default_cand, heldout_prompts, "heldout", p)
     heldout_tuned = eval_fn(best_cand, heldout_prompts, "heldout", p)
+    _apply_zero_diff_parity(heldout_baseline.outputs, heldout_tuned, heldout_prompts)
     gate = evaluate_regression_gate(
         heldout_baseline,
         heldout_tuned,
@@ -1102,12 +1143,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     overrides = parse_overrides(args.override)
     mode = parse_autotune_mode(os.environ.get("ZAKO_AUTOTUNE"))
+    is_dry_run = bool(args.dry_run or not args.server_url)
     identity, profile = detect_identity(
         repo_root=repo_root,
         profile_arg=args.profile,
         model_name=args.model_name,
         weights_hash=args.weights_hash or None,
         weights_path=args.weights_path or None,
+        dry_run=is_dry_run,
     )
 
     if args.dry_run or not args.server_url:

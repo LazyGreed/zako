@@ -320,7 +320,11 @@
       const pwField = document.getElementById("u-password-field");
       const pwInput = document.getElementById("u-password");
       if (pwField) pwField.hidden = true;
-      if (pwInput) pwInput.value = "";
+      if (pwInput) {
+        pwInput.value = "";
+        pwInput.disabled = true;
+        pwInput.required = false;
+      }
       document.getElementById("u-role").value = (user.role || "user").toLowerCase();
       document.getElementById("u-enabled").checked = user.enabled !== undefined ? Boolean(user.enabled) : true;
       document.getElementById("u-max-ctx").value = user.max_ctx ?? "";
@@ -340,7 +344,11 @@
       const pwField = document.getElementById("u-password-field");
       const pwInput = document.getElementById("u-password");
       if (pwField) pwField.hidden = false;
-      if (pwInput) pwInput.value = "";
+      if (pwInput) {
+        pwInput.value = "";
+        pwInput.disabled = false;
+        pwInput.required = true;
+      }
       document.getElementById("u-role").value = "user";
       document.getElementById("u-enabled").checked = true;
       document.getElementById("u-max-ctx").value = "";

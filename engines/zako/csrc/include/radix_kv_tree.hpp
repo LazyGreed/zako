@@ -25,6 +25,11 @@ struct RadixGdnCheckpoint {
     std::vector<float> gdn_state_sc;   // Per-row FP32 absmax scales
     std::vector<float> gdn_conv;
     std::vector<uint16_t> idx_tail;
+    bool has_dflash_saved = false;
+    int df_ctx_len_saved = 0;
+    size_t df_bytes = 0;
+    std::vector<uint16_t> df_k;
+    std::vector<uint16_t> df_v;
 };
 
 // Page-aligned Radix Tree over PagedKvPool physical pages.
@@ -144,6 +149,7 @@ public:
         root_ = std::make_unique<Node>();
         cached_pages_ = 0;
         gdn_ckpt_bytes_ = 0;
+        dflash_ckpt_bytes_ = 0;
         gdn_ckpt_count_ = 0;
         clock_ = 0;
         gd_L_ = 0.0;
@@ -393,6 +399,7 @@ public:
     int32_t page_tokens() const noexcept { return page_tokens_; }
     int32_t cached_pages() const noexcept { return cached_pages_; }
     size_t gdn_ckpt_bytes() const noexcept { return gdn_ckpt_bytes_; }
+    size_t dflash_ckpt_bytes() const noexcept { return dflash_ckpt_bytes_; }
     size_t gdn_ckpt_count() const noexcept { return gdn_ckpt_count_; }
     uint64_t hits() const noexcept { return hits_; }
     uint64_t misses() const noexcept { return misses_; }
@@ -419,6 +426,7 @@ private:
         detach_gdn_checkpoint(node);
         if (ckpt) {
             gdn_ckpt_bytes_ += ckpt->bytes;
+            dflash_ckpt_bytes_ += ckpt->df_bytes;
             ++gdn_ckpt_count_;
             node->gdn_ckpt = std::move(ckpt);
         }
@@ -428,6 +436,8 @@ private:
         if (node && node->gdn_ckpt) {
             if (gdn_ckpt_bytes_ >= node->gdn_ckpt->bytes) gdn_ckpt_bytes_ -= node->gdn_ckpt->bytes;
             else gdn_ckpt_bytes_ = 0;
+            if (dflash_ckpt_bytes_ >= node->gdn_ckpt->df_bytes) dflash_ckpt_bytes_ -= node->gdn_ckpt->df_bytes;
+            else dflash_ckpt_bytes_ = 0;
             if (gdn_ckpt_count_ > 0) --gdn_ckpt_count_;
             node->gdn_ckpt.reset();
         }
@@ -541,6 +551,7 @@ private:
     std::unique_ptr<Node> root_;
     int32_t cached_pages_ = 0;
     size_t gdn_ckpt_bytes_ = 0;
+    size_t dflash_ckpt_bytes_ = 0;
     size_t gdn_ckpt_count_ = 0;
     uint64_t clock_ = 0;
     double gd_L_ = 0.0;

@@ -1464,11 +1464,11 @@ def run_soak(
 
         # Optional Issue #7 Resilience & Fault-Injection Suite
         fault_injection: Dict[str, Any] = {
-            "malformed_requests": {"enabled": False, "passed": True},
-            "abrupt_disconnects": {"enabled": False, "passed": True},
-            "timeout_recovery": {"enabled": False, "passed": True},
-            "idle_unload_wake": {"enabled": False, "passed": True},
-            "clean_restart": {"enabled": False, "passed": True},
+            "malformed_requests": {"enabled": False, "status": "skipped", "passed": None},
+            "abrupt_disconnects": {"enabled": False, "status": "skipped", "passed": None},
+            "timeout_recovery": {"enabled": False, "status": "skipped", "passed": None},
+            "idle_unload_wake": {"enabled": False, "status": "skipped", "passed": None},
+            "clean_restart": {"enabled": False, "status": "skipped", "passed": None},
         }
         if test_malformed:
             fault_injection["malformed_requests"] = _run_malformed_requests_suite(host, port, request_timeout)
@@ -1668,8 +1668,12 @@ def run_soak(
             elif burst_429 > burst_capacity and burst_rejected == 0:
                 burst_429_ok = False
 
-        fault_injection_ok = all(bool(v.get("passed", True)) for v in fault_injection.values())
-        session_isolation_ok = bool(session_isolation.get("passed", True))
+        fault_injection_ok = all(
+            bool(v.get("passed")) for v in fault_injection.values() if v.get("enabled", False)
+        )
+        session_isolation_ok = (
+            True if not session_isolation.get("enabled", False) else bool(session_isolation.get("passed"))
+        )
         contract_caps_ok = rss_cap_ok and vram_cap_ok and threads_cap_ok and queue_bounded and pc_bounded
 
         checks = {
@@ -1711,7 +1715,7 @@ def run_soak(
         if not checks["health_polls_ok"]:
             failures.append(f"health polling failed: samples={len(health_samples)}, errors={health_errors[:5]}")
         if not checks["fault_injection_ok"]:
-            bad_fi = [k for k, v in fault_injection.items() if not v.get("passed", True)]
+            bad_fi = [k for k, v in fault_injection.items() if v.get("enabled", False) and not v.get("passed")]
             failures.append(f"fault injection failed: {bad_fi}")
         if not checks["session_isolation_ok"]:
             failures.append(

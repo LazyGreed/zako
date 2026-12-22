@@ -504,6 +504,10 @@ struct Qwen4IQEngine {
     bool     stage_cache_active = false;
     bool     use_stage_decode_cache = true;
     cudaStream_t exp_copy_stream = nullptr;
+    cudaStream_t ckpt_copy_stream = nullptr;
+    cudaEvent_t  ckpt_ready_ev   = nullptr;
+    cudaEvent_t  ckpt_copied_ev  = nullptr;
+    float*       h_ckpt_gdn_stage = nullptr;
     cudaStream_t uva_pf_stream   = nullptr; // Dedicated non-blocking stream for CUDA-Graph-safe UVA->L2 prefetch
     cudaEvent_t  ev_stage_done   = nullptr;
     cudaEvent_t  ev_moe_done     = nullptr;
@@ -1504,9 +1508,10 @@ struct Qwen4IQEngine {
     void release_slot_kv_pages(int slot);
     void reset_slot(int slot);
     void register_slot_prefix_pages(int slot, const std::vector<int64_t>& prompt_ids);
-    std::shared_ptr<zako_kv::RadixGdnCheckpoint> capture_slot_gdn_checkpoint(int slot, int pos, bool has_next_tok = false, int64_t next_tok = 0);
-    void insert_slot_radix_prefix(int slot, const std::vector<int64_t>& prompt_ids, int pos_aligned, bool save_gdn_ckpt, bool has_next_tok = false, int64_t next_tok = 0);
-    bool restore_slot_radix_prefix(int slot, const std::vector<int64_t>& prompt_ids, int& out_matched_tokens, bool* out_has_next = nullptr, int64_t* out_next_tok = nullptr);
+    void ensure_ckpt_copy_resources();
+    std::shared_ptr<zako_kv::RadixGdnCheckpoint> capture_slot_gdn_checkpoint(int slot, int pos, bool has_next_tok = false, int64_t next_tok = 0, bool save_dflash = false);
+    void insert_slot_radix_prefix(int slot, const std::vector<int64_t>& prompt_ids, int pos_aligned, bool save_gdn_ckpt, bool has_next_tok = false, int64_t next_tok = 0, bool save_dflash = false);
+    bool restore_slot_radix_prefix(int slot, const std::vector<int64_t>& prompt_ids, int& out_matched_tokens, bool* out_has_next = nullptr, int64_t* out_next_tok = nullptr, bool* out_has_dflash = nullptr);
     std::string drain_radix_telemetry_line();
     template <typename EmitFn>
     void flush_radix_telemetry_stdout(EmitFn&& emit);

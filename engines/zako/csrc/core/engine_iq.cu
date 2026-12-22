@@ -746,6 +746,7 @@ int main(int argc, char** argv) {
             int pf_off = 0;
             zako_prefill::Progress pf_progress;
             int cached_tokens = 0;
+            int pf_wait_chunks = 0;
             int matched_prefix_idx = -1;
             bool pop_df = false;
             int df_steps = 0;
@@ -1300,13 +1301,20 @@ int main(int argc, char** argv) {
                     int radix_toks = 0;
                     bool radix_has_next = false;
                     int64_t radix_next = 0;
-                    if (eng.restore_slot_radix_prefix(free_sl, lookup_keys, radix_toks, &radix_has_next, &radix_next) && radix_toks > 0) {
+                    bool radix_has_dflash = false;
+                    if (eng.restore_slot_radix_prefix(free_sl, lookup_keys, radix_toks, &radix_has_next, &radix_next, &radix_has_dflash) && radix_toks > 0) {
                         eng.prefix_cache_hits++;
                         next_r.pf_off = radix_toks;
                         next_r.cached_tokens = radix_toks;
                         next_r.matched_prefix_idx = -1;
-                        next_r.pop_df = allow_batch_dflash && ((int)next_r.prompt.size() > radix_toks);
-                        if (free_sl >= 0 && free_sl < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[free_sl] = false;
+                        const int N = (int)next_r.prompt.size();
+                        next_r.pop_df = allow_batch_dflash && (N > radix_toks);
+                        if (next_r.pop_df && !radix_has_dflash && (N - radix_toks) < DF_SLIDING_WIN) {
+                            next_r.pop_df = false;
+                        }
+                        if (free_sl >= 0 && free_sl < Qwen4IQEngine::MAX_BATCH_SLOTS) {
+                            eng.slot_df_valid[free_sl] = radix_has_dflash;
+                        }
                         next_r.pf_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_admit0).count();
                         if (radix_toks == (int)next_r.prompt.size() && radix_has_next) {
                             next_r.pos = radix_toks;
@@ -1438,9 +1446,42 @@ int main(int argc, char** argv) {
                 if (interactive_prefill) {
                     pf_budget = pf_time_left() ? zako_prefill::begin_round(prefilling, pf_budget) : 0;
                 }
+                const int srpt_max_wait = []() {
+                    if (const char* env = std::getenv("ZAKO_CORE_SRPT_MAX_WAIT_CHUNKS")) {
+                        int v = std::atoi(env);
+                        if (v >= 0) return v;
+                    }
+                    return 4;
+                }();
                 while (!prefilling.empty() && pf_budget > 0 && !cancel_pending.load()) {
                     if (interactive_prefill && !pf_time_left()) break;
+                    if (prefilling.size() > 1) {
+                        size_t best_idx = 0;
+                        bool best_starved = (prefilling[0].pf_wait_chunks >= srpt_max_wait);
+                        int best_rem = (int)prefilling[0].prompt.size() - prefilling[0].pf_off;
+                        for (size_t i = 1; i < prefilling.size(); ++i) {
+                            const bool i_starved = (prefilling[i].pf_wait_chunks >= srpt_max_wait);
+                            const int i_rem = (int)prefilling[i].prompt.size() - prefilling[i].pf_off;
+                            if (i_starved != best_starved) {
+                                if (i_starved) {
+                                    best_idx = i; best_starved = true; best_rem = i_rem;
+                                }
+                            } else if (i_starved) {
+                                if (prefilling[i].pf_wait_chunks > prefilling[best_idx].pf_wait_chunks ||
+                                    (prefilling[i].pf_wait_chunks == prefilling[best_idx].pf_wait_chunks && i_rem < best_rem)) {
+                                    best_idx = i; best_rem = i_rem;
+                                }
+                            } else if (i_rem < best_rem) {
+                                best_idx = i; best_rem = i_rem;
+                            }
+                        }
+                        if (best_idx != 0) std::swap(prefilling[0], prefilling[best_idx]);
+                    }
                     auto& pr = prefilling.front();
+                    pr.pf_wait_chunks = 0;
+                    for (size_t i = 1; i < prefilling.size(); ++i) {
+                        prefilling[i].pf_wait_chunks++;
+                    }
                     const int n = (int)pr.prompt.size();
                     // Size a fair chunk as if the peer started with a fresh round budget.
                     int cap = fair_prefill ? std::min(eng.pf_chunk, prefill_cap()) : pf_budget;

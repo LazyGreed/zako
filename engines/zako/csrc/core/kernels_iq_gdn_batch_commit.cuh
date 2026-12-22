@@ -209,6 +209,38 @@ __global__ void __launch_bounds__(128) k_gdn_commit_all_layers_batch_iq(
 //      transaction (2x lower DRAM traffic: 30 MiB/slot vs 60 MiB/slot across 30
 //      GDN layers), while running all inner recurrence math in full FP32!
 // ============================================================================
+__device__ __forceinline__ uint4 philox4x32_7(uint4 ctr, uint2 key) {
+    constexpr uint32_t M0 = 0xD2511F53u;
+    constexpr uint32_t M1 = 0xCD9E8D57u;
+    constexpr uint32_t W0 = 0x9E3779B9u;
+    constexpr uint32_t W1 = 0xBB67AE85u;
+    #pragma unroll
+    for (int r = 0; r < 7; ++r) {
+        uint32_t hi0 = __umulhi(M0, ctr.x), lo0 = M0 * ctr.x;
+        uint32_t hi1 = __umulhi(M1, ctr.z), lo1 = M1 * ctr.z;
+        ctr = make_uint4(hi1 ^ ctr.y ^ key.x, lo1, hi0 ^ ctr.w ^ key.y, lo0);
+        key.x += W0;
+        key.y += W1;
+    }
+    return ctr;
+}
+
+__device__ __forceinline__ uint16_t float_to_bf16_sr_bits(float x, uint32_t rand16) {
+    uint32_t u = __float_as_uint(x);
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        return static_cast<uint16_t>((u >> 16) | (((u & 0x007FFFFFu) != 0u) ? 0x0040u : 0u));
+    }
+    u += (rand16 & 0x0000FFFFu);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__device__ __forceinline__ __nv_bfloat162 floats2bfloat162_sr(float a, float b, uint32_t r32) {
+    uint16_t lo = float_to_bf16_sr_bits(a, r32);
+    uint16_t hi = float_to_bf16_sr_bits(b, r32 >> 16);
+    uint32_t packed = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+    return *reinterpret_cast<const __nv_bfloat162*>(&packed);
+}
+
 __global__ void __launch_bounds__(128) k_gdn_commit_all_layers_batch_bf16_iq(
     const GdnCommitLayerDesc* __restrict__ descs,
     __nv_bfloat16* const* __restrict__ state_bf16_ptrs,
@@ -328,10 +360,14 @@ __global__ void __launch_bounds__(128) k_gdn_commit_all_layers_batch_bf16_iq(
 
     uint4 out_raw;
     __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out_raw);
-    o2[0] = __floats2bfloat162_rn(S[0], S[1]);
-    o2[1] = __floats2bfloat162_rn(S[2], S[3]);
-    o2[2] = __floats2bfloat162_rn(S[4], S[5]);
-    o2[3] = __floats2bfloat162_rn(S[6], S[7]);
+    uint4 rnd = philox4x32_7(
+        make_uint4(static_cast<uint32_t>(s_off), static_cast<uint32_t>(gi),
+                   static_cast<uint32_t>(sl),    static_cast<uint32_t>(steps)),
+        make_uint2(static_cast<uint32_t>(__float_as_uint(S[0])), 0xA5A5A5A5u));
+    o2[0] = floats2bfloat162_sr(S[0], S[1], rnd.x);
+    o2[1] = floats2bfloat162_sr(S[2], S[3], rnd.y);
+    o2[2] = floats2bfloat162_sr(S[4], S[5], rnd.z);
+    o2[3] = floats2bfloat162_sr(S[6], S[7], rnd.w);
     __stcs(s_ptr, out_raw);
 }
 
@@ -429,10 +465,14 @@ __global__ void __launch_bounds__(256) k_gdn_state_f32_to_bf16_all_layers_iq(
     float4 f1 = __ldcs(src + 1);
     uint4 out_raw;
     __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out_raw);
-    o2[0] = __floats2bfloat162_rn(f0.x, f0.y);
-    o2[1] = __floats2bfloat162_rn(f0.z, f0.w);
-    o2[2] = __floats2bfloat162_rn(f1.x, f1.y);
-    o2[3] = __floats2bfloat162_rn(f1.z, f1.w);
+    uint4 rnd = philox4x32_7(
+        make_uint4(static_cast<uint32_t>(idx8), static_cast<uint32_t>(idx8 >> 32),
+                   static_cast<uint32_t>(gi),   static_cast<uint32_t>(sl)),
+        make_uint2(static_cast<uint32_t>(__float_as_uint(f0.x)), 0x5A5A5A5Au));
+    o2[0] = floats2bfloat162_sr(f0.x, f0.y, rnd.x);
+    o2[1] = floats2bfloat162_sr(f0.z, f0.w, rnd.y);
+    o2[2] = floats2bfloat162_sr(f1.x, f1.y, rnd.z);
+    o2[3] = floats2bfloat162_sr(f1.z, f1.w, rnd.w);
     __stcs(dst, out_raw);
 }
 
