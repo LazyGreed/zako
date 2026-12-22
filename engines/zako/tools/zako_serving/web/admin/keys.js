@@ -290,21 +290,41 @@
     if (banner) banner.hidden = true;
   }
 
+  function selectNodeText(node) {
+    if (!node || !window.getSelection) return;
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch {
+      // Ignore selection errors
+    }
+  }
+
   async function copyRevealedKey() {
-    const rawKey = document.getElementById("key-reveal-value").textContent;
+    const codeEl = document.getElementById("key-reveal-value");
+    const rawKey = (codeEl ? codeEl.textContent : "").trim();
     const copyBtn = document.getElementById("key-reveal-copy");
-    if (!rawKey) return;
+    if (!rawKey) {
+      showToast("No API key available to copy.", "error");
+      return;
+    }
 
     const copied = await copyText(rawKey);
 
     if (copied) {
-      copyBtn.textContent = "Copied";
+      if (copyBtn) copyBtn.textContent = "Copied";
       showToast("API key copied to clipboard.", "ok");
       window.setTimeout(() => {
         if (copyBtn) copyBtn.textContent = "Copy key";
       }, 2000);
     } else {
-      showToast("Clipboard unavailable — select and copy the key manually.", "error");
+      selectNodeText(codeEl);
+      showToast("Clipboard blocked — key selected, tap Copy.", "error");
     }
   }
 
@@ -409,8 +429,9 @@
       if (policyRpmInput) policyRpmInput.value = "";
       if (policyTpmInput) policyTpmInput.value = "";
       if (policyMaxTokensInput) policyMaxTokensInput.value = "";
-      if (res && res.raw_key) {
-        showKeyRevealBanner(res.raw_key);
+      const mintedKey = res && (res.raw_key || res.api_key);
+      if (mintedKey) {
+        showKeyRevealBanner(mintedKey);
       }
       showToast("API key created.", "ok");
       await Z.refreshSummary(true);
@@ -445,6 +466,10 @@
     document.getElementById("create-key-form").addEventListener("submit", handleCreateKey);
     document.getElementById("key-reveal-copy").addEventListener("click", copyRevealedKey);
     document.getElementById("key-reveal-dismiss").addEventListener("click", hideKeyRevealBanner);
+    const revealCodeEl = document.getElementById("key-reveal-value");
+    if (revealCodeEl) {
+      revealCodeEl.addEventListener("click", () => selectNodeText(revealCodeEl));
+    }
 
 
     wireKeyPolicyModelsPicker();

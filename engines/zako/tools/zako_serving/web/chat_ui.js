@@ -705,22 +705,59 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   async function copyText(text) {
-    if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+    const value = text == null ? "" : String(text);
+    if (!value) return false;
+    if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
       try {
-        await navigator.clipboard.writeText(text);
+        await navigator.clipboard.writeText(value);
         return true;
       } catch (_) {}
     }
+    const prev = document.activeElement;
     const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.setAttribute("readonly", "");
-    ta.className = "sr-copy-buffer";
+    ta.value = value;
+    ta.setAttribute("aria-hidden", "true");
+    ta.tabIndex = -1;
+    ta.style.position = "fixed";
+    ta.style.top = "0";
+    ta.style.left = "0";
+    ta.style.width = "2em";
+    ta.style.height = "2em";
+    ta.style.padding = "0";
+    ta.style.border = "0";
+    ta.style.outline = "0";
+    ta.style.background = "transparent";
+    ta.style.opacity = "0";
+    ta.style.fontSize = "16px";
+    ta.style.pointerEvents = "none";
     document.body.appendChild(ta);
-    ta.focus();
-    ta.select();
     let ok = false;
-    try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
-    document.body.removeChild(ta);
+    try {
+      ta.contentEditable = "true";
+      ta.readOnly = false;
+      ta.focus({ preventScroll: true });
+      ta.select();
+      ta.setSelectionRange(0, value.length);
+      ok = document.execCommand("copy");
+      if (!ok && window.getSelection) {
+        const range = document.createRange();
+        range.selectNodeContents(ta);
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        ta.setSelectionRange(0, value.length);
+        ok = document.execCommand("copy");
+      }
+    } catch (_) {
+      ok = false;
+    } finally {
+      document.body.removeChild(ta);
+      if (prev && typeof prev.focus === "function") {
+        try { prev.focus({ preventScroll: true }); } catch (_) { prev.focus(); }
+      }
+    }
     return ok;
   }
   function flashButtonLabel(button, copiedText, originalText) {

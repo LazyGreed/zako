@@ -550,20 +550,67 @@
     return n;
   }
 
-  async function copyText(value) {
-    if (navigator.clipboard?.writeText) {
-      try { await navigator.clipboard.writeText(value); return true; } catch { /* HTTP fallback */ }
-    }
+  function fallbackCopyText(text) {
     const prev = document.activeElement;
     const field = document.createElement("textarea");
-    field.className = "sr-only";
-    field.value = value;
-    field.readOnly = true;
+    field.value = text;
+    field.setAttribute("aria-hidden", "true");
+    field.tabIndex = -1;
+    field.style.position = "fixed";
+    field.style.top = "0";
+    field.style.left = "0";
+    field.style.width = "2em";
+    field.style.height = "2em";
+    field.style.padding = "0";
+    field.style.border = "0";
+    field.style.outline = "0";
+    field.style.background = "transparent";
+    field.style.opacity = "0";
+    field.style.fontSize = "16px";
+    field.style.pointerEvents = "none";
     document.body.appendChild(field);
-    field.select();
-    try { return document.execCommand("copy"); }
-    catch { return false; }
-    finally { field.remove(); prev?.focus(); }
+    let copied = false;
+    try {
+      field.contentEditable = "true";
+      field.readOnly = false;
+      field.focus({ preventScroll: true });
+      field.select();
+      field.setSelectionRange(0, text.length);
+      copied = document.execCommand("copy");
+      if (!copied && window.getSelection) {
+        const range = document.createRange();
+        range.selectNodeContents(field);
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        field.setSelectionRange(0, text.length);
+        copied = document.execCommand("copy");
+      }
+    } catch {
+      copied = false;
+    } finally {
+      field.remove();
+      if (prev && typeof prev.focus === "function") {
+        try { prev.focus({ preventScroll: true }); } catch { prev.focus(); }
+      }
+    }
+    return copied;
+  }
+
+  async function copyText(value) {
+    const text = value == null ? "" : String(value);
+    if (!text) return false;
+    if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fall through to execCommand fallback
+      }
+    }
+    return fallbackCopyText(text);
   }
 
   function showToast(message, kind) {

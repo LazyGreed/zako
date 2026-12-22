@@ -95,21 +95,78 @@
     setTimeout(() => { el.hidden = true; }, 3500);
   }
 
-  async function copyText(value) {
-    if (navigator.clipboard?.writeText) {
-      try { await navigator.clipboard.writeText(value); return true; } catch { /* HTTP fallback */ }
-    }
+  function fallbackCopyText(text) {
     const previous = document.activeElement;
     const input = document.createElement("textarea");
-    input.className = "sr-only";
-    input.value = value;
-    input.readOnly = true;
+    input.value = text;
+    input.setAttribute("aria-hidden", "true");
+    input.tabIndex = -1;
+    input.style.position = "fixed";
+    input.style.top = "0";
+    input.style.left = "0";
+    input.style.width = "2em";
+    input.style.height = "2em";
+    input.style.padding = "0";
+    input.style.border = "0";
+    input.style.outline = "0";
+    input.style.background = "transparent";
+    input.style.opacity = "0";
+    input.style.fontSize = "16px";
+    input.style.pointerEvents = "none";
     document.body.appendChild(input);
-    input.select();
     let copied = false;
-    try { copied = document.execCommand("copy"); } catch { /* Manual copy remains available. */ }
-    finally { input.remove(); previous?.focus(); }
+    try {
+      input.contentEditable = "true";
+      input.readOnly = false;
+      input.focus({ preventScroll: true });
+      input.select();
+      input.setSelectionRange(0, text.length);
+      copied = document.execCommand("copy");
+      if (!copied && window.getSelection) {
+        const range = document.createRange();
+        range.selectNodeContents(input);
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        input.setSelectionRange(0, text.length);
+        copied = document.execCommand("copy");
+      }
+    } catch {
+      copied = false;
+    } finally {
+      input.remove();
+      if (previous && typeof previous.focus === "function") {
+        try { previous.focus({ preventScroll: true }); } catch { previous.focus(); }
+      }
+    }
     return copied;
+  }
+
+  function selectNodeText(node) {
+    if (!node || !window.getSelection) return;
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch { /* ignore */ }
+  }
+
+  async function copyText(value) {
+    const text = value == null ? "" : String(value);
+    if (!text) return false;
+    if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch { /* fall back to execCommand */ }
+    }
+    return fallbackCopyText(text);
   }
 
   function updatePiQuickstart(modelList) {
@@ -563,19 +620,52 @@
         body: JSON.stringify({ name }),
       });
       $("new-key-name").value = "";
-      $("new-key-secret").textContent = res.raw_key;
-      $("new-key-banner").hidden = false;
+      const mintedKey = res && (res.raw_key || res.api_key);
+      if (mintedKey) {
+        $("new-key-secret").textContent = mintedKey;
+        const copyBtn = $("btn-copy-key");
+        if (copyBtn) copyBtn.textContent = "Copy Key";
+        const banner = $("new-key-banner");
+        banner.hidden = false;
+        if (banner.scrollIntoView) {
+          banner.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      }
       await loadMe();
     } catch (err) {
       showToast(err.message);
     }
   });
 
+  if ($("new-key-secret")) {
+    $("new-key-secret").addEventListener("click", () => selectNodeText($("new-key-secret")));
+  }
+
   $("btn-copy-key").addEventListener("click", async () => {
+    const secretEl = $("new-key-secret");
+    const rawKey = (secretEl ? secretEl.textContent : "").trim();
+    const copyBtn = $("btn-copy-key");
+    if (!rawKey) {
+      showToast("No API key available to copy.");
+      return;
+    }
     try {
-      const copied = await copyText($("new-key-secret").textContent);
-      showToast(copied ? "Copied API key" : "Clipboard unavailable; select and copy manually.");
-    } catch { showToast("Copy failed; select and copy manually."); }
+      const copied = await copyText(rawKey);
+      if (copied) {
+        if (copyBtn) {
+          copyBtn.textContent = "Copied";
+          clearTimeout(copyBtn._copyTimer);
+          copyBtn._copyTimer = setTimeout(() => { copyBtn.textContent = "Copy Key"; }, 2000);
+        }
+        showToast("Copied API key");
+      } else {
+        selectNodeText(secretEl);
+        showToast("Clipboard blocked — key selected, tap Copy.");
+      }
+    } catch {
+      selectNodeText(secretEl);
+      showToast("Copy failed — key selected, tap Copy.");
+    }
   });
 
   $("change-pw-form").addEventListener("submit", async (e) => {
