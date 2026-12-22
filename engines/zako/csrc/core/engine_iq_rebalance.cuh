@@ -142,7 +142,7 @@ inline int Qwen4IQEngine::adapt_hot_experts_ewma(int max_swaps_per_layer, float 
         std::vector<uint8_t> v_used(vram_list.size(), 0);
         int picked = 0;
         std::vector<bool> class_lru_avail;
-        if (use_class_lru) class_lru_avail = lw.in_vram;
+        if (use_class_lru) { class_lru_avail.assign(NUM_EXPERTS, false); for (int e = 0; e < NUM_EXPERTS; ++e) class_lru_avail[e] = lw.in_vram[e]; }
         for (size_t hi = 0; hi < host_list.size() && picked < max_swaps_per_layer; ++hi) {
             float hs = host_list[hi].first;
             int he = host_list[hi].second;
