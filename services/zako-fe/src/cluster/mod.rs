@@ -2597,7 +2597,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_cap_admits_existing_warm_sessions_while_shedding_excess_new_sessions() {
+    async fn session_cap_evicts_oldest_idle_session_while_protecting_in_flight_sessions() {
         let model = "qwen4-35b-a3b";
         let cluster = ClusterState::with_serial_models("");
         cluster.set_session_config(SessionConfig {
@@ -2624,8 +2624,7 @@ mod tests {
         let p2 = br#"{"messages":[{"role":"user","content":"session-2"}]}"#;
         let p3 = br#"{"messages":[{"role":"user","content":"session-3"}]}"#;
 
-        // Admit 2 distinct sessions (reaching cap n* = 2); drop their leases so slots are free
-        // (simulating idle tool-wait between turns).
+        // Admit 2 distinct sessions (reaching cap n* = 2); drop their leases so both are idle.
         let (n1, mut l1) = cluster.reserve(model, None, &[], Some(("u1", 0)), p1).await.unwrap();
         assert_eq!(n1.name, "node-a");
         l1.success();
@@ -2636,27 +2635,44 @@ mod tests {
         l2.success();
         drop(l2);
 
-        // A 3rd brand-new session must be shed with DispatchError::Full even though execution slots are free.
-        let err = cluster
+        // With execution slots free and both sessions idle (in_flight == 0), a 3rd new session
+        // evicts the oldest idle session (u1) and is admitted instead of failing with Full.
+        let (n3, mut l3) = cluster
             .reserve(model, None, &[], Some(("u3", 0)), p3)
             .await
-            .err()
-            .expect("excess new session must be rejected at cap n*");
-        assert_eq!(err, DispatchError::Full);
-
-        // Existing warm session u1 is STILL admitted ahead of new sessions!
-        let (n1_turn2, mut l1_turn2) = cluster
-            .reserve(model, None, &[], Some(("u1", 0)), p1)
-            .await
-            .unwrap();
-        assert_eq!(n1_turn2.name, "node-a");
-        l1_turn2.success();
-        drop(l1_turn2);
+            .expect("new session should evict oldest idle session when slots are free");
+        assert_eq!(n3.name, "node-a");
+        l3.success();
+        drop(l3);
 
         let snap = cluster.session_metrics_snapshot();
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].active_sessions, 2);
         assert!(!snap[0].overload_paused);
+
+        // Hold both remaining warm sessions (u2 and u3) actively in_flight > 0.
+        let (n2_turn2, mut l2_turn2) = cluster
+            .reserve(model, None, &[], Some(("u2", 0)), p2)
+            .await
+            .unwrap();
+        assert_eq!(n2_turn2.name, "node-a");
+        let (n3_turn2, mut l3_turn2) = cluster
+            .reserve(model, None, &[], Some(("u3", 0)), p3)
+            .await
+            .unwrap();
+        assert_eq!(n3_turn2.name, "node-a");
+
+        // When all cap sessions are actively in_flight > 0, a new session is still rejected with Full.
+        let err = cluster
+            .reserve(model, None, &[], Some(("u1", 0)), p1)
+            .await
+            .err()
+            .expect("new session must be rejected when all cap sessions are in_flight");
+        assert_eq!(err, DispatchError::Full);
+
+        l2_turn2.success();
+        l3_turn2.success();
+        drop((l2_turn2, l3_turn2));
     }
 
     #[tokio::test]

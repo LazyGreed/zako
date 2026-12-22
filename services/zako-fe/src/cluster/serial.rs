@@ -856,8 +856,9 @@ impl ClusterState {
                                 .normalized_model_key(model)
                                 .unwrap_or_else(|| model.to_ascii_lowercase());
                             let is_follow_up = inner.sessions.acquire_session(
-                                &warm_node.name,
+                                &warm_node,
                                 &model_key,
+                                model,
                                 prefix_hash,
                                 now,
                             );
@@ -893,8 +894,9 @@ impl ClusterState {
                                 .normalized_model_key(model)
                                 .unwrap_or_else(|| model.to_ascii_lowercase());
                             let is_follow_up = inner.sessions.acquire_session(
-                                &chosen.name,
+                                &chosen,
                                 &model_key,
+                                model,
                                 prefix_hash,
                                 now,
                             );
@@ -921,8 +923,9 @@ impl ClusterState {
                             .normalized_model_key(model)
                             .unwrap_or_else(|| model.to_ascii_lowercase());
                         let is_follow_up = inner.sessions.acquire_session(
-                            &chosen.name,
+                            &chosen,
                             &model_key,
+                            model,
                             prefix_hash,
                             now,
                         );

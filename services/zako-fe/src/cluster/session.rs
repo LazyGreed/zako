@@ -111,6 +111,20 @@ impl PoolSessionState {
         });
     }
 
+    fn evict_oldest_idle(&mut self) -> bool {
+        let oldest_idle = self
+            .sessions
+            .iter()
+            .filter(|(_, entry)| entry.in_flight == 0)
+            .min_by_key(|(_, entry)| entry.last_seen)
+            .map(|(hash, _)| *hash);
+        if let Some(hash) = oldest_idle {
+            self.sessions.remove(&hash);
+            return true;
+        }
+        false
+    }
+
     fn prune_samples(&mut self, now: Instant, cfg: &SessionConfig) {
         while let Some(front) = self.hit_samples.front() {
             if now.saturating_duration_since(front.observed_at) >= cfg.hit_rate_window_ttl {
@@ -231,22 +245,27 @@ impl SessionTracker {
             return cap > 0;
         };
         pool.evaluate_gate(now, node.kv_pressure(), &cfg);
-        !pool.overload_paused && pool.sessions.len() < cap
+        !pool.overload_paused
+            && cap > 0
+            && (pool.sessions.len() < cap
+                || pool.sessions.values().any(|entry| entry.in_flight == 0))
     }
 
     /// Registers or refreshes a session on `(node_name, model_key)`.
     /// Returns `true` if this session was already warm (a follow-up turn).
     pub(super) fn acquire_session(
         &mut self,
-        node_name: &str,
+        node: &ClusterNode,
         model_key: &str,
+        model: &str,
         prefix_hash: u64,
         now: Instant,
     ) -> bool {
         let ttl = self.config.ttl;
+        let cap = self.config.effective_cap(node, model);
         let pool = self
             .pools
-            .entry((node_name.to_owned(), model_key.to_owned()))
+            .entry((node.name.clone(), model_key.to_owned()))
             .or_default();
         pool.prune_sessions(now, ttl);
         if let Some(entry) = pool.sessions.get_mut(&prefix_hash) {
@@ -255,6 +274,13 @@ impl SessionTracker {
             entry.last_seen = now;
             was_warm
         } else {
+            if cap > 0 {
+                while pool.sessions.len() >= cap {
+                    if !pool.evict_oldest_idle() {
+                        break;
+                    }
+                }
+            }
             pool.sessions.insert(
                 prefix_hash,
                 SessionEntry {
