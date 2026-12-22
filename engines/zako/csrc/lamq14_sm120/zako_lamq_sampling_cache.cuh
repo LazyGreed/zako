@@ -751,26 +751,60 @@
         CUDA_CHECK(cudaMemcpy(dst.ple_conv.data(), cache.ple_conv, 9 * CH * 2, cudaMemcpyDeviceToHost));
         const bool use_fp32_gdn = prefix_cache_gdn_use_fp32();
         dst.gdn_rec_q8_mode = !use_fp32_gdn;
-        std::vector<float> gdn_tmp;
-        if (!use_fp32_gdn) gdn_tmp.resize((size_t)32 * 128 * 128);
+        float* gdn_stage[2] = {nullptr, nullptr};
+        cudaEvent_t gdn_ev[2] = {nullptr, nullptr};
+        int gdn_ev_layer[2] = {-1, -1};
+        const size_t gdn_layer_bytes = (size_t)32 * 128 * 128 * sizeof(float);
+        if (!use_fp32_gdn) {
+            for (int b = 0; b < 2; ++b) {
+                CUDA_CHECK(cudaMallocHost(&gdn_stage[b], gdn_layer_bytes));
+                CUDA_CHECK(cudaEventCreateWithFlags(&gdn_ev[b], cudaEventDisableTiming));
+            }
+        }
+        int stage_idx = 0;
         for (int g = 0; g < 40; ++g) {
             if (!cache.gdn_conv[g]) continue;
             dst.gdn_conv[g].resize(3 * CH);
-            CUDA_CHECK(cudaMemcpy(dst.gdn_conv[g].data(), cache.gdn_conv[g], 3 * CH * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpyAsync(dst.gdn_conv[g].data(), cache.gdn_conv[g], 3 * CH * 2, cudaMemcpyDeviceToHost, stream));
             if (use_fp32_gdn) {
                 dst.gdn_rec_q8[g].clear();
                 dst.gdn_rec_sc[g].clear();
                 dst.gdn_rec_fp32[g].resize((size_t)32 * 128 * 128);
-                CUDA_CHECK(cudaMemcpy(dst.gdn_rec_fp32[g].data(), cache.gdn_rec[g], (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpyAsync(dst.gdn_rec_fp32[g].data(), cache.gdn_rec[g], gdn_layer_bytes, cudaMemcpyDeviceToHost, stream));
             } else {
                 dst.gdn_rec_fp32[g].clear();
                 dst.gdn_rec_q8[g].resize((size_t)32 * 128 * 128);
                 dst.gdn_rec_sc[g].resize((size_t)32 * 128);
-                CUDA_CHECK(cudaMemcpy(gdn_tmp.data(), cache.gdn_rec[g], (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToHost));
-                zako::gdn_quantize_per_v_f32_to_q8(
-                    gdn_tmp.data(), dst.gdn_rec_q8[g].data(), dst.gdn_rec_sc[g].data(), 32, 128, 128);
+                if (gdn_ev_layer[stage_idx] >= 0) {
+                    const int prev_g = gdn_ev_layer[stage_idx];
+                    CUDA_CHECK(cudaEventSynchronize(gdn_ev[stage_idx]));
+                    zako::gdn_quantize_per_v_f32_to_q8(
+                        gdn_stage[stage_idx], dst.gdn_rec_q8[prev_g].data(), dst.gdn_rec_sc[prev_g].data(), 32, 128, 128);
+                    gdn_ev_layer[stage_idx] = -1;
+                }
+                CUDA_CHECK(cudaMemcpyAsync(gdn_stage[stage_idx], cache.gdn_rec[g], gdn_layer_bytes, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaEventRecord(gdn_ev[stage_idx], stream));
+                gdn_ev_layer[stage_idx] = g;
+                stage_idx ^= 1;
             }
         }
+        if (!use_fp32_gdn) {
+            for (int i = 0; i < 2; ++i) {
+                const int b = (stage_idx + i) & 1;
+                if (gdn_ev_layer[b] >= 0) {
+                    const int prev_g = gdn_ev_layer[b];
+                    CUDA_CHECK(cudaEventSynchronize(gdn_ev[b]));
+                    zako::gdn_quantize_per_v_f32_to_q8(
+                        gdn_stage[b], dst.gdn_rec_q8[prev_g].data(), dst.gdn_rec_sc[prev_g].data(), 32, 128, 128);
+                    gdn_ev_layer[b] = -1;
+                }
+            }
+            for (int b = 0; b < 2; ++b) {
+                if (gdn_ev[b]) CUDA_CHECK(cudaEventDestroy(gdn_ev[b]));
+                if (gdn_stage[b]) CUDA_CHECK(cudaFreeHost(gdn_stage[b]));
+            }
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
         int n_grp = (plen + 3) / 4;
         int vram_start = std::min(copy_start, cache.kv_vram_cap);
         int vram_end   = std::min(plen, cache.kv_vram_cap);

@@ -36,6 +36,7 @@ CLI flags override environment variables.
 | `--session-queue-timeout-ms N` | `ZAKO_FE_SESSION_QUEUE_TIMEOUT_MS` | `2000` | Max milliseconds a new session waits for a session slot before admission backpressure rejects it. |
 | `--prefix-hit-rate-min RATIO` | `ZAKO_FE_PREFIX_HIT_RATE_MIN` | `0.30` | Rolling follow-up prefix-cache hit-ratio floor (`0.0..=1.0`); falling below pauses new session admission (collapse guard). |
 | *(env only)* | `ZAKO_FE_PREFIX_HIT_MIN_SAMPLES` | `4` | Minimum rolling follow-up samples before the prefix hit-rate collapse guard can pause new session admission (must be `> 0`). |
+| *(env only)* | `ZAKO_FE_SSE_KEEPALIVE_SECS` | `15` | Periodic SSE `: keep-alive` comment interval in seconds (`0` disables); emitted only at SSE event boundaries. |
 
 ## Routes
 
@@ -45,6 +46,8 @@ CLI flags override environment variables.
 - `GET /healthz` — JSON status, `pd_threshold_tokens`, and per-worker pool snapshots (when auth is configured, unauthenticated callers receive only `{status, draining, healthy_nodes, total_nodes}`; pass `X-Zako-Worker-Secret` or valid credentials for full details).
 - `GET /metrics` — Prometheus text metrics (`zako_fe_cluster_*`, `zako_fe_node_*`, `zako_fe_active_sessions`, `zako_fe_session_gate_paused`, `zako_fe_prefix_hit_ratio`, `zako_fe_worker_in_flight`, `zako_fe_worker_requests_total`, `zako_fe_sse_chunks_total`, `zako_fe_bytes_streamed_total`, plus upstream latency histograms `zako_fe_upstream_request_duration_seconds` and `zako_fe_upstream_ttft_seconds`). Returns `401` when auth is configured unless authorized with `X-Zako-Worker-Secret` or valid credentials.
 - `GET /v1/models` — Lists available models (account-filtered in gateway mode, proxied in proxy mode).
+- `POST /v1/models/load`, `POST /v1/models/unload` — Admin/authenticated model warm-load and unload control endpoints.
+- `GET /v1/invite/{token}`, `POST /v1/invite/{token}` — Invite token inspection and account redemption.
 - `POST /v1/chat/completions`, `POST /v1/completions` — Proxied with zero-copy SSE pass-through and `x-zako-worker` / `x-zako-pd-route` response headers.
 - `POST /v1/messages`, `POST /v1/responses`, `POST /v1beta/models/*` — Anthropic Messages, OpenAI Responses, and Gemini compatibility endpoints (SSE streaming supported).
 - `POST /v1/audio/transcriptions` — Audio transcription endpoint (Whisper).

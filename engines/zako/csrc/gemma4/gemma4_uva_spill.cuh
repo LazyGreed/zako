@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -631,6 +632,7 @@ struct Gemma4UvaAllocator {
             size_t got = 0;
             while (got < nbytes) {
                 ssize_t r = ::pread(fd, dst + got, nbytes - got, static_cast<off_t>(abs_off + got));
+                if (r < 0 && errno == EINTR) continue;
                 if (r <= 0) {
                     if (err_out) *err_out = "pread failed at offset " + std::to_string(abs_off + got);
                     return false;

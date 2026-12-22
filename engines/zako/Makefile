@@ -66,13 +66,13 @@ GEMMA4_DEPS := csrc/gemma4/zako_gemma4.cu $(wildcard csrc/gemma4/zako_gemma4_*.c
                csrc/include/serve_protocol.hpp \
                csrc/include/kv_page_pool.hpp
 
-# Build zako-lamq14 and zako-gemma4 automatically on Blackwell (sm_120*, sm_121*)
+# Build zako-lamq14, zako-gemma4, and zako-glimmer automatically on Blackwell (sm_120*, sm_121*)
 TARGETS := zako zako-core
 ifneq ($(filter sm_120% sm_121%,$(ARCH)),)
   TARGETS += zako-lamq14 zako-gemma4 zako-glimmer
 endif
 
-.PHONY: all core core-sm120a lamq14 test test_expert_residency test-gpu clean info
+.PHONY: all core core-sm120a lamq14 gemma4 glimmer test test_expert_residency test-gpu clean info
 
 all: $(TARGETS)
 
@@ -89,6 +89,7 @@ zako-lamq14: $(LAMQ14_DEPS)
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) --use_fast_math -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/lamq14_sm120/zako_lamq.cu -lcublas -lpthread
 
 GLIMMER_DEPS := csrc/glimmer/zako_glimmer.cu csrc/glimmer/glimmer_kernels.cuh csrc/glimmer/glimmer_dflash2.cuh \
+                csrc/glimmer/glimmer_vision.cuh \
                 csrc/gemma4/gemma4_format.hpp csrc/gemma4/gemma4_kernels.cuh \
                 csrc/include/zako_ipc_uds.hpp csrc/include/zako_think_guard.hpp
 
@@ -141,7 +142,7 @@ test:
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core ../../tests/test_pd_wire_format.cpp -o $(TEST_TMP)/zako_test_pd_wire_format && $(TEST_TMP)/zako_test_pd_wire_format
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core ../../tests/test_autotune.cpp -o $(TEST_TMP)/zako_test_autotune && $(TEST_TMP)/zako_test_autotune; rc=$$?; rm -f $(TEST_TMP)/zako_test_autotune /dev/shm/test_zako_autotune_cache.json; exit $$rc
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -pthread -I csrc/lamq14_sm120 -I csrc/include ../../tests/test_ple_embed_cpu.cpp -o $(TEST_TMP)/zako_test_ple_embed_cpu && $(TEST_TMP)/zako_test_ple_embed_cpu
-	@rm -f $(TEST_TMP)/zako_test_contracts $(TEST_TMP)/zako_test_hw_detect $(TEST_TMP)/zako_test_cold_moe $(TEST_TMP)/zako_test_gb10_and_ledger $(TEST_TMP)/zako_test_kv_page_pool $(TEST_TMP)/zako_test_dynamic_kv_pool $(TEST_TMP)/zako_test_expert_backup_ring $(TEST_TMP)/zako_test_dflash_active_vocab $(TEST_TMP)/zako_test_kv_prefetch_parity $(TEST_TMP)/zako_test_turboquant $(TEST_TMP)/zako_test_qwen_batch_ipc $(TEST_TMP)/zako_test_fp8_weight_cache $(TEST_TMP)/zako_test_interactive_prefill $(TEST_TMP)/zako_test_gemma4_prefix_cache $(TEST_TMP)/zako_test_radix_kv_tree $(TEST_TMP)/zako_test_expert_residency $(TEST_TMP)/zako_test_ipc_uds $(TEST_TMP)/zako_test_adaptive_spec $(TEST_TMP)/zako_test_split_moe_gu $(TEST_TMP)/zako_test_gemma4_vision $(TEST_TMP)/zako_test_verify_override $(TEST_TMP)/zako_test_interactive_prefill_deadline $(TEST_TMP)/zako_test_pd_wire_format $(TEST_TMP)/zako_test_autotune $(TEST_TMP)/zako_test_ple_embed_cpu $(TEST_TMP)/zako_test_think_guard /dev/shm/test_zako_autotune_cache.json
+	@rm -f $(TEST_TMP)/zako_test_contracts $(TEST_TMP)/zako_test_hw_detect $(TEST_TMP)/zako_test_cold_moe $(TEST_TMP)/zako_test_gb10_and_ledger $(TEST_TMP)/zako_test_kv_page_pool $(TEST_TMP)/zako_test_dynamic_kv_pool $(TEST_TMP)/zako_test_expert_backup_ring $(TEST_TMP)/zako_test_dflash_active_vocab $(TEST_TMP)/zako_test_kv_prefetch_parity $(TEST_TMP)/zako_test_turboquant $(TEST_TMP)/zako_test_qwen_batch_ipc $(TEST_TMP)/zako_test_fp8_weight_cache $(TEST_TMP)/zako_test_interactive_prefill $(TEST_TMP)/zako_test_gemma4_prefix_cache $(TEST_TMP)/zako_test_radix_kv_tree $(TEST_TMP)/zako_test_expert_residency $(TEST_TMP)/zako_test_ipc_uds $(TEST_TMP)/zako_test_adaptive_spec $(TEST_TMP)/zako_test_gdn_state_quant $(TEST_TMP)/zako_test_split_moe_gu $(TEST_TMP)/zako_test_gemma4_vision $(TEST_TMP)/zako_test_verify_override $(TEST_TMP)/zako_test_interactive_prefill_deadline $(TEST_TMP)/zako_test_pd_wire_format $(TEST_TMP)/zako_test_autotune $(TEST_TMP)/zako_test_ple_embed_cpu $(TEST_TMP)/zako_test_think_guard /dev/shm/test_zako_autotune_cache.json
 
 test-gpu: lamq14
 	../../tests/test_lamq14_gpu.sh

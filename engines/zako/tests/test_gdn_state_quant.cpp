@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 static void test_zero_and_outlier_isolation() {
@@ -59,7 +60,41 @@ static void test_zero_and_outlier_isolation() {
     std::printf("[PASS] test_gdn_state_quant (rel_l2_norm=%.6f, rel_l2_all=%.6f)\n", rel_l2_norm, rel_l2_all);
 }
 
+static void test_non_finite_guard() {
+    constexpr int H = 1, K = 4, V = 2;
+    const size_t n = (size_t)H * K * V;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+
+    std::vector<float> src = {
+        qnan, qnan,
+        pinf, pinf,
+        ninf, ninf,
+        12.7f, qnan,
+    };
+    std::vector<int8_t> q8(n, 7);
+    std::vector<float> sc((size_t)H * V, -1.0f);
+    std::vector<float> dst(n, -1.0f);
+
+    zako::gdn_quantize_per_v_f32_to_q8(src.data(), q8.data(), sc.data(), H, K, V);
+    zako::gdn_dequantize_per_v_q8_to_f32(q8.data(), sc.data(), dst.data(), H, K, V);
+
+    assert(std::isfinite(sc[0]) && sc[0] > 0.0f);
+    assert(q8[0 * V + 0] == 0 && q8[1 * V + 0] == 0 && q8[2 * V + 0] == 0);
+    assert(q8[3 * V + 0] == 127);
+    assert(std::fabs(dst[3 * V + 0] - 12.7f) <= 1e-4f);
+
+    assert(sc[1] == 0.0f);
+    for (int k = 0; k < K; ++k) {
+        assert(q8[k * V + 1] == 0);
+        assert(dst[k * V + 1] == 0.0f);
+    }
+    std::printf("[PASS] test_non_finite_guard\n");
+}
+
 int main() {
     test_zero_and_outlier_isolation();
+    test_non_finite_guard();
     return 0;
 }

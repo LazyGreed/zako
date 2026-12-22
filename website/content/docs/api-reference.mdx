@@ -25,6 +25,9 @@ description: "OpenAI-compatible /v1 inference endpoints, SSE streaming, tool cal
 | `POST` | `/v1beta/models/*` | Gemini `generateContent` / `streamGenerateContent` compatibility endpoint |
 | `POST` | `/v1/audio/transcriptions` | Speech-to-text transcription (Whisper) |
 | `GET` | `/v1/models` | List active & lazy-loadable models across healthy workers |
+| `POST` | `/v1/models/load` | Admin/authenticated explicit model warm/load on target worker(s) |
+| `POST` | `/v1/models/unload` | Admin/authenticated explicit model unload on target worker(s) |
+| `GET`, `POST` | `/v1/invite/{token}` | Validate (`GET`) or redeem (`POST`) a single-use account invite token |
 | `GET` | `/live` | Liveness probe (`200 {"status":"alive"}`) |
 | `GET` | `/ready` | Readiness probe (`200` when not draining and `>= 1` healthy worker, else `503`) |
 | `GET` | `/health`, `/v1/health`, `/healthz` | Cluster health & worker residency (redacted summary when unauthenticated and auth is configured) |
@@ -62,3 +65,17 @@ description: "OpenAI-compatible /v1 inference endpoints, SSE streaming, tool cal
 ## `GET /health`
 
 Non-waking probe (never triggers lazy model loads). When auth is configured on `zako-fe`, unauthenticated requests receive only a redacted summary (`status`, `draining`, `healthy_nodes`, `total_nodes`). Authorized callers receive full cluster status (`ok` / `degraded`), healthy worker count, total free slots, and per-worker model states (`loaded`, `unloaded`, `active_requests`, `max_slots`, `available_slots`, `mem_gib`).
+
+## Status Codes
+
+| Code | Meaning |
+| --- | --- |
+| `200` | Request completed (or SSE stream established) |
+| `400` | Malformed request body, invalid parameter, or bad `tool_choice` schema |
+| `401` / `403` | Missing/invalid API key, session cookie, or worker secret; insufficient role |
+| `404` | Unknown model or route |
+| `409` | Model busy / conflict during unload or concurrent state transition |
+| `413` | Request body exceeds `ZAKO_FE_MAX_BODY_BYTES` / `ZAKO_MAX_BODY_BYTES` |
+| `429` | Rate limit or session admission backpressure exceeded |
+| `502` / `503` / `504` | Upstream worker unreachable, unhealthy/draining, or timed out |
+| `507` | Insufficient GPU/host memory (`507 Insufficient Storage`): `zako-fe` automatically fails over to another eligible worker when available, and preserves `507` to the caller if all workers are memory-exhausted |

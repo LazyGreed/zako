@@ -761,12 +761,19 @@ impl ClusterState {
                             || node.models.iter().any(|id| node.advertises(id, model)))
                 };
 
+                let now_cb = crate::cluster::unix_now_f64();
                 let mut eligible: Vec<String> = ordered_names
                     .iter()
                     .filter_map(|name| inner.nodes.get(name))
                     .filter(|n| !n.base_url.is_empty() && n.role != "prefill")
                     .filter(|n| !exclude.iter().any(|e| e == &n.name))
-                    .filter(|n| n.healthy && n.ready && !n.hold && !n.draining)
+                    .filter(|n| {
+                        n.healthy
+                            && n.ready
+                            && !n.hold
+                            && !n.draining
+                            && !n.is_circuit_open(now_cb)
+                    })
                     .filter(|n| model.is_empty() || n.supports_model(model))
                     .filter(|n| !require_vision || model.is_empty() || n.model_supports_vision(model))
                     .filter(|n| !require_audio || model.is_empty() || n.model_supports_audio(model))
@@ -779,7 +786,8 @@ impl ClusterState {
                         .nodes
                         .values()
                         .filter(|n| {
-                            n.consecutive_failures < 2
+                            (n.healthy || n.consecutive_failures < 2)
+                                && !n.is_circuit_open(now_cb)
                                 && !n.base_url.is_empty()
                                 && n.role != "prefill"
                                 && !n.hold

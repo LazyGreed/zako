@@ -2,6 +2,7 @@
 #pragma once
 // Qwen4IQEngine state layout, nested descriptors, alloc/query helpers, and method declarations.
 
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -802,7 +803,21 @@ struct Qwen4IQEngine {
     uint64_t step_uniq_cold = 0, step_cold_bytes = 0, step_cold_assign = 0, step_tot_assign = 0;
 
     static ssize_t pread_exact(int fd, void* dst, size_t len, uint64_t foff, bool use_dio) {
-        if (!use_dio) return pread(fd, dst, len, (off_t)foff);
+        auto pread_loop = [fd](void* buf, size_t nbytes, uint64_t off) -> ssize_t {
+            size_t total = 0;
+            while (total < nbytes) {
+                ssize_t r = ::pread(fd, static_cast<uint8_t*>(buf) + total,
+                                    nbytes - total, static_cast<off_t>(off + total));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    return -1;
+                }
+                if (r == 0) break;
+                total += static_cast<size_t>(r);
+            }
+            return static_cast<ssize_t>(total);
+        };
+        if (!use_dio) return pread_loop(dst, len, foff);
         constexpr uint64_t ALIGN = 4096;
         uint64_t a_off = foff & ~(ALIGN - 1);
         size_t head = (size_t)(foff - a_off);
@@ -811,14 +826,14 @@ struct Qwen4IQEngine {
         static thread_local DioBuf dio_buf_s;
         uint8_t* dio_buf = dio_buf_s.b;
         if (a_len <= sizeof(dio_buf_s.b)) {
-            ssize_t got = pread(fd, dio_buf, a_len, (off_t)a_off);
+            ssize_t got = pread_loop(dio_buf, a_len, a_off);
             if (got >= (ssize_t)(head + len)) {
                 memcpy(dst, dio_buf + head, len);
                 return (ssize_t)len;
             }
             return -1;
         }
-        return pread(fd, dst, len, (off_t)foff);
+        return pread_loop(dst, len, foff);
     }
     int64_t  h_ple_mult[3]  = {};
     int64_t  h_ple_offs[16] = {};

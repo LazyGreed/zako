@@ -34,7 +34,7 @@ inline void gdn_quantize_per_v_f32_to_q8(
             const float* row = sh + static_cast<size_t>(k) * static_cast<size_t>(V);
             for (int v = 0; v < V; ++v) {
                 const float a = std::fabs(row[v]);
-                if (a > sch[v]) sch[v] = a;
+                if (std::isfinite(a) && a > sch[v]) sch[v] = a;
             }
         }
         for (int v = 0; v < V; ++v) {
@@ -45,12 +45,16 @@ inline void gdn_quantize_per_v_f32_to_q8(
             int8_t* qrow = qh + static_cast<size_t>(k) * static_cast<size_t>(V);
             for (int v = 0; v < V; ++v) {
                 const float sc = sch[v];
-                if (sc == 0.0f) {
+                if (sc == 0.0f || !std::isfinite(row[v])) {
                     qrow[v] = 0;
                 } else {
                     const float q = std::nearbyintf(row[v] / sc);
-                    const float clamped = std::max(-127.0f, std::min(127.0f, q));
-                    qrow[v] = static_cast<int8_t>(clamped);
+                    if (!std::isfinite(q)) {
+                        qrow[v] = 0;
+                    } else {
+                        const float clamped = std::max(-127.0f, std::min(127.0f, q));
+                        qrow[v] = static_cast<int8_t>(clamped);
+                    }
                 }
             }
         }

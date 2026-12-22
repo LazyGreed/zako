@@ -1073,6 +1073,8 @@ impl ClusterState {
         merged
     }
 
+    /// Records a background health-probe failure for `target` (guarded by observation
+    /// generation). Marks the node unhealthy after 2 consecutive probe failures.
     pub fn record_probe_err(&self, target: &ClusterNode, err: String, now_secs: f64) {
         let Ok(mut inner) = self.update() else { return };
         let Some(node) = inner.accept_observation(target) else { return };
@@ -1084,8 +1086,9 @@ impl ClusterState {
         }
     }
 
-    /// Records an upstream 5xx / transport error for `node_name`. After 3 consecutive
-    /// failures, trips the node's circuit breaker open for 30s to prevent retry storms.
+    /// Records a request-path upstream error (header timeout, 5xx, or transport error)
+    /// for `node_name`. After 3 consecutive failures, trips the circuit breaker open
+    /// for 30s without marking background probe health down.
     pub fn record_upstream_error(&self, node_name: &str, err: String, now_secs: f64) {
         const CIRCUIT_FAILURE_THRESHOLD: usize = 3;
         const CIRCUIT_COOLDOWN_SECS: f64 = 30.0;
@@ -1274,7 +1277,7 @@ impl ClusterState {
             let mut fallback: Vec<&ClusterNode> = inner
                 .nodes
                 .values()
-                .filter(|n| (n.consecutive_failures < 2 || n.circuit_open_until.is_some()) && !n.is_circuit_open(now_cb) && !n.base_url.is_empty() && n.role != "prefill")
+                .filter(|n| (n.healthy || n.consecutive_failures < 2) && !n.is_circuit_open(now_cb) && !n.base_url.is_empty() && n.role != "prefill")
                 .filter(|n| n.allows_dispatch(inner.serial.count(&n.base_url)))
                 .filter(|n| !exclude.iter().any(|e| e == &n.name))
                 .filter(|n| model_str.is_empty() || n.supports_model(model_str))
@@ -2804,5 +2807,40 @@ mod tests {
         let n2 = cluster.get_node("worker-0").unwrap();
         assert_eq!(n2.consecutive_failures, 0);
         assert!(!n2.is_circuit_open(1010.0));
+    }
+
+    #[test]
+    fn fallback_selection_matches_primary_at_two_upstream_5xx_failures() {
+        let cluster = ClusterState::new(&["http://127.0.0.1:18989".into()], &[]);
+        cluster.inner.write().unwrap().routing_groups.insert(
+            "grp".into(),
+            RoutingGroupState {
+                name: "grp".into(),
+                members: vec!["missing".into()],
+                strategy: "priority".into(),
+                description: String::new(),
+            },
+        );
+
+        let now = unix_now_f64();
+        cluster.record_upstream_error("worker-0", "502".into(), now);
+        cluster.record_upstream_error("worker-0", "502".into(), now + 0.1);
+        let n = cluster.get_node("worker-0").unwrap();
+        assert_eq!(n.consecutive_failures, 2);
+        assert!(n.healthy);
+        assert!(!n.is_circuit_open(now + 0.2));
+
+        assert_eq!(
+            cluster.select_node(None, None, &[]).map(|n| n.name),
+            Some("worker-0".into())
+        );
+        assert_eq!(
+            cluster.select_node(None, Some("grp"), &[]).map(|n| n.name),
+            Some("worker-0".into())
+        );
+
+        cluster.record_upstream_error("worker-0", "502".into(), now + 0.2);
+        assert!(cluster.select_node(None, None, &[]).is_none());
+        assert!(cluster.select_node(None, Some("grp"), &[]).is_none());
     }
 }

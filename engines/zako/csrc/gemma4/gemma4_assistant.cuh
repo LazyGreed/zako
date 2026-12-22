@@ -4,6 +4,7 @@
 #include "gemma4_kernels.cuh"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -471,6 +472,7 @@ public:
             while (got < to_read) {
                 ssize_t r = ::pread(fd, static_cast<uint8_t*>(h_stage) + got,
                                     to_read - got, static_cast<off_t>(data_start + copied + got));
+                if (r < 0 && errno == EINTR) continue;
                 if (r <= 0) {
                     cudaFreeHost(h_stage);
                     if (err_out) *err_out = "pread failed on g4as file: " + g4as_path;

@@ -10,7 +10,7 @@
 
 ## Highlights
 
-- **Native C++/CUDA backends** (`zako-core`, `zako-lamq14`, `zako-gemma4`) with zero PyTorch or Python runtime overhead on the hot path.
+- **Native C++/CUDA backends** (`zako-core`, `zako-lamq14`, `zako-gemma4`, `zako-glimmer`) with zero PyTorch or Python runtime overhead on the hot path.
 - **Paged INT8/FP8/INT4 KV cache + GD-Size radix prefix cache** — up to `19.26×` Turn-2 prefill speedup and `128K` context @ `B=32` (`32/32 PASS`) on unified-memory Blackwell.
 - **Hybrid VRAM/RAM expert streaming (`zako-lamq14`)** — runs 35B MoE (`qwen4-35b-a3b`) inside `<= 10 GiB` VRAM on consumer GPUs (RTX 5070 Ti / RTX 3050 6 GB) with `0` cross-slot stutters.
 - **DFlash2 + adaptive speculative decoding** with sync-free pinned host staging and CUDA Graph batch decode caches (`B <= 16`–`32`).

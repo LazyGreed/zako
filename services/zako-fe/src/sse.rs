@@ -27,7 +27,7 @@ pub struct SsePassThroughBody {
     trailing_newlines: u8,
 }
 
-fn advance_sse_boundary(mut trailing_newlines: u8, bytes: &[u8]) -> u8 {
+pub(crate) fn advance_sse_boundary(mut trailing_newlines: u8, bytes: &[u8]) -> u8 {
     for &b in bytes {
         match b {
             b'\n' => trailing_newlines = trailing_newlines.saturating_add(1).min(2),

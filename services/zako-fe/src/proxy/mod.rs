@@ -803,7 +803,7 @@ pub async fn handle_inference(
                     "upstream {} timed out waiting for response headers after {}s",
                     node.name, upstream_header_timeout
                 );
-                state.cluster.record_probe_err(&node, last_err.clone(), unix_now_f64());
+                state.cluster.record_upstream_error(&node.name, last_err.clone(), unix_now_f64());
                 continue;
             }
         };
@@ -1392,6 +1392,9 @@ struct TranslatedSseBody<B> {
     metrics: Option<(Arc<FeMetrics>, Instant)>,
     ttft_recorded: bool,
     keepalive: Option<(Duration, Pin<Box<tokio::time::Sleep>>)>,
+    /// Tracks consecutive trailing newlines (`\r` ignored) across forwarded chunks.
+    /// Starts at 2 (clean SSE event boundary); keep-alives are emitted only when >= 2.
+    trailing_newlines: u8,
 }
 
 impl<B> TranslatedSseBody<B> {
@@ -1422,6 +1425,7 @@ impl<B> TranslatedSseBody<B> {
             metrics: None,
             ttft_recorded: false,
             keepalive: None,
+            trailing_newlines: 2,
         }
     }
 
@@ -1605,6 +1609,8 @@ impl<B: Body<Data = Bytes> + Unpin> Body for TranslatedSseBody<B> {
                             }
                             continue;
                         } else {
+                            self.trailing_newlines =
+                                crate::sse::advance_sse_boundary(self.trailing_newlines, data);
                             return Poll::Ready(Some(Ok(frame)));
                         }
                     }
@@ -1644,9 +1650,11 @@ impl<B: Body<Data = Bytes> + Unpin> Body for TranslatedSseBody<B> {
                         if sleep.as_mut().poll(cx).is_ready() {
                             sleep.as_mut().reset(tokio::time::Instant::now() + interval);
                             let _ = sleep.as_mut().poll(cx);
-                            return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(
-                                crate::sse::SSE_KEEPALIVE_FRAME,
-                            )))));
+                            if self.trailing_newlines >= 2 {
+                                return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(
+                                    crate::sse::SSE_KEEPALIVE_FRAME,
+                                )))));
+                            }
                         }
                     }
                     return Poll::Pending;
@@ -2290,5 +2298,80 @@ mod tests {
         assert_eq!(resp2.status(), StatusCode::OK);
         let _ = ta.await;
         let _ = tb.await;
+    }
+
+    #[tokio::test]
+    async fn passthrough_keepalive_waits_for_sse_event_boundary() {
+        use std::collections::VecDeque;
+        use std::task::{Context, Poll, Waker};
+
+        struct ScriptedBody {
+            steps: VecDeque<Option<Bytes>>,
+        }
+
+        impl Body for ScriptedBody {
+            type Data = Bytes;
+            type Error = std::io::Error;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                match self.steps.pop_front() {
+                    Some(Some(b)) => Poll::Ready(Some(Ok(Frame::data(b)))),
+                    Some(None) => Poll::Pending,
+                    None => Poll::Ready(None),
+                }
+            }
+        }
+
+        let cluster = crate::cluster::ClusterState::new(&["http://127.0.0.1:18989".into()], &[]);
+        let (_node, lease) = cluster.reserve("", None, &[], None, b"").await.unwrap();
+        let inner = ScriptedBody {
+            steps: VecDeque::from([
+                Some(Bytes::from_static(b"data: {\"delta\": ")),
+                None,
+                Some(Bytes::from_static(b"\"hi\"}\n")),
+                None,
+                Some(Bytes::from_static(b"\n")),
+                None,
+            ]),
+        };
+        let mut body = TranslatedSseBody::passthrough(inner, lease, None, None, "m".into())
+            .with_keepalive(Some(Duration::from_millis(10)));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let f1 = Pin::new(&mut body).poll_frame(&mut cx);
+        assert!(matches!(f1, Poll::Ready(Some(Ok(_)))));
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            matches!(Pin::new(&mut body).poll_frame(&mut cx), Poll::Pending),
+            "keep-alive must not splice mid-JSON frame"
+        );
+
+        let f2 = Pin::new(&mut body).poll_frame(&mut cx);
+        assert!(matches!(f2, Poll::Ready(Some(Ok(_)))));
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            matches!(Pin::new(&mut body).poll_frame(&mut cx), Poll::Pending),
+            "keep-alive must not emit after a single newline"
+        );
+
+        let f3 = Pin::new(&mut body).poll_frame(&mut cx);
+        assert!(matches!(f3, Poll::Ready(Some(Ok(_)))));
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        match Pin::new(&mut body).poll_frame(&mut cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                assert_eq!(
+                    frame.data_ref().map(Bytes::as_ref),
+                    Some(crate::sse::SSE_KEEPALIVE_FRAME)
+                );
+            }
+            other => panic!("expected keep-alive at event boundary, got {other:?}"),
+        }
     }
 }
