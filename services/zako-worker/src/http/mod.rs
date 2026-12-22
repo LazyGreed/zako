@@ -254,6 +254,11 @@ fn resolve_request_grammar(
     response_format: Option<&serde_json::Value>,
     forced_tool_names: Option<&[String]>,
 ) -> (u8, String) {
+    // Only Gemma 4 and LAMQ14 wire gpu_grammar_mask.cuh; zako-core mux IPC rejects
+    // non-zero grammar_mode / schema_keys with `unsupported_batch_options`.
+    if !is_gemma4 && !is_lamq14 {
+        return (zako_ipc::GRAMMAR_MODE_NONE, String::new());
+    }
     if let Some(names) = forced_tool_names.filter(|n| !n.is_empty()) {
         if is_gemma4 {
             return (zako_ipc::GRAMMAR_MODE_TOOL_CALL_GEMMA4, names.join(","));
@@ -3077,7 +3082,7 @@ async fn handle_completions(
 
     let stop_ids = resolve_stop_ids(&tok, req.stop.as_ref());
     let stop_strings = extract_stop_strings(req.stop.as_ref());
-    let (grammar_mode, schema_keys) = parse_response_format(req.response_format.as_ref());
+    let (grammar_mode, schema_keys) = resolve_request_grammar(entry.is_gemma4(), entry.is_lamq14(), req.response_format.as_ref(), None);
     let add_req = AddRequest {
         max_new: req.max_tokens,
         temperature: req.temperature,
@@ -3871,6 +3876,23 @@ mod finish_reason_tests {
         let (mode_fb, keys_fb) = resolve_request_grammar(false, false, None, Some(&forced));
         assert_eq!(mode_fb, zako_ipc::GRAMMAR_MODE_NONE);
         assert!(keys_fb.is_empty());
+
+        let (mode_core_rf, keys_core_rf) = resolve_request_grammar(
+            false,
+            false,
+            Some(&serde_json::json!({"type": "json_object"})),
+            None,
+        );
+        assert_eq!(mode_core_rf, zako_ipc::GRAMMAR_MODE_NONE);
+        assert!(keys_core_rf.is_empty());
+
+        let (mode_g4_rf, _) = resolve_request_grammar(
+            true,
+            false,
+            Some(&serde_json::json!({"type": "json_object"})),
+            None,
+        );
+        assert_eq!(mode_g4_rf, zako_ipc::GRAMMAR_MODE_JSON_OBJECT);
     }
 
     #[test]
