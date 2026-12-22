@@ -3,9 +3,10 @@ use std::collections::HashSet;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-pub const TABLE_NAMES: [&str; 11] = [
+pub const TABLE_NAMES: [&str; 12] = [
     "api_keys",
     "audit_events",
+    "invites",
     "model_configs",
     "node_policies",
     "operator_events",
@@ -178,6 +179,27 @@ CREATE TABLE IF NOT EXISTS warm_schedules (
     updated_at REAL NOT NULL,
     PRIMARY KEY (node_name, model_id)
 );
+
+CREATE TABLE IF NOT EXISTS invites (
+    id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    role TEXT NOT NULL DEFAULT 'user',
+    email TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    allowed_models TEXT NOT NULL DEFAULT '["*"]',
+    max_ctx INTEGER,
+    max_tokens INTEGER,
+    max_rpm INTEGER,
+    max_concurrent INTEGER,
+    auto_mint_key INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    used_at REAL,
+    used_by_user_id TEXT,
+    revoked_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_invites_expires ON invites(expires_at);
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(email) WHERE email IS NOT NULL;
 "#;
@@ -461,6 +483,28 @@ pub struct OperatorEventRecord {
     pub method: String,
     pub route: String,
     pub status: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InviteRecord {
+    pub id: String,
+    #[serde(skip_serializing)]
+    pub token_hash: String,
+    pub role: String,
+    pub email: Option<String>,
+    pub note: String,
+    pub allowed_models: String,
+    pub max_ctx: Option<i64>,
+    pub max_tokens: Option<i64>,
+    pub max_rpm: Option<i64>,
+    pub max_concurrent: Option<i64>,
+    pub auto_mint_key: bool,
+    pub created_by: String,
+    pub created_at: f64,
+    pub expires_at: f64,
+    pub used_at: Option<f64>,
+    pub used_by_user_id: Option<String>,
+    pub revoked_at: Option<f64>,
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
   const Z = window.ZakoAdmin;
   if (!Z || Z._loaded.users) return;
   Z._loaded.users = true;
-  const { state, el, clearNode, fmtInt, fmtCompact, normalizeUserId, normalizeAllowedModels, parseAllowedModelsInput, parseOptionalPositiveInt, showToast, apiRequest, openConfirmModal, isSuperAdminActor } = Z;
+  const { state, el, clearNode, fmtInt, fmtCompact, normalizeUserId, normalizeAllowedModels, parseAllowedModelsInput, parseOptionalPositiveInt, copyText, fmtTime, showToast, apiRequest, openConfirmModal, isSuperAdminActor } = Z;
 
   function renderQuotaCell(overrideVal, defaultVal) {
     const td = el("td", { className: "num" });
@@ -485,7 +485,161 @@
       if (e.target === e.currentTarget) closeUserModal();
     });
 
+    const invForm = document.getElementById("create-invite-form");
+    if (invForm) invForm.addEventListener("submit", handleCreateInvite);
+    const invCopy = document.getElementById("invite-reveal-copy");
+    if (invCopy) invCopy.addEventListener("click", copyRevealedInvite);
+    const invDismiss = document.getElementById("invite-reveal-dismiss");
+    if (invDismiss) invDismiss.addEventListener("click", hideInviteRevealBanner);
+    const invCode = document.getElementById("invite-reveal-value");
+    if (invCode) invCode.addEventListener("click", () => selectNodeText(invCode));
   }
 
-  Object.assign(Z, { renderQuotaCell, renderUsersTable, handleToggleUserEnabled, openUserModal, closeUserModal, handleUserModalSubmit, confirmDeleteUser, confirmPromoteSuperAdmin, initUsers });
+  let cachedInvites = [];
+
+  function selectNodeText(node) {
+    if (!node || !window.getSelection) return;
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const sel = window.getSelection();
+      if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+    } catch {}
+  }
+
+  function showInviteRevealBanner(url) {
+    const banner = document.getElementById("invite-reveal-banner");
+    const code = document.getElementById("invite-reveal-value");
+    const btn = document.getElementById("invite-reveal-copy");
+    if (!banner || !code) return;
+    code.textContent = url;
+    if (btn) btn.textContent = "Copy Link";
+    banner.hidden = false;
+    if (banner.scrollIntoView) banner.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function hideInviteRevealBanner() {
+    const banner = document.getElementById("invite-reveal-banner");
+    const code = document.getElementById("invite-reveal-value");
+    if (code) code.textContent = "";
+    if (banner) banner.hidden = true;
+  }
+
+  async function copyRevealedInvite() {
+    const codeEl = document.getElementById("invite-reveal-value");
+    const url = (codeEl ? codeEl.textContent : "").trim();
+    const btn = document.getElementById("invite-reveal-copy");
+    if (!url) return;
+    const ok = await copyText(url);
+    if (ok) {
+      if (btn) btn.textContent = "Copied";
+      showToast("Invite link copied to clipboard.", "ok");
+      window.setTimeout(() => { if (btn) btn.textContent = "Copy Link"; }, 2000);
+    } else {
+      selectNodeText(codeEl);
+      showToast("Clipboard blocked — link selected, tap Copy.", "error");
+    }
+  }
+
+  function renderInvitesTable() {
+    const tbody = document.getElementById("invites-tbody");
+    const badge = document.getElementById("invites-count-badge");
+    if (!tbody) return;
+    clearNode(tbody);
+    const pendingCount = cachedInvites.filter((i) => i.status === "pending").length;
+    if (badge) badge.textContent = pendingCount + " pending";
+    if (!cachedInvites.length) {
+      tbody.appendChild(el("tr", null, el("td", { colSpan: 7, className: "empty-cell", textContent: "No invite links created yet." })));
+      return;
+    }
+    for (const inv of cachedInvites) {
+      const st = inv.status || "pending";
+      const badgeCls = st === "pending" ? "badge badge-ok" : st === "used" ? "badge badge-cobalt" : "badge badge-muted";
+      const exp = fmtTime(inv.expires_at);
+      const modelsText = Array.isArray(inv.allowed_models) ? inv.allowed_models.join(", ") : "*";
+      const rpmText = inv.max_rpm ? (inv.max_rpm + " RPM") : "Default RPM";
+      const emailNote = [inv.email || "Any email", inv.note || ""].filter(Boolean).join(" · ");
+      const actCell = el("td", { className: "actions-col" });
+      if (st === "pending") {
+        const revBtn = el("button", { className: "btn-danger-outline btn-xs", type: "button", textContent: "Revoke" });
+        revBtn.addEventListener("click", () => confirmRevokeInvite(inv));
+        actCell.appendChild(revBtn);
+      } else {
+        actCell.appendChild(el("span", { className: "muted-cell", textContent: "—" }));
+      }
+      tbody.appendChild(el("tr", null, [
+        el("td", null, el("span", { className: badgeCls, textContent: st })),
+        el("td", null, el("span", { className: "badge", textContent: inv.role || "user" })),
+        el("td", { textContent: emailNote }),
+        el("td", { className: "mono-cell", textContent: modelsText + " (" + rpmText + ")" }),
+        el("td", { className: "muted-cell", title: exp.title, textContent: exp.text }),
+        el("td", { className: "muted-cell", textContent: inv.created_by || "—" }),
+        actCell,
+      ]));
+    }
+  }
+
+  async function refreshInvites() {
+    if (!state.authenticated) return;
+    try {
+      const res = await apiRequest("GET", "/admin/api/invites");
+      cachedInvites = Array.isArray(res && res.invites) ? res.invites : [];
+      renderInvitesTable();
+    } catch {
+      // Ignore if older server does not expose /admin/api/invites yet
+    }
+  }
+
+  async function handleCreateInvite(e) {
+    e.preventDefault();
+    const roleEl = document.getElementById("invite-role-select");
+    const emailEl = document.getElementById("invite-email-input");
+    const ttlEl = document.getElementById("invite-ttl-input");
+    const modelsEl = document.getElementById("invite-models-input");
+    const rpmEl = document.getElementById("invite-rpm-input");
+    const noteEl = document.getElementById("invite-note-input");
+    const autoKeyEl = document.getElementById("invite-auto-key");
+    const btn = document.getElementById("create-invite-btn");
+
+    const payload = {
+      role: (roleEl && roleEl.value) || "user",
+      ttl_hours: Number((ttlEl && ttlEl.value) || 24) || 24,
+      allowed_models: (modelsEl && modelsEl.value.trim()) || "*",
+      auto_mint_key: autoKeyEl ? Boolean(autoKeyEl.checked) : true,
+    };
+    if (emailEl && emailEl.value.trim()) payload.email = emailEl.value.trim();
+    if (rpmEl && rpmEl.value.trim()) payload.max_rpm = Number(rpmEl.value.trim());
+    if (noteEl && noteEl.value.trim()) payload.note = noteEl.value.trim();
+
+    if (btn) { btn.disabled = true; btn.textContent = "Generating…"; }
+    try {
+      const res = await apiRequest("POST", "/admin/api/invites", payload);
+      if (emailEl) emailEl.value = "";
+      if (noteEl) noteEl.value = "";
+      if (res && res.path) {
+        showInviteRevealBanner(window.location.origin + res.path);
+      }
+      showToast("Invite link created.", "ok");
+      await refreshInvites();
+    } catch (err) {
+      showToast("Failed to create invite: " + err.message, "error");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "Generate Link"; }
+    }
+  }
+
+  function confirmRevokeInvite(inv) {
+    openConfirmModal({
+      title: "Revoke invite link?",
+      body: "This single-use invite link will immediately stop working.",
+      confirmLabel: "Revoke invite",
+      onConfirm: async () => {
+        await apiRequest("DELETE", "/admin/api/invites/" + encodeURIComponent(inv.id));
+        showToast("Invite revoked.", "ok");
+        await refreshInvites();
+      },
+    });
+  }
+
+  Object.assign(Z, { renderQuotaCell, renderUsersTable, handleToggleUserEnabled, openUserModal, closeUserModal, handleUserModalSubmit, confirmDeleteUser, confirmPromoteSuperAdmin, refreshInvites, initUsers });
 })();

@@ -744,6 +744,90 @@
               </tbody>
             </table>
           </div>
+
+          <div class="sub-block" id="invites-block">
+            <div class="sub-head">
+              <div>
+                <h3 class="sub-title">Signup invite links</h3>
+                <p class="sub-desc">Mint single-use <code>/v1/invite/&hellip;</code> links so new users can set their own password and receive a starter API key.</p>
+              </div>
+              <span id="invites-count-badge" class="count-pill">0 pending</span>
+            </div>
+
+            <div id="invite-reveal-banner" class="reveal-banner" role="status" hidden>
+              <div class="reveal-copy">
+                <span class="index-label">NEW INVITE LINK — SHOWN ONCE</span>
+                <p>Share this single-use link with the recipient. It expires automatically and cannot be retrieved again after dismissing.</p>
+                <code id="invite-reveal-value" class="reveal-code"></code>
+              </div>
+              <div class="reveal-actions">
+                <button id="invite-reveal-copy" class="btn-primary btn-xs" type="button">Copy Link</button>
+                <button id="invite-reveal-dismiss" class="btn-outline btn-xs" type="button">Dismiss</button>
+              </div>
+            </div>
+
+            <details class="editor-disclosure">
+              <summary><span><strong>Create invite link</strong><small>Pre-bind role, quotas, allowed models, expiry, and starter API key.</small></span><span class="disclosure-indicator"></span></summary>
+              <form id="create-invite-form" class="inline-bar create-key-bar">
+                <div class="field">
+                  <label for="invite-role-select">Role</label>
+                  <select id="invite-role-select">
+                    <option value="user" selected>user</option>
+                    <option value="admin">admin</option>
+                    <option value="super_admin">super_admin</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="invite-email-input">Lock email (optional)</label>
+                  <input id="invite-email-input" type="email" autocapitalize="none" autocorrect="off" placeholder="user@example.com">
+                </div>
+                <div class="field">
+                  <label for="invite-ttl-input">Expires in (hours)</label>
+                  <input id="invite-ttl-input" type="number" min="1" max="720" value="24">
+                </div>
+                <div class="field">
+                  <label for="invite-models-input">Allowed models</label>
+                  <input id="invite-models-input" type="text" value="*" placeholder="* or comma-separated IDs">
+                </div>
+                <div class="field">
+                  <label for="invite-rpm-input">Max RPM (optional)</label>
+                  <input id="invite-rpm-input" type="number" min="1" placeholder="Default">
+                </div>
+                <div class="field">
+                  <label for="invite-note-input">Note (optional)</label>
+                  <input id="invite-note-input" type="text" maxlength="200" placeholder="e.g. LiteLLM team">
+                </div>
+                <div class="field">
+                  <label class="check-field" style="margin-top:18px;">
+                    <input id="invite-auto-key" type="checkbox" checked>
+                    <span>Auto-mint starter API key</span>
+                  </label>
+                </div>
+                <div class="field field-submit">
+                  <button id="create-invite-btn" class="btn-primary btn-sm" type="submit">Generate Link</button>
+                </div>
+              </form>
+            </details>
+
+            <div class="table-wrap">
+              <table id="invites-table" class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Status</th>
+                    <th scope="col">Role</th>
+                    <th scope="col">Email / Note</th>
+                    <th scope="col">Models / RPM</th>
+                    <th scope="col">Expires</th>
+                    <th scope="col">Created by</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="invites-tbody">
+                  <tr><td colspan="7" class="empty-cell">No invite links created yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
         </section>
 
         <!-- 05 / GLOBAL POLICY -->

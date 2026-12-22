@@ -586,6 +586,14 @@ async fn handle_request_inner(
             }
         }
 
+        if method == Method::GET {
+            if let Some(tok) = path.strip_prefix("/v1/invite/") {
+                if !tok.is_empty() && !tok.contains('/') {
+                    return Ok(crate::admin::invite::handle_public_invite_get(&state, tok, &uri));
+                }
+            }
+        }
+
         let orig_headers = req.headers().clone();
         // Fast path for GET/HEAD UI assets without buffering body.
         if (method == Method::GET || method == Method::HEAD)
@@ -601,6 +609,20 @@ async fn handle_request_inner(
             Ok(Err(resp)) => return Ok(resp),
             Err(err) => return Err(err),
         };
+
+        if method == Method::POST {
+            if let Some(tok) = path.strip_prefix("/v1/invite/") {
+                if !tok.is_empty() && !tok.contains('/') {
+                    return Ok(crate::admin::invite::handle_public_invite_claim(
+                        &state,
+                        tok,
+                        &orig_headers,
+                        Some(peer_ip),
+                        &body_bytes,
+                    ));
+                }
+            }
+        }
 
         if method == Method::POST
             && (path == "/internal/cluster/heartbeat" || path == "/internal/cluster/register")

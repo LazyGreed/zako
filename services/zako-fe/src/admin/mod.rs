@@ -1,3 +1,5 @@
+pub mod invite;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1584,6 +1586,12 @@ pub fn handle_admin_route_with_peer(
     }
 
     // Users
+    if path == "/admin/api/invites" || path.starts_with("/admin/api/invites/") {
+        if let Some(resp) = invite::handle_admin_invites(&state, &ctx, method, path, &body) {
+            return Some(resp);
+        }
+    }
+
     if path == "/admin/api/users" && *method == Method::GET {
         let users = store.list_users().unwrap_or_default();
         return Some(ok_json(json!({"users": users})));

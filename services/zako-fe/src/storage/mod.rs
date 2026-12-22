@@ -10,7 +10,7 @@ use thiserror::Error;
 use self::schema::{
     apply_schema_and_migrations, configure_connection, ApiKeyRecord, AuditEventRecord,
     GlobalSettings, ModelConfigRecord, NodePolicyRecord, OperatorEventRecord, RoutingGroupRecord,
-    SessionRecord, SettingRecord, UsageByModelRecord, UserRecord, WarmScheduleRecord,
+    InviteRecord, SessionRecord, SettingRecord, UsageByModelRecord, UserRecord, WarmScheduleRecord,
 };
 
 #[derive(Debug, Error)]
@@ -606,6 +606,248 @@ fn map_api_key_row(r: &Row<'_>) -> rusqlite::Result<ApiKeyRecord> {
         total_errors: r.get(13)?,
         total_latency_ms: r.get(14)?,
         max_latency_ms: r.get(15)?,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InviteClaimOutcome {
+    Claimed,
+    NotFoundOrUnavailable,
+    UsernameTaken,
+    EmailTaken,
+}
+
+impl AccessStore {
+    pub fn insert_invite(&self, inv: &InviteRecord) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO invites (
+                    id, token_hash, role, email, note, allowed_models,
+                    max_ctx, max_tokens, max_rpm, max_concurrent,
+                    auto_mint_key, created_by, created_at, expires_at,
+                    used_at, used_by_user_id, revoked_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6,
+                    ?7, ?8, ?9, ?10,
+                    ?11, ?12, ?13, ?14,
+                    ?15, ?16, ?17
+                 )",
+                params![
+                    inv.id,
+                    inv.token_hash,
+                    inv.role,
+                    inv.email,
+                    inv.note,
+                    inv.allowed_models,
+                    inv.max_ctx,
+                    inv.max_tokens,
+                    inv.max_rpm,
+                    inv.max_concurrent,
+                    i64::from(inv.auto_mint_key),
+                    inv.created_by,
+                    inv.created_at,
+                    inv.expires_at,
+                    inv.used_at,
+                    inv.used_by_user_id,
+                    inv.revoked_at,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn list_invites(&self) -> Result<Vec<InviteRecord>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, token_hash, role, email, note, allowed_models,
+                        max_ctx, max_tokens, max_rpm, max_concurrent,
+                        auto_mint_key, created_by, created_at, expires_at,
+                        used_at, used_by_user_id, revoked_at
+                 FROM invites
+                 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map([], map_invite_row)?;
+            rows.collect()
+        })
+    }
+
+    pub fn get_invite_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<InviteRecord>, StorageError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, token_hash, role, email, note, allowed_models,
+                        max_ctx, max_tokens, max_rpm, max_concurrent,
+                        auto_mint_key, created_by, created_at, expires_at,
+                        used_at, used_by_user_id, revoked_at
+                 FROM invites
+                 WHERE token_hash = ?1
+                 LIMIT 1",
+                params![token_hash],
+                map_invite_row,
+            )
+            .optional()
+        })
+    }
+
+    pub fn revoke_invite(&self, id: &str, now: f64) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE invites
+                 SET revoked_at = ?1
+                 WHERE id = ?2 AND used_at IS NULL AND revoked_at IS NULL",
+                params![now, id],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Atomically claims a valid single-use invite, creates the user, and optionally inserts a starter API key.
+    pub fn claim_invite_and_create_user(
+        &self,
+        token_hash: &str,
+        now: f64,
+        user: &UserRecord,
+        starter_key: Option<&ApiKeyRecord>,
+    ) -> Result<InviteClaimOutcome, StorageError> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+
+            let username_exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM users WHERE LOWER(username) = LOWER(?1)",
+                params![user.username],
+                |r| r.get(0),
+            )?;
+            if username_exists > 0 {
+                return Ok(InviteClaimOutcome::UsernameTaken);
+            }
+
+            if let Some(ref email) = user.email {
+                let email_exists: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM users WHERE email IS NOT NULL AND LOWER(email) = LOWER(?1)",
+                    params![email],
+                    |r| r.get(0),
+                )?;
+                if email_exists > 0 {
+                    return Ok(InviteClaimOutcome::EmailTaken);
+                }
+            }
+
+            let claimed = tx.execute(
+                "UPDATE invites
+                 SET used_at = ?1, used_by_user_id = ?2
+                 WHERE token_hash = ?3
+                   AND used_at IS NULL
+                   AND revoked_at IS NULL
+                   AND expires_at > ?1",
+                params![now, user.id, token_hash],
+            )?;
+            if claimed == 0 {
+                return Ok(InviteClaimOutcome::NotFoundOrUnavailable);
+            }
+
+            tx.execute(
+                "INSERT INTO users (
+                    id, username, role, enabled, max_ctx, max_tokens, max_rpm, max_concurrent,
+                    allowed_models, total_requests, total_prompt_tokens, total_completion_tokens,
+                    created_at, last_seen_at, email, password_hash, must_change_password,
+                    total_errors, total_latency_ms, max_latency_ms, totp_secret, totp_enabled,
+                    totp_pending_secret, totp_last_step
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                    ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15, ?16, ?17,
+                    ?18, ?19, ?20, ?21, ?22,
+                    ?23, ?24
+                 )",
+                params![
+                    user.id,
+                    user.username,
+                    user.role,
+                    i64::from(user.enabled),
+                    user.max_ctx,
+                    user.max_tokens,
+                    user.max_rpm,
+                    user.max_concurrent,
+                    user.allowed_models,
+                    user.total_requests,
+                    user.total_prompt_tokens,
+                    user.total_completion_tokens,
+                    user.created_at,
+                    user.last_seen_at,
+                    user.email,
+                    user.password_hash,
+                    i64::from(user.must_change_password),
+                    user.total_errors,
+                    user.total_latency_ms,
+                    user.max_latency_ms,
+                    user.totp_secret,
+                    i64::from(user.totp_enabled),
+                    user.totp_pending_secret,
+                    user.totp_last_step,
+                ],
+            )?;
+
+            if let Some(k) = starter_key {
+                tx.execute(
+                    "INSERT INTO api_keys (
+                        id, user_id, name, key_hash, key_prefix, enabled,
+                        created_at, expires_at, last_used_at, total_requests,
+                        policy_json, total_prompt_tokens, total_completion_tokens,
+                        total_errors, total_latency_ms, max_latency_ms
+                     ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6,
+                        ?7, ?8, ?9, ?10,
+                        ?11, ?12, ?13,
+                        ?14, ?15, ?16
+                     )",
+                    params![
+                        k.id,
+                        k.user_id,
+                        k.name,
+                        k.key_hash,
+                        k.key_prefix,
+                        i64::from(k.enabled),
+                        k.created_at,
+                        k.expires_at,
+                        k.last_used_at,
+                        k.total_requests,
+                        k.policy_json,
+                        k.total_prompt_tokens,
+                        k.total_completion_tokens,
+                        k.total_errors,
+                        k.total_latency_ms,
+                        k.max_latency_ms,
+                    ],
+                )?;
+            }
+
+            tx.commit()?;
+            Ok(InviteClaimOutcome::Claimed)
+        })
+    }
+}
+
+fn map_invite_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<InviteRecord> {
+    Ok(InviteRecord {
+        id: r.get(0)?,
+        token_hash: r.get(1)?,
+        role: r.get(2)?,
+        email: r.get(3)?,
+        note: r.get(4)?,
+        allowed_models: r.get(5)?,
+        max_ctx: r.get(6)?,
+        max_tokens: r.get(7)?,
+        max_rpm: r.get(8)?,
+        max_concurrent: r.get(9)?,
+        auto_mint_key: r.get::<_, i64>(10)? != 0,
+        created_by: r.get(11)?,
+        created_at: r.get(12)?,
+        expires_at: r.get(13)?,
+        used_at: r.get(14)?,
+        used_by_user_id: r.get(15)?,
+        revoked_at: r.get(16)?,
     })
 }
 

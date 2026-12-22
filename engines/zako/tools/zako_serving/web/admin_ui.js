@@ -32,6 +32,7 @@
 
     if (view === "operations" && state.authenticated) Z.refreshOperations();
     if (view === "cluster" && state.authenticated) Z.refreshWorkerPolicies();
+    if (view === "users" && state.authenticated && Z.refreshInvites) Z.refreshInvites();
 
     const titleEl = document.getElementById("active-view-title");
     if (titleEl) {
