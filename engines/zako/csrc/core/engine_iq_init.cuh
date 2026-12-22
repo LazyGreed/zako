@@ -201,6 +201,8 @@ inline void Qwen4IQEngine::init(
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     gpu_sm_count = prop.multiProcessorCount;
     gpu_sm_major = prop.major;
+    use_nvfp4_moe = (gpu_sm_major >= 12) && q4iq::nvfp4_moe_enabled();
+    if (use_nvfp4_moe) printf("[zako] ZAKO_NVFP4_MOE=1 active (sm_%d%d)\n", prop.major, prop.minor);
     size_t free_b = 0, total_b = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
     double total_gib = (double)total_b / (1024.0 * 1024.0 * 1024.0);
@@ -689,15 +691,17 @@ inline void Qwen4IQEngine::init(
     {
         size_t kv_row_b = (kv_mode == 0) ? (2ULL * 256ULL * sizeof(__nv_bfloat16))
                         : (kv_mode == 1) ? (2ULL * 256ULL * sizeof(int8_t))
+                        : (kv_mode == 4) ? (2ULL * 132ULL)
+                        : (kv_mode == 5) ? (2ULL * 100ULL)
                                          : (2ULL * 128ULL * sizeof(uint8_t));
-        size_t sc_row_b = (kv_mode == 0) ? 0ULL : (2ULL * 8ULL * sizeof(half));
+        size_t sc_row_b = (kv_mode == 0 || kv_mode == 4 || kv_mode == 5) ? 0ULL : (2ULL * 8ULL * sizeof(half));
         size_t total_kv_b = (size_t)NUM_QSA_LAYERS * 2ULL * (size_t)max_seq * (kv_row_b + sc_row_b);
         kv_in_uva = (!hw_profile.unified_memory) && (eff_total_b < (10ULL << 30)) && (total_kv_b >= (512ULL << 20));
         if (!hw_profile.unified_memory) {
             if (const char* e = std::getenv("ZAKO_KV_UVA")) kv_in_uva = (atoi(e) != 0);
         }
         if (kv_in_uva) {
-            const char* km = (kv_mode == 0) ? "BF16" : (kv_mode == 1 ? "INT8" : (kv_mode == 3 ? "FP4" : "INT4"));
+            const char* km = (kv_mode == 0) ? "BF16" : (kv_mode == 1 ? "INT8" : (kv_mode == 3 ? "FP4" : (kv_mode == 4 ? "TURBO4" : (kv_mode == 5 ? "TURBO3" : "INT4"))));
             printf("  KV cache (%s, max_seq=%d, %.1f MiB) -> zero-copy pinned UVA RAM (frees %.1f MiB VRAM for hot experts!)\n",
                    km, max_seq, total_kv_b / 1048576.0, total_kv_b / 1048576.0);
         }
@@ -1184,7 +1188,7 @@ inline void Qwen4IQEngine::init(
     malloc_trim(0);
 
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-    const char* kv_str = (kv_mode == 0) ? "BF16" : (kv_mode == 1 ? "INT8" : (kv_mode == 3 ? "FP4" : "INT4"));
+    const char* kv_str = (kv_mode == 0) ? "BF16" : (kv_mode == 1 ? "INT8" : (kv_mode == 3 ? "FP4" : (kv_mode == 4 ? "TURBO4" : (kv_mode == 5 ? "TURBO3" : "INT4"))));
     printf("Experts resident: %d/%d (%.1f%% VRAM = %.2f GiB, UVA RAM = %.2f GiB, profile=%s) loaded in %.2fs\n",
            vram_experts, total_experts, 100.0 * vram_experts / total_experts,
            vram_exp_bytes / 1073741824.0, uva_exp_bytes / 1073741824.0,
@@ -1515,6 +1519,13 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
             alloc_kv_buf(&ks, sb); alloc_kv_buf(&vs, sb);
             d_k_scales[q] = reinterpret_cast<half*>(ks);
             d_v_scales[q] = reinterpret_cast<half*>(vs);
+        } else if (kv_mode == 4 || kv_mode == 5) {
+            const size_t hd_b = (kv_mode == 4) ? 132ULL : 100ULL;
+            size_t kb = kv_alloc_tokens * 2 * hd_b;
+            alloc_kv_buf(&d_k_cache[q], kb);
+            alloc_kv_buf(&d_v_cache[q], kb);
+            d_k_scales[q] = nullptr;
+            d_v_scales[q] = nullptr;
         } else {
             size_t kb = kv_alloc_tokens * 2 * 128 * sizeof(uint8_t);
             size_t sb = kv_alloc_tokens * 2 * 8 * sizeof(half);

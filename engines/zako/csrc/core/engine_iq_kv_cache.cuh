@@ -85,11 +85,13 @@ inline void Qwen4IQEngine::bind_slot(int slot) {
 inline size_t Qwen4IQEngine::kv_data_bytes_per_page() const {
     if (kv_mode == 0) return (size_t)KV_PAGE_TOKENS * 2 * 256 * sizeof(__nv_bfloat16);
     if (kv_mode == 1) return (size_t)KV_PAGE_TOKENS * 2 * 256 * sizeof(int8_t);
+    if (kv_mode == 4) return (size_t)KV_PAGE_TOKENS * 2 * 132;
+    if (kv_mode == 5) return (size_t)KV_PAGE_TOKENS * 2 * 100;
     return (size_t)KV_PAGE_TOKENS * 2 * 128 * sizeof(uint8_t);
 }
 
 inline size_t Qwen4IQEngine::kv_scale_bytes_per_page() const {
-    return (kv_mode == 0) ? 0ULL : ((size_t)KV_PAGE_TOKENS * 2 * 8 * sizeof(half));
+    return (kv_mode == 0 || kv_mode == 4 || kv_mode == 5) ? 0ULL : ((size_t)KV_PAGE_TOKENS * 2 * 8 * sizeof(half));
 }
 
 inline size_t Qwen4IQEngine::kv_bytes_per_page_all_layers() const {
@@ -1916,6 +1918,8 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
 inline size_t Qwen4IQEngine::kv_token_bytes_per_layer() const {
     if (kv_mode == 0) return 2ULL * 256ULL * sizeof(__nv_bfloat16);
     if (kv_mode == 1) return 2ULL * 256ULL * sizeof(int8_t);
+    if (kv_mode == 4) return 2ULL * 132ULL;
+    if (kv_mode == 5) return 2ULL * 100ULL;
     return 2ULL * 128ULL * sizeof(uint8_t);
 }
 

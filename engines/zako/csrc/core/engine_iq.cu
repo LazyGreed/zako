@@ -365,6 +365,8 @@ int main(int argc, char** argv) {
             else if (km == "int8") kv_mode = 1;
             else if (km == "int4") kv_mode = 2;
             else if (km == "fp4" || km == "nvfp4" || km == "e2m1") kv_mode = 3;
+            else if (km == "turbo4") kv_mode = 4;
+            else if (km == "turbo3") kv_mode = 5;
             else                   kv_mode = -1;
         }
     }

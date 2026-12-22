@@ -1,4 +1,27 @@
 #pragma once
+#include "../gemma4/gemma4_turboquant.cuh"
+
+template<int BITS>
+__device__ __forceinline__ void turbo_dequant8_lane(const uint8_t* head_src, int lane, float out[8]) {
+    if constexpr (BITS == 4) {
+        const half sigma_h = *reinterpret_cast<const half*>(head_src + 128);
+        const float sigma = __half2float(sigma_h);
+        const uint32_t w = reinterpret_cast<const uint32_t*>(head_src)[lane];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            out[i] = gemma4::turbo4_dequant_centroid((w >> (4 * i)) & 0x0Fu) * sigma;
+        }
+    } else {
+        const half sigma_h = *reinterpret_cast<const half*>(head_src + 96);
+        const float sigma = __half2float(sigma_h);
+        const uint8_t* g = head_src + lane * 3;
+        const uint32_t p24 = (uint32_t)g[0] | ((uint32_t)g[1] << 8) | ((uint32_t)g[2] << 16);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            out[i] = gemma4::turbo3_dequant_centroid((p24 >> (3 * i)) & 0x07u) * sigma;
+        }
+    }
+}
 // sm_86/sm_89/sm_120 PLE Lookup, QSA Indexer, RoPE & Split-KV Attention (split from kernels_iq_sm86.cuh)
 
 namespace q4iq {
@@ -581,6 +604,21 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             rope_cos_sin_64(qwen4_mrope_pos_for_pair(d_mrope_pos, b, pair, rope_pos), pair, cs, sn);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
+        if (kv_mode == 4 || kv_mode == 5) {
+            __syncthreads();
+            s_buf[d] = x;
+            __syncthreads();
+            if (d < 32) {
+                float reg[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) reg[i] = s_buf[d * 8 + i];
+                gemma4::turbo_detail::rotate_warp_inplace<256, false>(reg, d);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) s_buf[d * 8 + i] = reg[i];
+            }
+            __syncthreads();
+            x = s_buf[d];
+        }
         q_out[((size_t)b * 16 + y) * 256 + d] = __float2bfloat16(x);
     } else if (y < 18) {
         int kh = y - 16;
@@ -626,6 +664,18 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
                 reinterpret_cast<uint8_t*>(k_dst)[base_k * 128 + (d >> 1)] = packed;
             }
             if ((d & 31) == 0) ks_dst[base_k * 8 + (d >> 5)] = __float2half(sc);
+        } else if (kv_mode == 4 || kv_mode == 5) {
+            __syncthreads();
+            s_buf[d] = x;
+            __syncthreads();
+            if (d < 32) {
+                float reg[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) reg[i] = s_buf[d * 8 + i];
+                uint8_t* dst = reinterpret_cast<uint8_t*>(k_dst) + base_k * ((kv_mode == 4) ? 132ULL : 100ULL);
+                if (kv_mode == 4) gemma4::turbo_detail::quantize_and_store_head<256, 4>(reg, dst, d);
+                else              gemma4::turbo_detail::quantize_and_store_head<256, 3>(reg, dst, d);
+            }
         } else {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 6.0f);
@@ -661,6 +711,18 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
                 reinterpret_cast<uint8_t*>(v_dst)[base_v * 128 + (d >> 1)] = packed;
             }
             if ((d & 31) == 0) vs_dst[base_v * 8 + (d >> 5)] = __float2half(sc);
+        } else if (kv_mode == 4 || kv_mode == 5) {
+            __shared__ float s_vbuf[256];
+            s_vbuf[d] = x;
+            __syncthreads();
+            if (d < 32) {
+                float reg[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) reg[i] = s_vbuf[d * 8 + i];
+                uint8_t* dst = reinterpret_cast<uint8_t*>(v_dst) + base_v * ((kv_mode == 4) ? 132ULL : 100ULL);
+                if (kv_mode == 4) gemma4::turbo_detail::quantize_and_store_head<256, 4>(reg, dst, d);
+                else              gemma4::turbo_detail::quantize_and_store_head<256, 3>(reg, dst, d);
+            }
         } else {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 6.0f);
@@ -1065,6 +1127,14 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
                     kf[j] = (float)kp[j] * ksc;
                     vf[j] = (float)vp[j] * vsc;
                 }
+            } else if constexpr (KV_MODE == 4 || KV_MODE == 5) {
+                const bool tl = (K_tail != nullptr && is_tl);
+                const uint8_t* Kc_p = reinterpret_cast<const uint8_t*>(tl ? K_tail : k_src);
+                const uint8_t* Vc_p = reinterpret_cast<const uint8_t*>(tl ? V_tail : v_src);
+                constexpr size_t HB = (KV_MODE == 4) ? 132ULL : 100ULL;
+                constexpr int BITS = (KV_MODE == 4) ? 4 : 3;
+                turbo_dequant8_lane<BITS>(Kc_p + kv_base * HB, lane, kf);
+                turbo_dequant8_lane<BITS>(Vc_p + kv_base * HB, lane, vf);
             } else {
                 const bool tl = (K_tail != nullptr && is_tl);
                 const half* Ksc_p = tl ? Ks_tail : ks_src;
@@ -1507,7 +1577,8 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_stage2_gate_q8(
     const __nv_bfloat16* __restrict__ gate,   // [B, 16, 256]
     __nv_bfloat16* __restrict__ out_bf16,     // [B, 4096]
     block_q8_1* __restrict__ out_q8,          // [B, 128]
-    int n_splits
+    int n_splits,
+    int kv_mode = 0
 ) {
     int b  = blockIdx.x;
     int qh = blockIdx.y;
@@ -1526,8 +1597,24 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_stage2_gate_q8(
             l_tot = fmaf(lp, w, l_tot);
         }
     }
+    float o_val = (l_tot > 0.0f) ? (acc / l_tot) : 0.0f;
+    if (kv_mode == 4 || kv_mode == 5) {
+        __shared__ float s_o[256];
+        s_o[d] = o_val;
+        __syncthreads();
+        if (d < 32) {
+            float reg[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) reg[i] = s_o[d * 8 + i];
+            gemma4::turbo_detail::rotate_warp_inplace<256, true>(reg, d);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) s_o[d * 8 + i] = reg[i];
+        }
+        __syncthreads();
+        o_val = s_o[d];
+    }
     float gv = sigmoid_f32(__bfloat162float(gate[((size_t)b * 16 + qh) * 256 + d]));
-    float val = (l_tot > 0.0f) ? ((acc / l_tot) * gv) : 0.0f;
+    float val = o_val * gv;
     __nv_bfloat16 vb = __float2bfloat16(val);
     out_bf16[((size_t)b * 16 + qh) * 256 + d] = vb;
 
@@ -1651,7 +1738,17 @@ __global__ void __launch_bounds__(128) k_qsa_kv_tree_compact_batch_iq(
             dst_phys = slot_kv_off + dst_log;
         }
 
-        if (tid < n_u4) {
+        if (kv_mode == 4 || kv_mode == 5) {
+            int n_u32 = (kv_mode == 4) ? 66 : 50;
+            if (tid < n_u32) {
+                reinterpret_cast<uint32_t*>(dst_k)[(size_t)dst_phys * n_u32 + tid] =
+                    reinterpret_cast<const uint32_t*>(src_k)[(size_t)src_phys * n_u32 + tid];
+            } else if (tid >= 128 && tid < 128 + n_u32) {
+                int j = tid - 128;
+                reinterpret_cast<uint32_t*>(dst_v)[(size_t)dst_phys * n_u32 + j] =
+                    reinterpret_cast<const uint32_t*>(src_v)[(size_t)src_phys * n_u32 + j];
+            }
+        } else if (tid < n_u4) {
             reinterpret_cast<uint4*>(dst_k)[(size_t)dst_phys * n_u4 + tid] =
                 reinterpret_cast<const uint4*>(src_k)[(size_t)src_phys * n_u4 + tid];
         } else if (tid >= 64 && tid < 64 + n_u4) {
@@ -1659,7 +1756,7 @@ __global__ void __launch_bounds__(128) k_qsa_kv_tree_compact_batch_iq(
             reinterpret_cast<uint4*>(dst_v)[(size_t)dst_phys * n_u4 + j] =
                 reinterpret_cast<const uint4*>(src_v)[(size_t)src_phys * n_u4 + j];
         }
-        if (kv_mode != 0 && src_ks != nullptr && dst_ks != nullptr && src_vs != nullptr && dst_vs != nullptr) {
+        if (kv_mode >= 1 && kv_mode <= 3 && src_ks != nullptr && dst_ks != nullptr && src_vs != nullptr && dst_vs != nullptr) {
             if (tid < 2) {
                 reinterpret_cast<uint4*>(dst_ks)[(size_t)dst_phys * 2 + tid] =
                     reinterpret_cast<const uint4*>(src_ks)[(size_t)src_phys * 2 + tid];

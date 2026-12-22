@@ -859,11 +859,13 @@ inline bool Qwen4IQEngine::verify_state_rollback_integrity(const std::vector<int
         s.idx_tail.resize(NUM_QSA_LAYERS * 3 * 128);
         size_t kv_row_bytes = (kv_mode == 0) ? (2 * 256 * sizeof(uint16_t))
                             : (kv_mode == 1) ? (2 * 256 * sizeof(int8_t))
+                            : (kv_mode == 4) ? (2 * 132)
+                            : (kv_mode == 5) ? (2 * 100)
                                              : (2 * 128 * sizeof(uint8_t));
         size_t kv_bytes_per_layer = (size_t)s.pos * kv_row_bytes;
         s.k_cache.resize(NUM_QSA_LAYERS * kv_bytes_per_layer);
         s.v_cache.resize(NUM_QSA_LAYERS * kv_bytes_per_layer);
-        size_t sc_elems_per_layer = (kv_mode > 0) ? ((size_t)s.pos * 2 * 8) : 0;
+        size_t sc_elems_per_layer = (kv_mode >= 1 && kv_mode <= 3) ? ((size_t)s.pos * 2 * 8) : 0;
         if (sc_elems_per_layer > 0) {
             s.k_scales.resize(NUM_QSA_LAYERS * sc_elems_per_layer);
             s.v_scales.resize(NUM_QSA_LAYERS * sc_elems_per_layer);

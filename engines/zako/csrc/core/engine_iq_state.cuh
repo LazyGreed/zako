@@ -468,6 +468,7 @@ struct Qwen4IQEngine {
     zako::AdaptiveSpecController adaptive_spec_ctrl;
     int idx_batch = 64;
     bool use_s8tc_packed = false;
+    bool use_nvfp4_moe = false;   // Opt-in Blackwell (sm_120a/121a) NVFP4 E2M1xE2M1 MoE MMA (ZAKO_NVFP4_MOE=1)
     bool disable_wy = false;
     bool has_dflash = false;
     bool has_cvec   = false;

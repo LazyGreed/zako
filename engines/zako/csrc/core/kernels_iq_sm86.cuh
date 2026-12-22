@@ -10,3 +10,5 @@
 #include "kernels_iq_gdn_batch_commit.cuh"
 #include "kernels_iq_sm86_dflash_batch.cuh"
 #include "kernels_iq_w4.cuh"
+#define ZAKO_NVFP4_MOE_WORKLIST 1
+#include "kernels_iq_nvfp4_moe.cuh"
