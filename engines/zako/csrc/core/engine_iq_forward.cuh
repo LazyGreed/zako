@@ -751,9 +751,9 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                                       kv_pt_arg == nullptr && cur_kv_base > 0 && pos_ptr == nullptr && B >= 8;
         const bool can_stage_kv = (use_kv_stage && kv_in_uva && (kv_mode == 2 || kv_mode == 3) && d_kv_stage_k != nullptr &&
                                    !is_multi_slot && (cur_kv_base == 0 || qsa_nonzero_slot) && kv_pt_arg == nullptr && B >= (use_sparse ? 4 : 2));
-        const bool use_f16tc_gqa = fp4_slot_prefill || (qsa_nonzero_slot && can_stage_kv) ||
+        const bool use_f16tc_gqa = (kv_mode <= 3) && (fp4_slot_prefill || (qsa_nonzero_slot && can_stage_kv) ||
             ((!is_verify || qsa_verify_f16tc) && B >= 8 && !is_multi_slot &&
-             (kv_pt_arg != nullptr ? true : cur_kv_base == 0));
+             (kv_pt_arg != nullptr ? true : cur_kv_base == 0)));
         const bool use_ms_verify_qt = (kv_mode <= 3) && (is_multi_slot && is_verify && batch_verify_vt > 1 && (B % batch_verify_vt) == 0 && topk_arg == nullptr);
         const int ms_qt_tiles_per_slot = use_ms_verify_qt ? ((batch_verify_vt + 3) / 4) : 1;
         const int ms_qt_grid_x = use_ms_verify_qt ? ((B / batch_verify_vt) * ms_qt_tiles_per_slot) : B;
