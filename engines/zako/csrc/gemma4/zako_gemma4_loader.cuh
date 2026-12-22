@@ -73,7 +73,7 @@ struct PrefillNsProfiler {
 struct EngineAuxState {
     Nvfp4ScaleCache   nvfp4_scales;
     PrefillNsProfiler profiler;
-    int               moe_grouped_max_b = 512;
+    int               moe_grouped_max_b = 128;
 };
 
 inline std::unordered_map<const Gemma4Engine*, EngineAuxState>& engine_aux_registry() {

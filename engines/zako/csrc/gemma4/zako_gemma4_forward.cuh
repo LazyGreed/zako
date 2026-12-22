@@ -678,7 +678,7 @@ inline void Gemma4Engine::forward_device(
 
         // 8) MoE branch (Zero-CPU-sync GPU-native top-8 of 128 NVFP4 experts)
         // Complexity per layer (L=30, E=128, k=8, D=2816, I_moe=704):
-        //   - Zero-sync grouped path (8 <= B <= moe_grouped_max_b, default 512):
+        //   - Zero-sync grouped path (8 <= B <= moe_grouped_max_b, default 128):
         //       * Host syncs: 0 (vs O(L)=30 D2H syncs/chunk in serial loop)
         //       * Kernel launches: O(1) = 4/layer (vs O(E) <= 384/layer in serial loop)
         //       * Bucketing work: O(B*k + E) in 1 CTA (warp-aggregated shared atomics)
