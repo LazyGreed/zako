@@ -651,6 +651,60 @@ static void run_prefill_wl_64_tests() {
         d_topk_w, d_i_q8, d_out_f32, D_Q5_RB, 0);
     eval_dn("down_s8tc_pf_wl_64+19 (Q5_K fp32)", ref_dn_q5, false);
 
+    // 5. Blackwell sm_120a/sm_121a NVFP4 worklist partial-tile (m=64 + m=19) GU & Down tests
+    cudaDeviceProp dev_prop{};
+    CHECK_CUDA(cudaGetDeviceProperties(&dev_prop, 0));
+    if (dev_prop.major >= 12) {
+        auto eval_cos = [&](const char* label, const std::vector<float>& got, const std::vector<float>& ref) {
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            float max_err = 0.0f;
+            int nan_inf = 0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                if (!std::isfinite(got[i])) { ++nan_inf; continue; }
+                dot += (double)got[i] * (double)ref[i];
+                na  += (double)got[i] * (double)got[i];
+                nb  += (double)ref[i] * (double)ref[i];
+                max_err = std::max(max_err, std::fabs(got[i] - ref[i]));
+            }
+            double cos_sim = (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+            printf("  %-36s M=%d cos=%.5f max_abs_err=%.6e nan_inf=%d\n", label, M_TOTAL, cos_sim, max_err, nan_inf);
+            CHECK_TRUE(nan_inf == 0, label);
+            CHECK_TRUE(cos_sim >= 0.95, label);
+        };
+
+        CHECK_CUDA(cudaMemset(d_inter_q8, 0, (size_t)M_TOTAL * 16 * sizeof(block_q8_1)));
+        q4iq::k_moe_gu_silu_nvfp4_pf_wl<GGML_TYPE_Q4_K><<<dim3(2, 16), 256>>>(
+            d_ptrs_fused, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok,
+            d_x_q8, d_inter_q8, G_RB, UP_OFF);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<block_q8_1> h_nv_inter((size_t)M_TOTAL * 16);
+        CHECK_CUDA(cudaMemcpy(h_nv_inter.data(), d_inter_q8, h_nv_inter.size() * sizeof(block_q8_1), cudaMemcpyDeviceToHost));
+        std::vector<float> got_gu((size_t)M_TOTAL * INTER, 0.0f);
+        for (int t = 0; t < M_TOTAL; ++t) {
+            for (int blk = 0; blk < 16; ++blk) {
+                const block_q8_1& bq = h_nv_inter[(size_t)t * 16 + blk];
+                float d = __half2float(__low2half(bq.ds));
+                for (int i = 0; i < 32; ++i) got_gu[(size_t)t * INTER + blk * 32 + i] = (float)bq.qs[i] * d;
+            }
+        }
+        eval_cos("nvfp4_gu_pf_wl_64+19 (Q4_K)", got_gu, ref_gu_fused);
+
+        CHECK_CUDA(cudaMemset(d_out_f32, 0, (size_t)M_TOTAL * 8 * H * sizeof(float)));
+        q4iq::k_moe_down_nvfp4_pf_wl<GGML_TYPE_Q4_K, true><<<dim3(2, 64), 256>>>(
+            d_ptrs_dn_q4, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_sorted_slot,
+            d_topk_w, d_i_q8, d_out_f32, D_Q4_RB, 0);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<__nv_bfloat16> h_nv_bf16((size_t)M_TOTAL * 8 * H);
+        CHECK_CUDA(cudaMemcpy(h_nv_bf16.data(), d_out_f32, h_nv_bf16.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        std::vector<float> got_dn((size_t)M_TOTAL * H, 0.0f);
+        for (int t = 0; t < M_TOTAL; ++t) {
+            for (int r = 0; r < H; ++r) {
+                got_dn[(size_t)t * H + r] = __bfloat162float(h_nv_bf16[((size_t)t * 8 + 0) * H + r]);
+            }
+        }
+        eval_cos("nvfp4_down_pf_wl_64+19 (Q4_K bf16)", got_dn, ref_dn_q4);
+    }
+
     cudaFree(d_fused);
     cudaFree(d_split);
     cudaFree(d_dn_q4);

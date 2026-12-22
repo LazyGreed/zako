@@ -135,7 +135,7 @@ test:
 	$(CXX) -O2 -std=c++17 -Wall -Wextra tests/test_adaptive_spec.cpp -o $(TEST_TMP)/zako_test_adaptive_spec && $(TEST_TMP)/zako_test_adaptive_spec
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include tests/test_gdn_state_quant.cpp -o $(TEST_TMP)/zako_test_gdn_state_quant && $(TEST_TMP)/zako_test_gdn_state_quant
 	@if command -v $(NVCC) >/dev/null 2>&1 || [ -x "$(NVCC)" ]; then \
-		$(NVCC) -O3 -std=c++17 -arch=$(ARCH) --use_fast_math -diag-suppress 177 -I csrc/core tests/test_split_moe_gu.cu -o $(TEST_TMP)/zako_test_split_moe_gu && $(TEST_TMP)/zako_test_split_moe_gu; \
+		$(NVCC) -O3 -std=c++17 -gencode arch=$(subst sm_,compute_,$(ARCH)),code=$(ARCH) --use_fast_math -diag-suppress 177 -I csrc/core tests/test_split_moe_gu.cu -o $(TEST_TMP)/zako_test_split_moe_gu && $(TEST_TMP)/zako_test_split_moe_gu; \
 	else \
 		echo "SKIP: test_split_moe_gu (nvcc not available)"; \
 	fi
