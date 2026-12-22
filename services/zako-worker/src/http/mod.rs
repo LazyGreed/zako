@@ -175,6 +175,26 @@ fn parse_response_format(rf: Option<&serde_json::Value>) -> (u8, String) {
     }
 }
 
+/// Build a concise system-prompt schema instruction for `response_format: {type: "json_schema"}`
+/// so the model sees property types, enums, and required fields alongside GPU JSON-key grammar.
+fn format_response_format_hint(rf: Option<&serde_json::Value>) -> Option<String> {
+    let obj = rf?.as_object()?;
+    let kind = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if kind != "json_schema" {
+        return None;
+    }
+    let schema = obj.get("json_schema")?.get("schema")?;
+    let schema_json = serde_json::to_string(schema).ok()?;
+    Some(format!(
+        "Respond with ONLY a single valid JSON object conforming strictly to this JSON Schema. Match every property name, required field, enum value, and JSON type exactly (for example, `number` and `integer` values must be unquoted JSON numbers, not strings; `boolean` must be true/false). Do not include markdown fences or extra commentary.\nSchema: {schema_json}"
+    ))
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1299,6 +1319,129 @@ fn resolve_stop_ids(tok: &TokenizerWrapper, stop: Option<&serde_json::Value>) ->
     out
 }
 
+/// Extract non-empty string stop sequences from OpenAI `stop` (`string | string[]`).
+fn extract_stop_strings(stop: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(val) = stop else {
+        return Vec::new();
+    };
+    let raw: Vec<&str> = match val {
+        serde_json::Value::String(s) => vec![s.as_str()],
+        serde_json::Value::Array(arr) => arr.iter().filter_map(|v| v.as_str()).collect(),
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for s in raw {
+        if s.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing == s) {
+            out.push(s.to_string());
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Truncate `text` at the earliest occurrence of any stop string.
+/// Returns `(truncated_text, matched)`.
+fn truncate_at_stop_strings(text: &str, stops: &[String]) -> (String, bool) {
+    if stops.is_empty() || text.is_empty() {
+        return (text.to_string(), false);
+    }
+    let mut earliest: Option<usize> = None;
+    for stop in stops {
+        if let Some(idx) = text.find(stop.as_str()) {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(idx),
+                None => idx,
+            });
+        }
+    }
+    if let Some(idx) = earliest {
+        (text[..idx].to_string(), true)
+    } else {
+        (text.to_string(), false)
+    }
+}
+
+/// Streaming UTF-8-safe holdback buffer that detects multi-token string stop sequences
+/// spanning chunk boundaries without leaking stop strings to the client.
+struct StopStreamFilter {
+    stops: Vec<String>,
+    max_holdback: usize,
+    buf: String,
+    matched: bool,
+}
+
+impl StopStreamFilter {
+    fn new(stops: Vec<String>) -> Self {
+        let max_holdback = stops
+            .iter()
+            .map(|s| s.len())
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        Self {
+            stops,
+            max_holdback,
+            buf: String::new(),
+            matched: false,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        !self.stops.is_empty()
+    }
+
+    fn push(&mut self, piece: &str) -> (String, bool) {
+        if self.matched {
+            return (String::new(), true);
+        }
+        if !self.is_active() {
+            return (piece.to_string(), false);
+        }
+        self.buf.push_str(piece);
+        let mut earliest: Option<usize> = None;
+        for stop in &self.stops {
+            if let Some(idx) = self.buf.find(stop.as_str()) {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(idx),
+                    None => idx,
+                });
+            }
+        }
+        if let Some(idx) = earliest {
+            self.matched = true;
+            let prefix = self.buf[..idx].to_string();
+            self.buf.clear();
+            return (prefix, true);
+        }
+        if self.buf.len() <= self.max_holdback {
+            return (String::new(), false);
+        }
+        let mut cut = self.buf.len() - self.max_holdback;
+        while cut > 0 && !self.buf.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut == 0 {
+            return (String::new(), false);
+        }
+        let emit = self.buf[..cut].to_string();
+        self.buf.drain(..cut);
+        (emit, false)
+    }
+
+    fn finish(&mut self) -> String {
+        if self.matched {
+            self.buf.clear();
+            return String::new();
+        }
+        std::mem::take(&mut self.buf)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RequestLatencyMetrics {
     ttft_ms: Option<f64>,
@@ -1802,6 +1945,25 @@ async fn handle_chat_completions(
             });
         }
     }
+    if let Some(schema_hint) = format_response_format_hint(req.response_format.as_ref()) {
+        if let Some(first_sys) = prompt_messages.iter_mut().find(|m| m.role == "system") {
+            let cur = first_sys.content_text();
+            first_sys.content = serde_json::Value::String(if cur.is_empty() {
+                schema_hint
+            } else {
+                format!("{cur}\n\n{schema_hint}")
+            });
+        } else {
+            prompt_messages.insert(0, ChatMessage {
+                role: "system".to_string(),
+                content: serde_json::Value::String(schema_hint),
+                name: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                tool_calls: None,
+            });
+        }
+    }
     let tok_cl = tok.clone();
     let canonical_tok = canonical.clone();
     let prompt_messages_tok = prompt_messages.clone();
@@ -1877,6 +2039,7 @@ async fn handle_chat_completions(
     };
     let sampling = resolve_sampling_for_mode(&entry, &req, thinking_enabled);
     let stop_ids = resolve_stop_ids(&tok, req.stop.as_ref());
+    let stop_strings = extract_stop_strings(req.stop.as_ref());
     let has_tools = effective_tools.as_ref().is_some_and(|t| !t.is_empty());
     let thinking_budget_tokens = req
         .thinking
@@ -2009,8 +2172,10 @@ async fn handle_chat_completions(
         let vis_guard = mm.vis_handle;
         let aud_guard = mm.aud_handle;
         let tools_for_parser = effective_tools.clone();
+        let stop_strings_cl = stop_strings.clone();
 
         tokio::spawn(async move {
+            let mut stop_filter = StopStreamFilter::new(stop_strings_cl);
             let _vis_guard = vis_guard;
             let _aud_guard = aud_guard;
 
@@ -2176,33 +2341,105 @@ async fn handle_chat_completions(
                                 if !delta.tool_calls.is_empty() {
                                     saw_tool_calls = true;
                                 }
-                                let chunk = ChatCompletionChunk {
-                                    id: req_id_cl.clone(),
-                                    object: "chat.completion.chunk",
-                                    created,
-                                    model: canonical_cl.clone(),
-                                    choices: vec![ChatChunkChoice {
-                                        index: 0,
-                                        delta: ChatDelta {
-                                            role: None,
-                                            content: if delta.content.is_empty() { None } else { Some(delta.content) },
-                                            reasoning_content: if delta.reasoning.is_empty() { None } else { Some(delta.reasoning) },
-                                            tool_calls: if delta.tool_calls.is_empty() { None } else { Some(delta.tool_calls) },
-                                        },
-                                        logprobs: chunk_logprobs,
-                                        finish_reason: None,
-                                    }],
-                                    usage: None,
-                                    zako_metrics: None,
+                                let (filtered_content, hit_stop) = if !delta.content.is_empty() {
+                                    stop_filter.push(&delta.content)
+                                } else {
+                                    (String::new(), false)
                                 };
-                                if let Ok(j) = serde_json::to_string(&chunk) {
-                                    if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
-                                        aborted = true;
-                                        finish_reason_log = "aborted";
-                                        stream_status = 499;
-                                        drop(rx);
-                                        break;
+                                if !filtered_content.is_empty()
+                                    || !delta.reasoning.is_empty()
+                                    || !delta.tool_calls.is_empty()
+                                    || chunk_logprobs.is_some()
+                                {
+                                    let chunk = ChatCompletionChunk {
+                                        id: req_id_cl.clone(),
+                                        object: "chat.completion.chunk",
+                                        created,
+                                        model: canonical_cl.clone(),
+                                        choices: vec![ChatChunkChoice {
+                                            index: 0,
+                                            delta: ChatDelta {
+                                                role: None,
+                                                content: if filtered_content.is_empty() { None } else { Some(filtered_content) },
+                                                reasoning_content: if delta.reasoning.is_empty() { None } else { Some(delta.reasoning) },
+                                                tool_calls: if delta.tool_calls.is_empty() { None } else { Some(delta.tool_calls) },
+                                            },
+                                            logprobs: chunk_logprobs,
+                                            finish_reason: None,
+                                        }],
+                                        usage: None,
+                                        zako_metrics: None,
+                                    };
+                                    if let Ok(j) = serde_json::to_string(&chunk) {
+                                        if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
+                                            aborted = true;
+                                            finish_reason_log = "aborted";
+                                            stream_status = 499;
+                                            drop(rx);
+                                            break;
+                                        }
                                     }
+                                }
+                                if hit_stop {
+                                    saw_terminal = true;
+                                    finish_reason_log = "stop";
+                                    stream_status = StatusCode::OK.as_u16();
+                                    drop(rx);
+                                    let stop_chunk = ChatCompletionChunk {
+                                        id: req_id_cl.clone(),
+                                        object: "chat.completion.chunk",
+                                        created,
+                                        model: canonical_cl.clone(),
+                                        choices: vec![ChatChunkChoice {
+                                            index: 0,
+                                            logprobs: None,
+                                            delta: ChatDelta {
+                                                role: None,
+                                                content: None,
+                                                reasoning_content: None,
+                                                tool_calls: None,
+                                            },
+                                            finish_reason: Some("stop"),
+                                        }],
+                                        usage: None,
+                                        zako_metrics: None,
+                                    };
+                                    if let Ok(j) = serde_json::to_string(&stop_chunk) {
+                                        let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                                    }
+                                    if include_usage || include_zako_metrics {
+                                        let elapsed_ms = request_started.elapsed().as_secs_f64() * 1000.0;
+                                        let final_metrics = ChatCompletionChunk {
+                                            id: req_id_cl.clone(),
+                                            object: "chat.completion.chunk",
+                                            created,
+                                            model: canonical_cl.clone(),
+                                            choices: Vec::new(),
+                                            usage: if include_usage {
+                                                Some(UsageStats::new(prompt_tokens, comp_count, 0))
+                                            } else {
+                                                None
+                                            },
+                                            zako_metrics: if include_zako_metrics {
+                                                Some(build_complete_metrics(
+                                                    None,
+                                                    prompt_tokens,
+                                                    comp_count,
+                                                    context_window,
+                                                    max_output_tokens,
+                                                    first_token_ms,
+                                                    elapsed_ms,
+                                                    true,
+                                                ))
+                                            } else {
+                                                None
+                                            },
+                                        };
+                                        if let Ok(j) = serde_json::to_string(&final_metrics) {
+                                            let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                                        }
+                                    }
+                                    break;
                                 }
                             }
                             EngineEvent::Done(stats) => {
@@ -2223,32 +2460,50 @@ async fn handle_chat_completions(
                                         if !delta.tool_calls.is_empty() {
                                             saw_tool_calls = true;
                                         }
-                                        let chunk = ChatCompletionChunk {
-                                            id: req_id_cl.clone(),
-                                            object: "chat.completion.chunk",
-                                            created,
-                                            model: canonical_cl.clone(),
-                                            choices: vec![ChatChunkChoice {
-                                                index: 0,
-                                                delta: ChatDelta {
-                                                    role: None,
-                                                    content: if delta.content.is_empty() { None } else { Some(delta.content) },
-                                                    reasoning_content: if delta.reasoning.is_empty() { None } else { Some(delta.reasoning) },
-                                                    tool_calls: if delta.tool_calls.is_empty() { None } else { Some(delta.tool_calls) },
-                                                },
-                                                logprobs: tail_logprobs,
-                                                finish_reason: None,
-                                            }],
-                                            usage: None,
-                                            zako_metrics: None,
+                                        let (filtered_content, _) = if !delta.content.is_empty() {
+                                            stop_filter.push(&delta.content)
+                                        } else {
+                                            (String::new(), false)
                                         };
-                                        if let Ok(j) = serde_json::to_string(&chunk) {
-                                            let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                                        if !filtered_content.is_empty()
+                                            || !delta.reasoning.is_empty()
+                                            || !delta.tool_calls.is_empty()
+                                            || tail_logprobs.is_some()
+                                        {
+                                            let chunk = ChatCompletionChunk {
+                                                id: req_id_cl.clone(),
+                                                object: "chat.completion.chunk",
+                                                created,
+                                                model: canonical_cl.clone(),
+                                                choices: vec![ChatChunkChoice {
+                                                    index: 0,
+                                                    delta: ChatDelta {
+                                                        role: None,
+                                                        content: if filtered_content.is_empty() { None } else { Some(filtered_content) },
+                                                        reasoning_content: if delta.reasoning.is_empty() { None } else { Some(delta.reasoning) },
+                                                        tool_calls: if delta.tool_calls.is_empty() { None } else { Some(delta.tool_calls) },
+                                                    },
+                                                    logprobs: tail_logprobs,
+                                                    finish_reason: None,
+                                                }],
+                                                usage: None,
+                                                zako_metrics: None,
+                                            };
+                                            if let Ok(j) = serde_json::to_string(&chunk) {
+                                                let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                                            }
                                         }
                                     }
                                 }
                                 let tail = parser.finish();
-                                if !tail.is_empty() {
+                                let (mut tail_content, _) = if !tail.content.is_empty() {
+                                    stop_filter.push(&tail.content)
+                                } else {
+                                    (String::new(), false)
+                                };
+                                let rem = stop_filter.finish();
+                                tail_content.push_str(&rem);
+                                if !tail_content.is_empty() || !tail.reasoning.is_empty() || !tail.tool_calls.is_empty() {
                                     if !tail.tool_calls.is_empty() {
                                         saw_tool_calls = true;
                                     }
@@ -2262,7 +2517,7 @@ async fn handle_chat_completions(
                                             logprobs: None,
                                             delta: ChatDelta {
                                                 role: None,
-                                                content: if tail.content.is_empty() { None } else { Some(tail.content) },
+                                                content: if tail_content.is_empty() { None } else { Some(tail_content) },
                                                 reasoning_content: if tail.reasoning.is_empty() { None } else { Some(tail.reasoning) },
                                                 tool_calls: if tail.tool_calls.is_empty() { None } else { Some(tail.tool_calls) },
                                             },
@@ -2275,13 +2530,17 @@ async fn handle_chat_completions(
                                         let _ = sse_tx.send(Ok(Event::default().data(j))).await;
                                     }
                                 }
-                                let finish_reason = compute_finish_reason(
-                                    saw_tool_calls,
-                                    prompt_tokens,
-                                    comp_count,
-                                    max_output_tokens,
-                                    context_window as u32,
-                                );
+                                let finish_reason = if stop_filter.matched {
+                                    "stop"
+                                } else {
+                                    compute_finish_reason(
+                                        saw_tool_calls,
+                                        prompt_tokens,
+                                        comp_count,
+                                        max_output_tokens,
+                                        context_window as u32,
+                                    )
+                                };
                                 finish_reason_log = finish_reason;
                                 stream_status = StatusCode::OK.as_u16();
                                 let stop = ChatCompletionChunk {
@@ -2416,15 +2675,21 @@ async fn handle_chat_completions(
     parsed.content.push_str(&tail.content);
     parsed.tool_calls.extend(tail.tool_calls);
 
+    let (truncated_content, stopped_by_seq) = truncate_at_stop_strings(&parsed.content, &stop_strings);
+    parsed.content = truncated_content;
     let completion_tokens = done_comp.max(all_tokens.len() as u32);
-    let finish_reason = compute_finish_reason(
-        !parsed.tool_calls.is_empty(),
-        prompt_tokens,
-        completion_tokens,
-        max_output_tokens,
-        context_window as u32,
-    )
-    .to_string();
+    let finish_reason = if stopped_by_seq {
+        "stop".to_string()
+    } else {
+        compute_finish_reason(
+            !parsed.tool_calls.is_empty(),
+            prompt_tokens,
+            completion_tokens,
+            max_output_tokens,
+            context_window as u32,
+        )
+        .to_string()
+    };
 
     let elapsed_ms = request_started.elapsed().as_secs_f64() * 1000.0;
     let cached_tokens = done_stats.map(|s| s.cached_tokens).unwrap_or(0);
@@ -2540,7 +2805,9 @@ async fn drive_completion_stream(
     completed_requests: Arc<AtomicU64>,
     failed_requests: Arc<AtomicU64>,
     total_completion_tokens: Arc<AtomicU64>,
+    stop_strings: Vec<String>,
 ) {
+    let mut stop_filter = StopStreamFilter::new(stop_strings);
     let mut pending_toks: Vec<u32> = Vec::new();
     let mut comp_count = 0u32;
     let mut failed = false;
@@ -2589,60 +2856,106 @@ async fn drive_completion_stream(
                         if decoded.is_empty() {
                             continue;
                         }
-                        let chunk = CompletionChunk {
-                            id: req_id.clone(),
-                            object: "text_completion",
-                            created,
-                            model: model.clone(),
-                            choices: vec![CompletionChunkChoice {
-                                index: 0,
-                                text: decoded,
-                                finish_reason: None,
-                            }],
-                            usage: None,
-                        };
-                        if let Ok(j) = serde_json::to_string(&chunk) {
-                            if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
-                                aborted = true;
-                                finish_reason_log = "aborted";
-                                stream_status = 499;
-                                drop(rx);
-                                break;
+                        let (filtered, hit_stop) = stop_filter.push(&decoded);
+                        if !filtered.is_empty() {
+                            let chunk = CompletionChunk {
+                                id: req_id.clone(),
+                                object: "text_completion",
+                                created,
+                                model: model.clone(),
+                                choices: vec![CompletionChunkChoice {
+                                    index: 0,
+                                    text: filtered,
+                                    finish_reason: None,
+                                }],
+                                usage: None,
+                            };
+                            if let Ok(j) = serde_json::to_string(&chunk) {
+                                if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
+                                    aborted = true;
+                                    finish_reason_log = "aborted";
+                                    stream_status = 499;
+                                    drop(rx);
+                                    break;
+                                }
                             }
+                        }
+                        if hit_stop {
+                            saw_terminal = true;
+                            finish_reason_log = "stop";
+                            stream_status = StatusCode::OK.as_u16();
+                            drop(rx);
+                            let stop = CompletionChunk {
+                                id: req_id.clone(),
+                                object: "text_completion",
+                                created,
+                                model: model.clone(),
+                                choices: vec![CompletionChunkChoice {
+                                    index: 0,
+                                    text: String::new(),
+                                    finish_reason: Some("stop"),
+                                }],
+                                usage: None,
+                            };
+                            if let Ok(j) = serde_json::to_string(&stop) {
+                                let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                            }
+                            if include_usage {
+                                let usage_chunk = CompletionChunk {
+                                    id: req_id.clone(),
+                                    object: "text_completion",
+                                    created,
+                                    model: model.clone(),
+                                    choices: Vec::new(),
+                                    usage: Some(UsageStats::new(prompt_tokens, comp_count, 0)),
+                                };
+                                if let Ok(j) = serde_json::to_string(&usage_chunk) {
+                                    let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                                }
+                            }
+                            break;
                         }
                     }
                     EngineEvent::Done(stats) => {
                         saw_terminal = true;
                         done_stats = Some(stats);
                         comp_count = stats.completion_tokens.max(comp_count);
+                        let mut tail_text = String::new();
                         if !pending_toks.is_empty() {
                             let decoded = tok.decode(&pending_toks, true).unwrap_or_default();
                             pending_toks.clear();
-                            if !decoded.is_empty() {
-                                let chunk = CompletionChunk {
-                                    id: req_id.clone(),
-                                    object: "text_completion",
-                                    created,
-                                    model: model.clone(),
-                                    choices: vec![CompletionChunkChoice {
-                                        index: 0,
-                                        text: decoded,
-                                        finish_reason: None,
-                                    }],
-                                    usage: None,
-                                };
-                                if let Ok(j) = serde_json::to_string(&chunk) {
-                                    let _ = sse_tx.send(Ok(Event::default().data(j))).await;
-                                }
+                            let (f, _) = stop_filter.push(&decoded);
+                            tail_text.push_str(&f);
+                        }
+                        tail_text.push_str(&stop_filter.finish());
+                        if !tail_text.is_empty() {
+                            let chunk = CompletionChunk {
+                                id: req_id.clone(),
+                                object: "text_completion",
+                                created,
+                                model: model.clone(),
+                                choices: vec![CompletionChunkChoice {
+                                    index: 0,
+                                    text: tail_text,
+                                    finish_reason: None,
+                                }],
+                                usage: None,
+                            };
+                            if let Ok(j) = serde_json::to_string(&chunk) {
+                                let _ = sse_tx.send(Ok(Event::default().data(j))).await;
                             }
                         }
-                        let finish_reason = compute_finish_reason(
-                            false,
-                            prompt_tokens,
-                            comp_count,
-                            max_tokens,
-                            max_seq,
-                        );
+                        let finish_reason = if stop_filter.matched {
+                            "stop"
+                        } else {
+                            compute_finish_reason(
+                                false,
+                                prompt_tokens,
+                                comp_count,
+                                max_tokens,
+                                max_seq,
+                            )
+                        };
                         finish_reason_log = finish_reason;
                         stream_status = StatusCode::OK.as_u16();
                         let stop = CompletionChunk {
@@ -2752,6 +3065,7 @@ async fn handle_completions(
         .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
 
     let stop_ids = resolve_stop_ids(&tok, req.stop.as_ref());
+    let stop_strings = extract_stop_strings(req.stop.as_ref());
     let (grammar_mode, schema_keys) = parse_response_format(req.response_format.as_ref());
     let add_req = AddRequest {
         max_new: req.max_tokens,
@@ -2810,6 +3124,7 @@ async fn handle_completions(
                 state_cl.completed_requests.clone(),
                 state_cl.failed_requests.clone(),
                 state_cl.total_completion_tokens.clone(),
+                stop_strings,
             )
             .await;
             lease.release().await;
@@ -2835,16 +3150,21 @@ async fn handle_completions(
             }
         };
 
-    let text = tok.decode(&all_tokens, true).unwrap_or_default();
+    let raw_text = tok.decode(&all_tokens, true).unwrap_or_default();
+    let (text, stopped_by_seq) = truncate_at_stop_strings(&raw_text, &stop_strings);
     let completion_tokens = done_comp.max(all_tokens.len() as u32);
-    let finish_reason = compute_finish_reason(
-        false,
-        prompt_tokens,
-        completion_tokens,
-        req.max_tokens,
-        comp_context_window,
-    )
-    .to_string();
+    let finish_reason = if stopped_by_seq {
+        "stop".to_string()
+    } else {
+        compute_finish_reason(
+            false,
+            prompt_tokens,
+            completion_tokens,
+            req.max_tokens,
+            comp_context_window,
+        )
+        .to_string()
+    };
     let elapsed_ms = request_started.elapsed().as_secs_f64() * 1000.0;
     let cached_tokens = done_stats.map(|s| s.cached_tokens).unwrap_or(0);
     log_request_completion(
@@ -3066,6 +3386,7 @@ mod tests {
             completed.clone(),
             failed.clone(),
             total_comp.clone(),
+            Vec::new(),
         )
         .await;
 
@@ -3354,6 +3675,72 @@ mod tests {
             err_line,
             "[zako-worker] req endpoint=/v1/chat/completions model=qwen4-35b-a3b stream=false status=500 prompt=0 cached=0 comp=0 ttft_ms=- total_ms=12.3 prefill_tok_s=- decode_tok_s=- spec_accept=- finish=error"
         );
+    }
+
+    #[test]
+    fn format_response_format_hint_includes_json_schema_types() {
+        assert!(format_response_format_hint(None).is_none());
+        assert!(format_response_format_hint(Some(&serde_json::json!({"type": "json_object"}))).is_none());
+        let rf = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "sentiment_result",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string", "enum": ["positive", "negative"]},
+                        "confidence": {"type": "number"}
+                    },
+                    "required": ["label", "confidence"]
+                }
+            }
+        });
+        let hint = format_response_format_hint(Some(&rf)).expect("schema hint");
+        assert!(hint.contains("\"confidence\""));
+        assert!(hint.contains("\"number\""));
+        assert!(hint.contains("unquoted JSON numbers"));
+    }
+
+    #[test]
+    fn stop_string_truncation_and_stream_holdback_enforce_multi_token_stops() {
+        let stops = extract_stop_strings(Some(&serde_json::json!(["STOP_NOW", "###", ""])));
+        assert_eq!(stops, vec!["STOP_NOW".to_string(), "###".to_string()]);
+
+        let (cut, matched) = truncate_at_stop_strings("ALPHA BETA STOP_NOW GAMMA DELTA", &stops);
+        assert!(matched);
+        assert_eq!(cut, "ALPHA BETA ");
+
+        let (no_cut, matched2) = truncate_at_stop_strings("ALPHA BETA", &stops);
+        assert!(!matched2);
+        assert_eq!(no_cut, "ALPHA BETA");
+
+        // Streaming split across chunk boundaries + multibyte UTF-8
+        let mut f = StopStreamFilter::new(vec!["STOP_NOW".to_string()]);
+        let mut out = String::new();
+        let mut hit = false;
+        for chunk in ["សួស្តី ", "ALPHA ", "STOP", "_NOW", " GAMMA"] {
+            let (piece, m) = f.push(chunk);
+            out.push_str(&piece);
+            if m {
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit);
+        assert_eq!(out, "សួស្តី ALPHA ");
+        assert_eq!(f.finish(), "");
+
+        // Streaming without match flushes holdback on finish()
+        let mut f2 = StopStreamFilter::new(vec!["STOP_NOW".to_string()]);
+        let mut out2 = String::new();
+        for chunk in ["hello ", "wor", "ld!"] {
+            let (piece, m) = f2.push(chunk);
+            assert!(!m);
+            out2.push_str(&piece);
+        }
+        out2.push_str(&f2.finish());
+        assert_eq!(out2, "hello world!");
     }
 
     #[test]

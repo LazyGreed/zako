@@ -1130,6 +1130,32 @@ pub async fn handle_inference(
             .expect("valid context error response");
     }
 
+    if exclude.is_empty() && !model_ref.is_empty() && !state.cluster.is_serial(model_ref) {
+        let nodes = state.cluster.list_nodes();
+        let has_healthy_node = nodes
+            .iter()
+            .any(|n| n.healthy && !n.draining && !n.models.is_empty());
+        let known_model = nodes
+            .iter()
+            .any(|n| !n.models.is_empty() && n.supports_model(model_ref))
+            || state
+                .cluster
+                .list_routing_groups()
+                .iter()
+                .any(|g| g.name == model_ref);
+        if has_healthy_node && !known_model {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                error_envelope(
+                    format!("model '{model_ref}' not found"),
+                    "invalid_request_error",
+                    Some("model"),
+                    "model_not_found",
+                ),
+            );
+        }
+    }
+
     json_response(
         StatusCode::BAD_GATEWAY,
         error_envelope(
@@ -2188,6 +2214,34 @@ mod tests {
         }))
         .unwrap();
         assert!(crate::router::estimate_prompt_tokens_from_json(&payload) >= 2000);
+    }
+
+    #[tokio::test]
+    async fn unknown_model_returns_404_when_cluster_is_healthy() {
+        let state = FeState::new(FeConfig {
+            workers: Vec::new(),
+            ..FeConfig::default()
+        });
+        state.cluster.apply_heartbeat(
+            "node-a",
+            &json!({"url": "http://127.0.0.1:8989", "models": ["gemma-4-26b-a4b-it"]}),
+            1.0,
+        );
+        let state = Arc::new(state);
+        let resp = handle_inference(
+            state,
+            Method::POST,
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+            HeaderMap::new(),
+            Bytes::from_static(br#"{"model":"nonexistent-model-xyz","messages":[{"role":"user","content":"hi"}]}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["code"], "model_not_found");
+        assert_eq!(body["error"]["param"], "model");
     }
 
     #[tokio::test]
