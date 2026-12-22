@@ -661,6 +661,32 @@ async fn handle_request_inner(
             );
         }
 
+        if method == Method::POST
+            && matches!(path.as_str(), "/v1/models/load" | "/admin/api/models/load")
+        {
+            return Ok(crate::admin::handle_v1_model_action(
+                &state,
+                "load",
+                &path,
+                &orig_headers,
+                &body_bytes,
+            )
+            .await);
+        }
+
+        if method == Method::POST
+            && matches!(path.as_str(), "/v1/models/unload" | "/admin/api/models/unload")
+        {
+            return Ok(crate::admin::handle_v1_model_action(
+                &state,
+                "unload",
+                &path,
+                &orig_headers,
+                &body_bytes,
+            )
+            .await);
+        }
+
         if method == Method::POST && path.starts_with("/admin/api/cluster/nodes/")
             && path.contains("/models/")
         {

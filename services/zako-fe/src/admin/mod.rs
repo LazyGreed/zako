@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use bytes::Bytes;
 use rand::RngCore;
@@ -24,7 +24,7 @@ use crate::auth::session::{
 };
 use crate::auth::totp::{generate_totp_secret, verify_and_consume_totp};
 use crate::auth::{AuthContext, AuthError, AuthRequirements};
-use crate::cluster::{evaluate_warm_schedules, unix_now_f64, ClusterState, ClusterStatus};
+use crate::cluster::{evaluate_warm_schedules, unix_now_f64, ClusterNode, ClusterState, ClusterStatus};
 use crate::protocol::new_id;
 use crate::proxy::authenticate_request;
 use crate::server::{json_response, FeState, RespBody};
@@ -843,6 +843,68 @@ fn control_error(status: StatusCode, message: &str) -> Response<RespBody> {
     json_response(status, json!({"error": {"message": message}}).to_string())
 }
 
+async fn dispatch_worker_model_action(
+    state: &FeState,
+    node: &ClusterNode,
+    model_id: &str,
+    worker_action: &str,
+) -> Result<(), (StatusCode, &'static str)> {
+    let Some(origin) = node.worker_origin() else {
+        return Err((StatusCode::FORBIDDEN, "Worker endpoint is not registered"));
+    };
+    let Some(secret) = state.config.worker_secret.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "Model controls are disabled"));
+    };
+    // The model ID stays in JSON. No user-supplied URI, headers or credentials are forwarded.
+    let Ok(request) = hyper::Request::post(format!("{origin}/internal/models/{worker_action}"))
+        .header("x-zako-worker-secret", secret)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(json!({"model_id": model_id}).to_string())))
+    else {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "Invalid worker configuration"));
+    };
+    let exchange = async {
+        let response = state.client.request(request).await.ok()?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Some(status);
+        }
+        let bytes = http_body_util::Limited::new(response.into_body(), 4 * 1024 * 1024)
+            .collect().await.ok()?.to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).ok()?;
+        let models = body.get("data")?.as_array()?;
+        if !models.iter().any(|m| m["id"] == model_id) {
+            return None;
+        }
+        state.cluster.refresh_control_models(node, models);
+        Some(status)
+    };
+    let outcome = match tokio::time::timeout(std::time::Duration::from_secs(210), exchange).await {
+        Ok(Some(StatusCode::OK)) => {
+            if worker_action == "unload" {
+                state.cluster.suppress_warm_reconcile(&node.name, model_id);
+            } else if matches!(worker_action, "warm" | "load") {
+                state.cluster.clear_warm_suppression(&node.name, model_id);
+            }
+            Ok(())
+        }
+        Ok(Some(StatusCode::NOT_FOUND)) => Err((StatusCode::NOT_FOUND, "Worker model or control unavailable")),
+        Ok(Some(StatusCode::CONFLICT)) => Err((StatusCode::CONFLICT, "Model is pinned or busy")),
+        Ok(Some(StatusCode::INSUFFICIENT_STORAGE)) => Err((
+            StatusCode::INSUFFICIENT_STORAGE,
+            "Insufficient worker memory to warm this model",
+        )),
+        Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "Worker control timed out")),
+        _ => Err((StatusCode::BAD_GATEWAY, "Worker could not complete the action")),
+    };
+    if let Err((status, _)) = outcome {
+        if matches!(status, StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT | StatusCode::NOT_FOUND) {
+            state.cluster.invalidate_model_state(node);
+        }
+    }
+    outcome
+}
+
 pub async fn handle_model_control(
     state: &FeState,
     path: &str,
@@ -874,58 +936,121 @@ pub async fn handle_model_control(
     if !node.models.contains(&id) {
         return not_found("Unknown model on this node");
     }
-    let Some(origin) = node.worker_origin() else {
-        return forbidden("Worker endpoint is not registered");
+    let result = match dispatch_worker_model_action(state, &node, &id, action).await {
+        Ok(()) => ok_json(json!({"status": "ok"})),
+        Err((status, message)) => control_error(status, message),
     };
-    let Some(secret) = state.config.worker_secret.as_deref().filter(|s| !s.trim().is_empty()) else {
-        return control_error(StatusCode::SERVICE_UNAVAILABLE, "Model controls are disabled");
-    };
-    // The model ID stays in JSON. No user-supplied URI, headers or credentials are forwarded.
-    let Ok(request) = hyper::Request::post(format!("{origin}/internal/models/{action}"))
-        .header("x-zako-worker-secret", secret)
-        .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(json!({"model_id": id}).to_string())))
-    else {
-        return control_error(StatusCode::SERVICE_UNAVAILABLE, "Invalid worker configuration");
-    };
-    let exchange = async {
-        let response = state.client.request(request).await.ok()?;
-        let status = response.status();
-        if status == StatusCode::NOT_FOUND {
-            return Some(status);
-        }
-        let bytes = http_body_util::Limited::new(response.into_body(), 4 * 1024 * 1024)
-            .collect().await.ok()?.to_bytes();
-        let body: Value = serde_json::from_slice(&bytes).ok()?;
-        let models = body.get("data")?.as_array()?;
-        if !models.iter().any(|m| m["id"] == id) {
-            return None;
-        }
-        state.cluster.refresh_control_models(&node, models);
-        Some(status)
-    };
-    let result = match tokio::time::timeout(std::time::Duration::from_secs(210), exchange).await {
-        Ok(Some(StatusCode::OK)) => {
-            if *action == "unload" {
-                state.cluster.suppress_warm_reconcile(&name, &id);
-            } else if matches!(*action, "warm" | "load") {
-                state.cluster.clear_warm_suppression(&name, &id);
-            }
-            ok_json(json!({"status": "ok"}))
-        }
-        Ok(Some(StatusCode::NOT_FOUND)) => not_found("Worker model or control unavailable"),
-        Ok(Some(StatusCode::CONFLICT)) => control_error(StatusCode::CONFLICT, "Model is pinned or busy"),
-        Ok(Some(StatusCode::INSUFFICIENT_STORAGE)) => control_error(
-            StatusCode::INSUFFICIENT_STORAGE, "Insufficient worker memory to warm this model",
-        ),
-        Err(_) => control_error(StatusCode::GATEWAY_TIMEOUT, "Worker control timed out"),
-        _ => control_error(StatusCode::BAD_GATEWAY, "Worker could not complete the action"),
-    };
-    if matches!(result.status(), StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT | StatusCode::NOT_FOUND) {
-        state.cluster.invalidate_model_state(&node);
-    }
     log_operator_event(state, &ctx, "POST", path, result.status().as_u16());
     result
+}
+
+/// Admin/super_admin-only API to load or unload a model across target node(s).
+/// Exposed at `POST /v1/models/load`, `POST /v1/models/unload`,
+/// `POST /admin/api/models/load`, and `POST /admin/api/models/unload`.
+pub async fn handle_v1_model_action(
+    state: &FeState,
+    action: &str,
+    path: &str,
+    headers: &HeaderMap,
+    body_bytes: &Bytes,
+) -> Response<RespBody> {
+    let ctx = match require_auth(state, headers, AuthRequirements {
+        require_admin: true,
+        ..Default::default()
+    }) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+    let worker_action = match action {
+        "load" | "warm" => "warm",
+        "unload" => "unload",
+        _ => return not_found("Unknown model action"),
+    };
+    let body: Value = match serde_json::from_slice(body_bytes) {
+        Ok(v) => v,
+        Err(_) => return bad_req("Invalid JSON body"),
+    };
+    let model_id = body
+        .get("model")
+        .or_else(|| body.get("model_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if model_id.is_empty() {
+        return bad_req("model is required");
+    }
+    if !crate::proxy::is_model_allowed(&ctx, model_id) {
+        return forbidden("Model access denied");
+    }
+    let requested_node = body
+        .get("node")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let targets: Vec<ClusterNode> = if let Some(node_name) = requested_node {
+        let Some(node) = state.cluster.get_node(node_name) else {
+            return not_found("Unknown node");
+        };
+        if !node.models.iter().any(|m| m == model_id) {
+            return not_found("Unknown model on this node");
+        }
+        vec![node]
+    } else {
+        let matched: Vec<ClusterNode> = state
+            .cluster
+            .list_nodes()
+            .into_iter()
+            .filter(|n| n.models.iter().any(|m| m == model_id))
+            .collect();
+        if matched.is_empty() {
+            return not_found("No node serves the requested model");
+        }
+        matched
+    };
+
+    let mut results = Vec::with_capacity(targets.len());
+    let mut first_err: Option<(StatusCode, &'static str)> = None;
+    for node in &targets {
+        match dispatch_worker_model_action(state, node, model_id, worker_action).await {
+            Ok(()) => {
+                results.push(json!({"node": node.name, "status": "ok"}));
+            }
+            Err((status, message)) => {
+                if first_err.is_none() {
+                    first_err = Some((status, message));
+                }
+                results.push(json!({
+                    "node": node.name,
+                    "status": "error",
+                    "code": status.as_u16(),
+                    "error": message,
+                }));
+            }
+        }
+    }
+
+    let response = if let Some((status, message)) = first_err {
+        json_response(
+            status,
+            json!({
+                "error": {"message": message},
+                "action": action,
+                "model": model_id,
+                "results": results,
+            })
+            .to_string(),
+        )
+    } else {
+        ok_json(json!({
+            "status": "ok",
+            "action": action,
+            "model": model_id,
+            "results": results,
+        }))
+    };
+    log_operator_event(state, &ctx, "POST", path, response.status().as_u16());
+    response
 }
 
 /// Dispatch all `/auth/*`, `/api/me/*`, `/admin/*`, `/model/*` management routes.
@@ -1320,6 +1445,10 @@ pub fn handle_admin_route_with_peer(
             Ok(s) => s,
             Err(e) => return Some(err_500(e.to_string())),
         };
+        let (otpauth_uri, qr_svg_data_uri) = match build_totp_qr_svg_data_uri(&ctx.username, &secret) {
+            Ok(pair) => pair,
+            Err(e) => return Some(err_500(e)),
+        };
         let _ = store.with_conn(|conn| {
             conn.execute(
                 "UPDATE users SET totp_pending_secret = ?1 WHERE id = ?2",
@@ -1327,7 +1456,11 @@ pub fn handle_admin_route_with_peer(
             )?;
             Ok(())
         });
-        return Some(ok_json(json!({"secret": secret})));
+        return Some(ok_json(json!({
+            "secret": secret,
+            "otpauth_uri": otpauth_uri,
+            "qr_svg_data_uri": qr_svg_data_uri,
+        })));
     }
 
     if path == "/api/me/2fa/enable" && *method == Method::POST {
@@ -2572,6 +2705,45 @@ pub fn handle_admin_route_with_peer(
     None
 }
 
+fn percent_encode_uri_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn build_totp_qr_svg_data_uri(username: &str, secret: &str) -> Result<(String, String), String> {
+    let account = if username.trim().is_empty() {
+        "user"
+    } else {
+        username.trim()
+    };
+    let encoded_account = percent_encode_uri_component(account);
+    let otpauth_uri = format!(
+        "otpauth://totp/Zako:{encoded_account}?secret={secret}&issuer=Zako&algorithm=SHA1&digits=6&period=30"
+    );
+    let code = qrcode::QrCode::new(otpauth_uri.as_bytes())
+        .map_err(|e| format!("failed to generate TOTP QR code: {e}"))?;
+    let svg = code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(220, 220)
+        .quiet_zone(true)
+        .dark_color(qrcode::render::svg::Color("#111111"))
+        .light_color(qrcode::render::svg::Color("#ffffff"))
+        .build();
+    let qr_svg_data_uri = format!(
+        "data:image/svg+xml;base64,{}",
+        BASE64_STANDARD.encode(svg.as_bytes())
+    );
+    Ok((otpauth_uri, qr_svg_data_uri))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3736,5 +3908,206 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         }
         assert!(saw_429, "repeated TOTP failures must trigger 429 rate limit");
+    }
+
+    #[tokio::test]
+    async fn totp_setup_returns_otpauth_uri_and_svg_qr_data_uri() {
+        let state = login_fixture();
+        let uri: Uri = "/auth/login".parse().unwrap();
+        let login_body = Bytes::from(
+            json!({"username": "https_user", "password": "correct-horse-battery"}).to_string(),
+        );
+        let login_resp = handle_admin_route(
+            Arc::clone(&state),
+            &Method::POST,
+            "/auth/login",
+            &uri,
+            &HeaderMap::new(),
+            &login_body,
+        )
+        .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        let set_cookie = login_resp
+            .headers()
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", set_cookie.parse().unwrap());
+        let setup_uri: Uri = "/api/me/2fa/setup".parse().unwrap();
+        let setup_resp = handle_admin_route(
+            Arc::clone(&state),
+            &Method::POST,
+            "/api/me/2fa/setup",
+            &setup_uri,
+            &headers,
+            &Bytes::from_static(b"{}"),
+        )
+        .unwrap();
+        assert_eq!(setup_resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &setup_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let secret = body["secret"].as_str().unwrap();
+        let otpauth = body["otpauth_uri"].as_str().unwrap();
+        let qr = body["qr_svg_data_uri"].as_str().unwrap();
+        assert!(!secret.is_empty());
+        assert!(otpauth.starts_with("otpauth://totp/Zako:https_user?secret="));
+        assert!(otpauth.contains(secret));
+        let b64 = qr.strip_prefix("data:image/svg+xml;base64,").unwrap();
+        let decoded = String::from_utf8(BASE64_STANDARD.decode(b64).unwrap()).unwrap();
+        assert!(decoded.contains("<svg"));
+        assert!(decoded.contains("</svg>"));
+    }
+
+    #[tokio::test]
+    async fn v1_model_load_unload_enforces_admin_rbac_and_dispatches_to_worker() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen_paths);
+        let worker_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_text.lines().next().unwrap_or("").to_string();
+                seen_clone.lock().unwrap().push(first_line);
+                let payload = json!({
+                    "data": [{"id": "qwen4-35b-a3b", "engine_state": "ready"}]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut state = login_fixture();
+        Arc::get_mut(&mut state).unwrap().config.worker_secret = Some("secret-123".into());
+        state.cluster.apply_heartbeat(
+            "dgx-1",
+            &json!({"url": origin, "models": ["qwen4-35b-a3b"]}),
+            1.0,
+        );
+
+        // Log in as regular user and mint a real Bearer API key
+        let login_resp = handle_admin_route(
+            Arc::clone(&state),
+            &Method::POST,
+            "/auth/login",
+            &"/auth/login".parse().unwrap(),
+            &HeaderMap::new(),
+            &Bytes::from(json!({"username": "https_user", "password": "correct-horse-battery"}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        let cookie = login_resp.headers()[SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let mut cookie_h = HeaderMap::new();
+        cookie_h.insert(hyper::header::COOKIE, cookie.parse().unwrap());
+        let key_resp = handle_admin_route(
+            Arc::clone(&state),
+            &Method::POST,
+            "/api/me/keys",
+            &"/api/me/keys".parse().unwrap(),
+            &cookie_h,
+            &Bytes::from(json!({"name": "ctrl-key"}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(key_resp.status(), StatusCode::OK);
+        let key_json: Value = serde_json::from_slice(
+            &key_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let raw_key = key_json["raw_key"].as_str().or_else(|| key_json["api_key"].as_str()).unwrap().to_string();
+        let mut bearer_h = HeaderMap::new();
+        bearer_h.insert("authorization", format!("Bearer {raw_key}").parse().unwrap());
+
+        let req_body = Bytes::from(json!({"model": "qwen4-35b-a3b"}).to_string());
+
+        // 1. Unauthenticated -> 401
+        let unauth = handle_v1_model_action(
+            &state,
+            "load",
+            "/v1/models/load",
+            &HeaderMap::new(),
+            &req_body,
+        )
+        .await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Regular user -> 403
+        let forbidden_resp = handle_v1_model_action(
+            &state,
+            "load",
+            "/v1/models/load",
+            &bearer_h,
+            &req_body,
+        )
+        .await;
+        assert_eq!(forbidden_resp.status(), StatusCode::FORBIDDEN);
+
+        // 3. Promote to admin -> 200 (load -> /internal/models/warm)
+        state.store.as_ref().unwrap().with_conn(|conn| {
+            conn.execute("UPDATE users SET role = 'admin' WHERE username = 'https_user'", [])?;
+            Ok(())
+        }).unwrap();
+        let load_resp = handle_v1_model_action(
+            &state,
+            "load",
+            "/v1/models/load",
+            &bearer_h,
+            &req_body,
+        )
+        .await;
+        assert_eq!(load_resp.status(), StatusCode::OK);
+        let load_json: Value = serde_json::from_slice(
+            &load_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(load_json["status"], "ok");
+        assert_eq!(load_json["action"], "load");
+        assert_eq!(load_json["results"][0]["node"], "dgx-1");
+
+        // 4. Promote to super_admin -> 200 (unload -> /internal/models/unload)
+        state.store.as_ref().unwrap().with_conn(|conn| {
+            conn.execute("UPDATE users SET role = 'super_admin' WHERE username = 'https_user'", [])?;
+            Ok(())
+        }).unwrap();
+        let unload_resp = handle_v1_model_action(
+            &state,
+            "unload",
+            "/v1/models/unload",
+            &bearer_h,
+            &req_body,
+        )
+        .await;
+        assert_eq!(unload_resp.status(), StatusCode::OK);
+
+        worker_task.await.unwrap();
+        let seen = seen_paths.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].starts_with("POST /internal/models/warm "));
+        assert!(seen[1].starts_with("POST /internal/models/unload "));
     }
 }
