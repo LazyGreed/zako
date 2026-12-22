@@ -442,6 +442,8 @@ pub struct HealthResponse {
     pub max_slots: usize,
     pub active_requests: usize,
     pub queued_requests: usize,
+    #[serde(default)]
+    pub requests_cancelled: u64,
     pub memory_used_gib: f64,
     pub memory_budget_gib: f64,
     pub rss_mib: f64,

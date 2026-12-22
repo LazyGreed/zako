@@ -71,6 +71,7 @@ pub struct AppState {
     pub req_counter: Arc<AtomicU64>,
     pub completed_requests: Arc<AtomicU64>,
     pub failed_requests: Arc<AtomicU64>,
+    pub requests_cancelled: Arc<AtomicU64>,
     pub total_prompt_tokens: Arc<AtomicU64>,
     pub total_completion_tokens: Arc<AtomicU64>,
     pub mm_semaphore: Arc<Semaphore>,
@@ -97,6 +98,7 @@ impl AppState {
             req_counter: Arc::new(AtomicU64::new(1)),
             completed_requests: Arc::new(AtomicU64::new(0)),
             failed_requests: Arc::new(AtomicU64::new(0)),
+            requests_cancelled: Arc::new(AtomicU64::new(0)),
             total_prompt_tokens: Arc::new(AtomicU64::new(0)),
             total_completion_tokens: Arc::new(AtomicU64::new(0)),
             mm_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_MM_PREPROCESS)),
@@ -535,6 +537,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         max_slots: snap.max_slots,
         active_requests: snap.active_requests,
         queued_requests: snap.queued_requests,
+        requests_cancelled: state.requests_cancelled.load(Ordering::Relaxed),
         memory_used_gib: snap.memory_used_gib,
         memory_budget_gib: snap.memory_budget_gib,
         rss_mib: process_rss_mib(),
@@ -1744,11 +1747,12 @@ fn build_complete_metrics(
 struct InferenceLease {
     pool: ModelPool,
     model: Option<String>,
+    cancelled: Arc<AtomicU64>,
 }
 
 impl InferenceLease {
-    fn new(pool: &ModelPool, id: &str) -> Self {
-        Self { pool: pool.clone(), model: Some(id.to_owned()) }
+    fn new(pool: &ModelPool, id: &str, cancelled: Arc<AtomicU64>) -> Self {
+        Self { pool: pool.clone(), model: Some(id.to_owned()), cancelled }
     }
 
     async fn release(mut self) {
@@ -1763,6 +1767,7 @@ impl InferenceLease {
 impl Drop for InferenceLease {
     fn drop(&mut self) {
         if let Some(id) = self.model.take() {
+            self.cancelled.fetch_add(1, Ordering::Relaxed);
             let pool = self.pool.clone();
             tokio::spawn(async move { pool.release(&id).await });
         }
@@ -1789,7 +1794,7 @@ async fn handle_chat_completions(
         .acquire(&req.model, needs_vision, needs_audio)
         .await?;
     let canonical = entry.model_id.clone();
-    let lease = InferenceLease::new(&state.pool, &canonical);
+    let lease = InferenceLease::new(&state.pool, &canonical, state.requests_cancelled.clone());
 
     let tok = match state.get_tokenizer(&canonical).await {
         Ok(t) => t,
@@ -2226,6 +2231,7 @@ async fn handle_chat_completions(
                         "aborted",
                         None,
                     );
+                    state_cl.requests_cancelled.fetch_add(1, Ordering::Relaxed);
                     drop(rx);
                     lease.release().await;
                     return;
@@ -2635,7 +2641,9 @@ async fn handle_chat_completions(
             state_cl
                 .total_completion_tokens
                 .fetch_add(comp_count as u64, Ordering::Relaxed);
-            if failed {
+            if aborted {
+                state_cl.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+            } else if failed {
                 state_cl.failed_requests.fetch_add(1, Ordering::Relaxed);
             } else if saw_terminal {
                 state_cl.completed_requests.fetch_add(1, Ordering::Relaxed);
@@ -2804,6 +2812,7 @@ async fn drive_completion_stream(
     request_started: Instant,
     completed_requests: Arc<AtomicU64>,
     failed_requests: Arc<AtomicU64>,
+    requests_cancelled: Arc<AtomicU64>,
     total_completion_tokens: Arc<AtomicU64>,
     stop_strings: Vec<String>,
 ) {
@@ -3025,7 +3034,9 @@ async fn drive_completion_stream(
         done_stats,
     );
     total_completion_tokens.fetch_add(comp_count as u64, Ordering::Relaxed);
-    if failed {
+    if aborted {
+        requests_cancelled.fetch_add(1, Ordering::Relaxed);
+    } else if failed {
         failed_requests.fetch_add(1, Ordering::Relaxed);
     } else if saw_terminal {
         completed_requests.fetch_add(1, Ordering::Relaxed);
@@ -3039,7 +3050,7 @@ async fn handle_completions(
 ) -> WorkerResult<Response> {
     let (entry, handle) = state.pool.acquire(&req.model, false, false).await?;
     let canonical = entry.model_id.clone();
-    let lease = InferenceLease::new(&state.pool, &canonical);
+    let lease = InferenceLease::new(&state.pool, &canonical, state.requests_cancelled.clone());
 
     let tok = match state.get_tokenizer(&canonical).await {
         Ok(t) => t,
@@ -3123,6 +3134,7 @@ async fn handle_completions(
                 request_started,
                 state_cl.completed_requests.clone(),
                 state_cl.failed_requests.clone(),
+                state_cl.requests_cancelled.clone(),
                 state_cl.total_completion_tokens.clone(),
                 stop_strings,
             )
@@ -3385,6 +3397,7 @@ mod tests {
             Instant::now(),
             completed.clone(),
             failed.clone(),
+            Arc::new(AtomicU64::new(0)),
             total_comp.clone(),
             Vec::new(),
         )

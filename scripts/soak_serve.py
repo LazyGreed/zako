@@ -1663,6 +1663,20 @@ def run_soak(
 
         # Resource & contract telemetry aggregation
         rss_vals = [float(s.get("rss_mib", 0.0)) for s in health_samples if s.get("rss_mib") is not None]
+        # If the server started lazy/unloaded (loaded_models == 0 or engine_loaded is False),
+        # re-baseline RSS at the first post-load sample so cold model load isn't miscounted as leak drift.
+        initial_unloaded = (
+            initial_health.get("loaded_models") == 0
+            or initial_health.get("engine_loaded") is False
+        )
+        if initial_unloaded:
+            for s in health_samples:
+                if s.get("rss_mib") is not None and (
+                    int(s.get("loaded_models", 0) or 0) > 0
+                    or s.get("engine_loaded") is True
+                ):
+                    rss_baseline_mib = max(rss_baseline_mib, float(s["rss_mib"]))
+                    break
         rss_peak_mib = max(rss_vals) if rss_vals else rss_baseline_mib
         rss_final_mib = float(final_health.get("rss_mib", rss_peak_mib))
         rss_drift_mib = round(max(0.0, rss_peak_mib - rss_baseline_mib), 3)

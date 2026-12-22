@@ -285,7 +285,7 @@ async fn main() {
         telemetry.spawn_background(Duration::from_secs(5));
 
     pool.preload_eager_models().await;
-    let _reaper_task = pool.spawn_idle_reaper(Duration::from_secs(15), shutdown_rx.clone());
+    let _reaper_task = pool.spawn_idle_reaper(Duration::from_secs(2), shutdown_rx.clone());
 
     let cluster = ClusterClient::new(
         ClusterConfig {
