@@ -1953,7 +1953,7 @@ inline size_t Qwen4IQEngine::prefix_snapshot_bytes(int pos, int df_len, bool inc
     b += 30ULL * 3ULL * GDN_QKV_DIM * sizeof(float);
     size_t kv_b = (size_t)pos * kv_token_bytes_per_layer();
     b += (size_t)NUM_QSA_LAYERS * 2ULL * kv_b;
-    if (kv_mode != 0) {
+    if (kv_mode >= 1 && kv_mode <= 3) {
         b += (size_t)NUM_QSA_LAYERS * 2ULL * (size_t)pos * 2ULL * 8ULL * sizeof(uint16_t);
     }
     if (include_idx) {
@@ -2205,7 +2205,7 @@ inline void Qwen4IQEngine::save_prefix_cache_slot(
     const size_t kv_b = (size_t)P * tok_bytes;
     c.k_cache.resize((size_t)NUM_QSA_LAYERS * kv_b);
     c.v_cache.resize((size_t)NUM_QSA_LAYERS * kv_b);
-    const size_t sc_elems = (kv_mode != 0) ? ((size_t)P * 2ULL * 8ULL) : 0ULL;
+    const size_t sc_elems = (kv_mode >= 1 && kv_mode <= 3) ? ((size_t)P * 2ULL * 8ULL) : 0ULL;
     c.k_scales.resize((size_t)NUM_QSA_LAYERS * sc_elems);
     c.v_scales.resize((size_t)NUM_QSA_LAYERS * sc_elems);
 
@@ -2333,7 +2333,7 @@ inline bool Qwen4IQEngine::restore_prefix_cache_slot(PrefixLayout layout, int sl
     const bool use_paged = !serial && d_kv_page_table != nullptr;
     const size_t tok_bytes = kv_token_bytes_per_layer();
     const size_t kv_b = (size_t)P * tok_bytes;
-    const size_t sc_elems = (kv_mode != 0) ? ((size_t)P * 2ULL * 8ULL) : 0ULL;
+    const size_t sc_elems = (kv_mode >= 1 && kv_mode <= 3) ? ((size_t)P * 2ULL * 8ULL) : 0ULL;
     if (P < 64 || P > max_seq || P != (int)c.tokens.size()) return false;
     if (serial && (slot != 0 || !serial_prefix_ready())) return false;
     constexpr size_t gdn_rows_l = 32ULL * 128ULL;
