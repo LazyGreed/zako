@@ -108,7 +108,7 @@ impl AccessStore {
                         total_errors, total_latency_ms, max_latency_ms, totp_secret, totp_enabled,
                         totp_pending_secret, totp_last_step
                  FROM users
-                 WHERE username = ?1 OR LOWER(email) = LOWER(?1)
+                 WHERE LOWER(username) = LOWER(?1) OR LOWER(email) = LOWER(?1)
                  LIMIT 1",
                 params![identifier],
                 map_user_row,

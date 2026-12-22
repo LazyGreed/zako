@@ -1600,11 +1600,15 @@ pub fn handle_admin_route_with_peer(
         if ctx.role != "super_admin" && requested_role == "super_admin" {
             return Some(forbidden("Super-admin access required."));
         }
-        let pw_hash = body
+        let raw_pw = body
             .get("password")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .and_then(|p| hash_password(p).ok());
+            .filter(|s| !s.is_empty());
+        let effective_pw = raw_pw.unwrap_or("zako666");
+        let pw_hash = match hash_password(effective_pw) {
+            Ok(h) => Some(h),
+            Err(e) => return Some(err_500(e.to_string())),
+        };
         let user = UserRecord {
             id: new_id("usr"),
             username: username.to_string(),
@@ -1625,7 +1629,7 @@ pub fn handle_admin_route_with_peer(
             last_seen_at: None,
             email: body.get("email").and_then(Value::as_str).map(ToString::to_string),
             password_hash: pw_hash,
-            must_change_password: body.get("must_change_password").and_then(Value::as_bool).unwrap_or(false),
+            must_change_password: body.get("must_change_password").and_then(Value::as_bool).unwrap_or(raw_pw.is_none()),
             total_errors: 0,
             total_latency_ms: 0.0,
             max_latency_ms: 0.0,
@@ -3658,6 +3662,27 @@ mod tests {
         assert!(store.has_active_session("s_rev", "usr_adm", now as i64).unwrap());
         assert_eq!(call(Method::PATCH, "/admin/api/users/usr_adm", &sa_h, json!({"role": "user"})).status(), StatusCode::OK);
         assert!(!store.has_active_session("s_rev", "usr_adm", now as i64).unwrap());
+
+        // Case-insensitive username login (e.g. mobile auto-capitalization "Dis" -> "dis")
+        assert_eq!(
+            call(Method::POST, "/auth/login", &HeaderMap::new(), json!({"identifier": "Dis", "password": "correct-password"})).status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Creating a user without a password provisions default password "zako666" + must_change_password=true.
+        let created = call(Method::POST, "/admin/api/users", &sa_h, json!({"username": "fresh_user", "role": "user"}));
+        assert_eq!(created.status(), StatusCode::OK);
+        let default_login = call(
+            Method::POST,
+            "/auth/login",
+            &HeaderMap::new(),
+            json!({"identifier": "Fresh_User", "password": "zako666"}),
+        );
+        assert_eq!(default_login.status(), StatusCode::OK);
+        let default_login_body: Value = serde_json::from_slice(
+            &default_login.into_body().collect().await.unwrap().to_bytes(),
+        ).unwrap();
+        assert_eq!(default_login_body["must_change_password"], true);
 
         // Disabled user with wrong password returns 401 (not 403); correct password returns 403.
         assert_eq!(
