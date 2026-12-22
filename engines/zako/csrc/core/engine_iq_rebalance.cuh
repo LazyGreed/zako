@@ -28,6 +28,14 @@ inline int Qwen4IQEngine::adapt_hot_experts_ewma(int max_swaps_per_layer, float 
         counts[i] += h_exp_short[i];
         h_exp_short[i] = 0;
     }
+    if (use_class_lru) {
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            const size_t base = (size_t)l * NUM_EXPERTS;
+            for (int e = 0; e < NUM_EXPERTS; ++e) {
+                if (counts[base + e] > 0) class_lru.touch(l, e, counts[base + e]);
+            }
+        }
+    }
 
     // 1. Update normalized per-layer EWMA routing frequencies (invariant to prompt length!)
     bool any_counts = false;
@@ -133,10 +141,26 @@ inline int Qwen4IQEngine::adapt_hot_experts_ewma(int max_swaps_per_layer, float 
         std::sort(host_list.begin(), host_list.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
         std::vector<uint8_t> v_used(vram_list.size(), 0);
         int picked = 0;
+        std::vector<bool> class_lru_avail;
+        if (use_class_lru) class_lru_avail = lw.in_vram;
         for (size_t hi = 0; hi < host_list.size() && picked < max_swaps_per_layer; ++hi) {
             float hs = host_list[hi].first;
             int he = host_list[hi].second;
             size_t bsz = exp_blob_bytes(l, he);
+            if (use_class_lru) {
+                int ve = class_lru.pick_victim(l, class_lru_avail, use_lamq ? bsz : 0,
+                                               [&](int e) { return exp_blob_bytes(l, e); });
+                if (ve >= 0) {
+                    float vs = h_exp_ewma[base + ve];
+                    if (hs > vs * swap_margin + 1e-6f) {
+                        class_lru_avail[ve] = false;
+                        cands.push_back({hs - vs, l, he, ve});
+                        if (bsz > max_bsz) max_bsz = bsz;
+                        picked++;
+                        continue;
+                    }
+                }
+            }
             for (size_t vi = 0; vi < vram_list.size(); ++vi) {
                 if (v_used[vi]) continue;
                 float vs = vram_list[vi].first;
@@ -275,6 +299,7 @@ inline int Qwen4IQEngine::adapt_hot_experts_ewma(int max_swaps_per_layer, float 
         CUDA_CHECK(cudaStreamWaitEvent(stream, ewma_swap_done_evt, 0));
         update_stage_decode_cache_incremental();
     }
+    if (use_class_lru) class_lru.end_turn_decay();
     rebalance_epoch++;
     prefetch_cold_expert_backups(16);
     return total_swaps;

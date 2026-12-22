@@ -523,6 +523,8 @@ struct Qwen4IQEngine {
     bool use_uva_prefetch        = true;
     int  vram_budget_mb          = 0;       // Optional --vram-budget / --vram-target-mib override (MiB)
     bool use_dynamic_residency   = true;
+    bool     use_class_lru = false;
+    bw_contract::ClassLruTracker class_lru;
     bool use_cpu_cold_moe        = true;
     bool use_adaptive_spec       = true;
     bool use_conf_spec           = true;

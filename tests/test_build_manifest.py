@@ -19,7 +19,7 @@ class TestBuildManifest(unittest.TestCase):
         s2 = build_manifest.render_manifest_json(m2)
         self.assertEqual(s1, s2)
         self.assertEqual(m1["schema_version"], "1.0")
-        self.assertEqual(m1["release_track"], "v0.1.0-dev")
+        self.assertEqual(m1["release_track"], "v0.2.0")
         self.assertIn("sha", m1["git"])
         self.assertIsInstance(m1["git"]["dirty"], bool)
         self.assertEqual(m1["active_caps"]["max_vram_cap_mb"], 5050)

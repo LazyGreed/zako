@@ -11,8 +11,10 @@ CUSTOM_HEALTH_PROBE="${ZAKO_HEALTH_PROBE:-}"
 REASON="manual"
 
 read -r -a SYSTEMCTL_CMD <<< "$SYSTEMCTL"
-if [[ ! " ${SYSTEMCTL_CMD[*]} " =~ " --user " ]] && [[ ! " ${SYSTEMCTL_CMD[*]} " =~ " --system " ]]; then
-  SYSTEMCTL_CMD+=(--user)
+if [ "${SYSTEMCTL_CMD[0]}" = "systemctl" ] || [ "${SYSTEMCTL_CMD[0]}" = "/usr/bin/systemctl" ] || [ "${SYSTEMCTL_CMD[0]}" = "/bin/systemctl" ]; then
+  if [[ ! " ${SYSTEMCTL_CMD[*]} " =~ " --user " ]] && [[ ! " ${SYSTEMCTL_CMD[*]} " =~ " --system " ]]; then
+    SYSTEMCTL_CMD+=(--user)
+  fi
 fi
 
 while [ "$#" -gt 0 ]; do
@@ -72,8 +74,9 @@ resolve_worker_probe_url() {
 }
 
 run_health_probe() {
+  local rev="$1" bin="$2"
   if [ -n "$CUSTOM_HEALTH_PROBE" ]; then
-    bash -c "$CUSTOM_HEALTH_PROBE" >/dev/null 2>&1
+    ZAKO_PROBE_REVISION="$rev" ZAKO_PROBE_BINARY="$bin" bash -c "$CUSTOM_HEALTH_PROBE" >/dev/null 2>&1
   else
     curl -fsS --max-time 2 "$PROBE_URL" >/dev/null 2>&1
   fi
@@ -84,6 +87,13 @@ atomic_symlink() {
   local tmp="${link}.tmp.$$"
   ln -sfn "$target" "$tmp"
   mv -Tf "$tmp" "$link"
+}
+
+atomic_write() {
+  local file="$1" content="$2"
+  local tmp="${file}.tmp.$$"
+  printf '%s\n' "$content" > "$tmp"
+  mv -f "$tmp" "$file"
 }
 
 mkdir -p "$DEPLOY_ROOT"
@@ -98,13 +108,46 @@ fi
 
 CURRENT="$DEPLOY_ROOT/current"
 PREVIOUS="$DEPLOY_ROOT/previous"
-if [ ! -e "$PREVIOUS" ]; then
+REV_FILE="$DEPLOY_ROOT/revision"
+
+if [ ! -L "$PREVIOUS" ] && [ ! -f "$PREVIOUS" ]; then
   echo "[rollback-worker] no previous release to restore ($PREVIOUS)" >&2
   exit 1
 fi
 
-PREV_TARGET="$(readlink -f "$PREVIOUS")"
+if [ -L "$PREVIOUS" ]; then
+  PREV_TARGET="$(readlink -f "$PREVIOUS" 2>/dev/null || true)"
+else
+  PREV_TARGET="$(head -n1 "$PREVIOUS" | tr -d '\r\n')"
+fi
+
+PREV_BIN="$PREV_TARGET/zako-worker"
+if [ -z "$PREV_TARGET" ] || [ ! -x "$PREV_BIN" ]; then
+  echo "[rollback-worker] target binary missing or not executable: $PREV_BIN" >&2
+  exit 1
+fi
+
+EXPECTED_SHA=""
+if [ -f "$PREV_TARGET/SHA256" ]; then
+  EXPECTED_SHA="$(awk '{print $1}' "$PREV_TARGET/SHA256" | head -n1)"
+elif [ -f "$PREV_TARGET/SHA256SUMS" ]; then
+  EXPECTED_SHA="$(awk '{print $1}' "$PREV_TARGET/SHA256SUMS" | head -n1)"
+fi
+if [ -n "$EXPECTED_SHA" ]; then
+  ACTUAL_SHA="$(sha256sum "$PREV_BIN" | awk '{print $1}')"
+  if [ "${ACTUAL_SHA,,}" != "${EXPECTED_SHA,,}" ]; then
+    echo "[rollback-worker] digest mismatch for $PREV_BIN: expected $EXPECTED_SHA got $ACTUAL_SHA" >&2
+    exit 1
+  fi
+fi
+
+PREV_REV="$(basename "$PREV_TARGET")"
+if [ -f "$PREV_TARGET/REVISION" ]; then
+  PREV_REV="$(head -n1 "$PREV_TARGET/REVISION" | tr -d '\r\n')"
+fi
+
 atomic_symlink "$PREV_TARGET" "$CURRENT"
+atomic_write "$REV_FILE" "$PREV_REV"
 PROBE_URL="$(resolve_worker_probe_url)"
 
 if ! "${SYSTEMCTL_CMD[@]}" restart "$SERVICE"; then
@@ -112,13 +155,13 @@ if ! "${SYSTEMCTL_CMD[@]}" restart "$SERVICE"; then
   exit 1
 fi
 
-if ! "${SYSTEMCTL_CMD[@]}" is-active --quiet "$SERVICE"; then
+if [ -z "$CUSTOM_HEALTH_PROBE" ] && ! "${SYSTEMCTL_CMD[@]}" is-active --quiet "$SERVICE"; then
   echo "[rollback-worker] service not active after restoring $PREV_TARGET ($REASON)" >&2
   exit 1
 fi
 
 for (( i=1; i<=HEALTH_ATTEMPTS; i++ )); do
-  if run_health_probe; then
+  if run_health_probe "$PREV_REV" "$PREV_BIN"; then
     echo "[rollback-worker] restored $PREV_TARGET and healthy ($PROBE_URL) ($REASON)"
     exit 0
   fi

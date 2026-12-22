@@ -299,6 +299,7 @@ function updatePiQuickstart(models) { rendered = models; }
 function renderPortal() {}
 function setView() {}
 function closeUserMenu() {}
+function closeTotpModal() {}
 function api(path) {
   if (path === "/v1/models") return new Promise(resolve => {finish = resolve;});
   return Promise.resolve({user:{}});

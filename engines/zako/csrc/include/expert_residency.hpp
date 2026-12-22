@@ -479,6 +479,74 @@ struct ResidencyTelemetry {
 // Manages per-layer, per-expert residency across VRAM / Host RAM / NVMe
 // (or GB10 Unified Pool / NVMe) with strict hard cap enforcement and automatic
 // safe fallback to STATIC_ROUTING_RANKED.
+// Two-tier (Protected / Probation) ClassLRU per MoE layer.
+// Strictly bounded to existing VRAM slots; zero extra VRAM allocation.
+struct ClassLruConfig {
+    float protected_frac = 0.70f;
+    int   promote_hits   = 2;
+    int   decay_shift    = 1;
+};
+
+class ClassLruTracker {
+public:
+    void init(int num_layers, int num_experts, const ClassLruConfig& cfg = {}) {
+        cfg_ = cfg;
+        num_layers_ = num_layers;
+        num_experts_ = num_experts;
+        clock_ = 0;
+        hits_.assign(static_cast<size_t>(num_layers) * num_experts, 0);
+        last_ts_.assign(static_cast<size_t>(num_layers) * num_experts, 0);
+        tier_.assign(static_cast<size_t>(num_layers) * num_experts, 0);
+    }
+
+    void touch(int layer, int exp, uint32_t count = 1) {
+        if (layer < 0 || layer >= num_layers_ || exp < 0 || exp >= num_experts_ || count == 0) return;
+        size_t idx = static_cast<size_t>(layer) * num_experts_ + exp;
+        hits_[idx] += count;
+        last_ts_[idx] = ++clock_;
+        if (tier_[idx] == 0 && hits_[idx] >= static_cast<uint32_t>(cfg_.promote_hits)) {
+            tier_[idx] = 1;
+        }
+    }
+
+    void end_turn_decay() {
+        for (size_t i = 0; i < hits_.size(); ++i) {
+            hits_[i] >>= cfg_.decay_shift;
+            if (tier_[i] == 1 && hits_[i] == 0) tier_[i] = 0;
+        }
+    }
+
+    template <typename BlobBytesFn>
+    int pick_victim(int layer, const std::vector<bool>& in_vram, size_t req_bytes, BlobBytesFn&& blob_bytes_fn) const {
+        if (layer < 0 || layer >= num_layers_) return -1;
+        int best_prob = -1, best_prot = -1;
+        uint64_t ts_prob = UINT64_MAX, ts_prot = UINT64_MAX;
+        size_t base = static_cast<size_t>(layer) * num_experts_;
+        for (int e = 0; e < num_experts_ && e < static_cast<int>(in_vram.size()); ++e) {
+            if (!in_vram[e]) continue;
+            if (req_bytes > 0 && blob_bytes_fn(e) != req_bytes) continue;
+            size_t idx = base + e;
+            if (tier_[idx] == 0) {
+                if (last_ts_[idx] < ts_prob) { ts_prob = last_ts_[idx]; best_prob = e; }
+            } else {
+                if (last_ts_[idx] < ts_prot) { ts_prot = last_ts_[idx]; best_prot = e; }
+            }
+        }
+        return (best_prob >= 0) ? best_prob : best_prot;
+    }
+
+    uint8_t tier(int layer, int exp) const { return tier_[static_cast<size_t>(layer) * num_experts_ + exp]; }
+    uint32_t hits(int layer, int exp) const { return hits_[static_cast<size_t>(layer) * num_experts_ + exp]; }
+
+private:
+    ClassLruConfig cfg_{};
+    int num_layers_ = 0, num_experts_ = 0;
+    uint64_t clock_ = 0;
+    std::vector<uint32_t> hits_;
+    std::vector<uint64_t> last_ts_;
+    std::vector<uint8_t>  tier_;
+};
+
 class ExpertResidencyManager {
 public:
     static constexpr uint64_t kMiB = 1024ULL * 1024ULL;

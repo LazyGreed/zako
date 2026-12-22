@@ -37,6 +37,8 @@ inline void Qwen4IQEngine::init(
     // Wave 117: keep use_async_pf_stage enabled for max_slots > 1 (+2.19x multi-slot prefill + idle-slab decode cache!)
     if (const char* e = std::getenv("BW_ASYNC_PF_STAGE")) use_async_pf_stage = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_DYNAMIC_RESIDENCY")) use_dynamic_residency = (atoi(e) != 0);
+    if (const char* e = std::getenv("ZAKO_MOE_CLASS_LRU")) use_class_lru = (std::atoi(e) != 0);
+    class_lru.init(NUM_LAYERS, NUM_EXPERTS);
     if (const auto verify_T_override = zako::explicit_verify_T(df_verify_T_explicit, df_verify_T)) {
         df_verify_T = *verify_T_override;
     }

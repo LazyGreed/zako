@@ -223,7 +223,7 @@ def test_chat_ui_sidebar_delete_streaming_and_collapsed_rail_css():
     # Streaming indicator styling for active background/foreground chats
     assert ".history-item.is-streaming {" in css
     assert ".history-item.is-streaming::before {" in css
-    assert "@keyframes history-stream-pulse" in css
+    assert "@keyframes history-stream-spin" in css
 
     # Collapsed sidebar rail centers .new-chat via inline-grid and 65px rail width
     collapsed_new_chat = re.findall(r"\.app\.chat-sidebar-collapsed\s+\.new-chat\s*\{[^}]*\}", css)
