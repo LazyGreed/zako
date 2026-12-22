@@ -34,7 +34,9 @@ impl KvMode {
         match self {
             Self::Bf16 | Self::Fp16 => 2.0,
             Self::Fp8 | Self::Int8 => 1.0,
-            Self::Int4 | Self::Fp4 | Self::Nvfp4 | Self::E2m1 => 0.5,
+            Self::Int4 | Self::Fp4 | Self::E2m1 => 0.5,
+            // NVFP4 (4-bit code + 1 FP8 scale byte per 16 elements): 9/16 = 0.5625 B/elem.
+            Self::Nvfp4 => 9.0 / 16.0,
             Self::Turbo4 => 132.0 / 256.0,
             Self::Turbo3 => 100.0 / 256.0,
         }
@@ -457,6 +459,8 @@ impl ModelPoolEntry {
                 self.kv,
             )
         } else if self.is_glimmer() {
+            // 39 BF16 SWA-2048 layers (2 KV tensors * 2048 * 2 heads * 128 dim * 2 B = 2 MiB/layer/slot).
+            let swa_bf16_per_slot_gib = (39.0 * 2.0 * 2048.0 * 2.0 * 128.0 * 2.0) / GIB;
             ModelResourceConfig {
                 weights_gib: self.weights_gib.unwrap_or(if self.vision.is_some() { 18.2 } else { 14.6 }),
                 num_layers: 13,
@@ -468,6 +472,7 @@ impl ModelPoolEntry {
                 dflash_gib: self.dflash_gib.unwrap_or(if self.assistant.is_some() { 1.75 } else { 0.0 }),
                 runtime_overhead_gib: self.runtime_overhead_gib.or(Some(1.5)),
                 base_overhead_gib: self.base_overhead_gib.unwrap_or(0.5),
+                kv_fixed_per_slot_gib: swa_bf16_per_slot_gib,
             }
         } else if self.is_gemma4() {
             ModelResourceConfig {
@@ -481,6 +486,7 @@ impl ModelPoolEntry {
                 dflash_gib: self.dflash_gib.unwrap_or(0.8),
                 runtime_overhead_gib: self.runtime_overhead_gib.or(Some(1.7)),
                 base_overhead_gib: self.base_overhead_gib.unwrap_or(0.5),
+                kv_fixed_per_slot_gib: 0.0,
             }
         } else {
             qwen4_preset_config(self.max_seq, self.kv)
@@ -539,7 +545,9 @@ impl ModelPoolEntry {
     }
 
     pub fn effective_max_slots(&self, global_budget_gib: f64) -> u32 {
-        let budget = self.max_memory_gib.unwrap_or(global_budget_gib);
+        let budget = self
+            .max_memory_gib
+            .map_or(global_budget_gib, |m| m.min(global_budget_gib));
         let cfg = self.resource_config(None);
         compute_budget_max_slots(budget, &cfg, self.max_slots.max(1))
     }
@@ -573,6 +581,8 @@ pub struct ModelResourceConfig {
     pub dflash_gib: f64,
     pub runtime_overhead_gib: Option<f64>,
     pub base_overhead_gib: f64,
+    /// Fixed per-slot KV cache in GiB (e.g., BF16 sliding-window layers independent of `max_ctx`).
+    pub kv_fixed_per_slot_gib: f64,
 }
 
 /// Output of `calculate_model_resources` matching Python `model_configs.py`.
@@ -609,6 +619,7 @@ pub fn gemma4_hybrid_config(
         dflash_gib,
         runtime_overhead_gib: None,
         base_overhead_gib: GEMMA4_HYBRID_BASE_OVERHEAD_GIB,
+        kv_fixed_per_slot_gib: 0.0,
     }
 }
 
@@ -625,6 +636,7 @@ pub fn qwen4_preset_config(max_ctx: u32, kv_mode: KvMode) -> ModelResourceConfig
         dflash_gib: 1.2,
         runtime_overhead_gib: Some(1.1),
         base_overhead_gib: 0.5,
+        kv_fixed_per_slot_gib: 0.0,
     }
 }
 
@@ -644,7 +656,8 @@ pub fn calculate_model_resources(
         * (cfg.num_kv_heads as f64)
         * (cfg.head_dim as f64)
         * bytes_per_elem;
-    let kv_per_slot_gib = (kv_bytes_per_token * (cfg.max_ctx as f64)) / GIB;
+    let kv_per_slot_gib =
+        (kv_bytes_per_token * (cfg.max_ctx as f64)) / GIB + cfg.kv_fixed_per_slot_gib;
     let kv_total_gib = kv_per_slot_gib * (cfg.max_slots as f64);
     let runtime_overhead_gib = cfg
         .runtime_overhead_gib
@@ -881,5 +894,40 @@ mod tests {
 
         let unset: WorkerConfig = serde_json::from_str("{}").expect("parse config");
         assert_eq!(unset.gpu_profile, None);
+    }
+
+    #[test]
+    fn effective_max_slots_clamps_model_budget_to_global_budget() {
+        let entry: ModelPoolEntry = serde_json::from_str(
+            r#"{
+                "model_id": "muse-glimmer-1.5-30b",
+                "track": "glimmer",
+                "max_seq": 524288,
+                "max_slots": 16,
+                "kv": "nvfp4",
+                "max_memory_gib": 120.0
+            }"#,
+        )
+        .expect("parse glimmer entry");
+        let slots = entry.effective_max_slots(32.0);
+        assert!(slots < 16);
+        assert!(entry.estimated_memory_gib(slots) <= 32.0 || slots == 1);
+    }
+
+    #[test]
+    fn glimmer_nvfp4_kv_matches_actual_cuda_allocation_at_16x512k() {
+        let entry: ModelPoolEntry = serde_json::from_str(
+            r#"{
+                "model_id": "muse-glimmer-1.5-30b",
+                "track": "glimmer",
+                "max_seq": 524288,
+                "max_slots": 16,
+                "kv": "nvfp4"
+            }"#,
+        )
+        .expect("parse glimmer entry");
+        let cfg = entry.resource_config(Some(16));
+        let res = calculate_model_resources(&cfg, None);
+        assert!((res.kv_total_gib - 30.4688).abs() < 1e-4);
     }
 }

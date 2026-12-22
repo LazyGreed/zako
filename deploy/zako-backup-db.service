@@ -13,7 +13,6 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectKernelTunables=yes
-ProtectKernelModules=yes
 ProtectControlGroups=yes
 ReadWritePaths=%h/.config/zako %h/.local/share/zako-backups
 RestrictSUIDSGID=yes

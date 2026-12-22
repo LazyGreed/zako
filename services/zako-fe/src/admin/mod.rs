@@ -591,13 +591,51 @@ fn require_auth(
 
 fn log_operator_event(state: &FeState, ctx: &AuthContext, method: &str, route: &str, status: u16) {
     if let Some(store) = &state.store {
-        let _ = store.with_conn(|conn| {
+        if let Err(e) = store.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO operator_events (timestamp, actor_id, actor_name, method, route, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![unix_now_f64(), ctx.user_id, ctx.username, method, route, status as i64],
             )?;
             Ok(())
-        });
+        }) {
+            eprintln!(
+                "[zako-fe] WARN: failed to write operator_events (actor={}, method={}, route={}, status={}): {e}",
+                ctx.username, method, route, status
+            );
+        }
+    }
+}
+
+fn log_audit_event_actor(
+    state: &FeState,
+    event_type: &str,
+    actor_id: &str,
+    actor_name: &str,
+    target_type: &str,
+    target_id: &str,
+    details: Value,
+) {
+    if let Some(store) = &state.store {
+        if let Err(e) = store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO audit_events (timestamp, event_type, actor_id, actor_name, target_type, target_id, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    unix_now_f64(),
+                    event_type,
+                    actor_id,
+                    actor_name,
+                    target_type,
+                    target_id,
+                    details.to_string(),
+                ],
+            )?;
+            Ok(())
+        }) {
+            eprintln!(
+                "[zako-fe] WARN: failed to write audit_events (type={}, actor={}, target={}:{}): {e}",
+                event_type, actor_name, target_type, target_id
+            );
+        }
     }
 }
 
@@ -609,23 +647,7 @@ fn log_audit_event(
     target_id: &str,
     details: Value,
 ) {
-    if let Some(store) = &state.store {
-        let _ = store.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO audit_events (timestamp, event_type, actor_id, actor_name, target_type, target_id, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    unix_now_f64(),
-                    event_type,
-                    ctx.user_id,
-                    ctx.username,
-                    target_type,
-                    target_id,
-                    details.to_string(),
-                ],
-            )?;
-            Ok(())
-        });
-    }
+    log_audit_event_actor(state, event_type, &ctx.user_id, &ctx.username, target_type, target_id, details);
 }
 
 fn build_me_payload(store: &AccessStore, ctx: &AuthContext) -> Value {
@@ -1001,10 +1023,10 @@ pub async fn handle_v1_model_action(
             .cluster
             .list_nodes()
             .into_iter()
-            .filter(|n| n.models.iter().any(|m| m == model_id))
+            .filter(|n| n.healthy && !n.draining && n.models.iter().any(|m| m == model_id))
             .collect();
         if matched.is_empty() {
-            return not_found("No node serves the requested model");
+            return not_found("No healthy non-draining node serves the requested model");
         }
         matched
     };
@@ -1049,7 +1071,9 @@ pub async fn handle_v1_model_action(
             "results": results,
         }))
     };
-    log_operator_event(state, &ctx, "POST", path, response.status().as_u16());
+    let node_list: Vec<&str> = targets.iter().map(|n| n.name.as_str()).collect();
+    let op_route = format!("{path}?model={model_id}&nodes={}", node_list.join(","));
+    log_operator_event(state, &ctx, "POST", &op_route, response.status().as_u16());
     response
 }
 
@@ -1121,7 +1145,7 @@ pub fn handle_admin_route_with_peer(
         if ident.is_empty() || password.is_empty() {
             return Some(bad_req("username and password required"));
         }
-        let rl_key = login_rate_limit_key(headers, ident, state.config.trust_proxy, peer_ip);
+        let rl_key = login_rate_limit_key(headers, ident, state.config.peer_is_trusted_proxy(peer_ip), peer_ip);
         let now_rl = unix_now_f64();
         if let Some(retry_after) = check_login_rate_limit(&rl_key, now_rl) {
             return Some(
@@ -1218,10 +1242,19 @@ pub fn handle_admin_route_with_peer(
             Ok(t) => t,
             Err(_) => return Some(err_500("Unable to sign session")),
         };
+        log_audit_event_actor(
+            &state,
+            "login",
+            &user.id,
+            &user.username,
+            "user",
+            &user.id,
+            json!({"totp_used": user.totp_enabled}),
+        );
         let cookie = build_session_cookie_header(
             &token,
             DEFAULT_SESSION_TTL_S,
-            request_is_https_with_trust(headers, state.config.trust_proxy),
+            request_is_https_with_trust(headers, state.config.peer_is_trusted_proxy(peer_ip)),
         );
         return Some(
             Response::builder()
@@ -1258,10 +1291,17 @@ pub fn handle_admin_route_with_peer(
                     unix_now_f64() as i64,
                 ) {
                     let _ = store.delete_session(&payload.sid, &payload.uid);
+                    let username = store
+                        .get_user_by_id(&payload.uid)
+                        .ok()
+                        .flatten()
+                        .map(|u| u.username)
+                        .unwrap_or_default();
+                    log_audit_event_actor(&state, "logout", &payload.uid, &username, "session", &payload.sid, json!({}));
                 }
             }
         }
-        let clear = build_clear_session_cookie_header(request_is_https_with_trust(headers, state.config.trust_proxy));
+        let clear = build_clear_session_cookie_header(request_is_https_with_trust(headers, state.config.peer_is_trusted_proxy(peer_ip)));
         return Some(
             Response::builder()
                 .status(StatusCode::OK)
@@ -1407,6 +1447,7 @@ pub fn handle_admin_route_with_peer(
         if let Err(e) = store.insert_api_key(&rec) {
             return Some(err_500(e.to_string()));
         }
+        log_audit_event(&state, "key_created", &ctx, "api_key", &rec.id, json!({"name": rec.name, "self": true}));
         return Some(ok_json(json!({"api_key": raw_key, "record": rec})));
     }
 
@@ -1429,6 +1470,7 @@ pub fn handle_admin_route_with_peer(
                 })
                 .unwrap_or(false);
             return if deleted {
+                log_audit_event(&state, "key_deleted", &ctx, "api_key", &key_id, json!({"self": true}));
                 Some(ok_json(json!({"status": "deleted", "id": key_id})))
             } else {
                 Some(not_found("api key not found"))
@@ -1456,6 +1498,7 @@ pub fn handle_admin_route_with_peer(
             )?;
             Ok(())
         });
+        log_audit_event(&state, "totp_setup_started", &ctx, "user", &ctx.user_id, json!({}));
         return Some(ok_json(json!({
             "secret": secret,
             "otpauth_uri": otpauth_uri,
@@ -1484,6 +1527,7 @@ pub fn handle_admin_route_with_peer(
                     )?;
                     Ok(())
                 });
+                log_audit_event(&state, "totp_enabled", &ctx, "user", &ctx.user_id, json!({}));
                 return Some(ok_json(json!({"status": "enabled"})));
             }
             Err(e) => return Some(bad_req(e.to_string())),
@@ -1551,6 +1595,7 @@ pub fn handle_admin_route_with_peer(
             )?;
             Ok(())
         });
+        log_audit_event(&state, "totp_disabled", &ctx, "user", &ctx.user_id, json!({}));
         return Some(ok_json(json!({"status": "disabled"})));
     }
 
@@ -1741,11 +1786,13 @@ pub fn handle_admin_route_with_peer(
         if ctx.role != "super_admin" && requested_role == "super_admin" {
             return Some(forbidden("Super-admin access required."));
         }
-        let raw_pw = body
+        let effective_pw = body
             .get("password")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let effective_pw = raw_pw.unwrap_or("zako666");
+            .unwrap_or("");
+        if effective_pw.len() < 8 {
+            return Some(bad_req("password must be at least 8 characters"));
+        }
         let pw_hash = match hash_password(effective_pw) {
             Ok(h) => Some(h),
             Err(e) => return Some(err_500(e.to_string())),
@@ -1770,7 +1817,7 @@ pub fn handle_admin_route_with_peer(
             last_seen_at: None,
             email: body.get("email").and_then(Value::as_str).map(ToString::to_string),
             password_hash: pw_hash,
-            must_change_password: body.get("must_change_password").and_then(Value::as_bool).unwrap_or(raw_pw.is_none()),
+            must_change_password: body.get("must_change_password").and_then(Value::as_bool).unwrap_or(false),
             total_errors: 0,
             total_latency_ms: 0.0,
             max_latency_ms: 0.0,
@@ -1782,7 +1829,19 @@ pub fn handle_admin_route_with_peer(
         if let Err(e) = store.insert_user(&user) {
             return Some(err_500(e.to_string()));
         }
-        log_audit_event(&state, "user_created", &ctx, "user", &user.id, json!({"username": user.username}));
+        log_audit_event(
+            &state,
+            "user_created",
+            &ctx,
+            "user",
+            &user.id,
+            json!({
+                "username": user.username,
+                "role": user.role,
+                "enabled": user.enabled,
+                "must_change_password": user.must_change_password,
+            }),
+        );
         return Some(ok_json(json!({"user": user})));
     }
     if let Some(rest) = path.strip_prefix("/admin/api/users/") {
@@ -3849,20 +3908,33 @@ mod tests {
             StatusCode::FORBIDDEN
         );
 
-        // Creating a user without a password provisions default password "zako666" + must_change_password=true.
-        let created = call(Method::POST, "/admin/api/users", &sa_h, json!({"username": "fresh_user", "role": "user"}));
+        // Creating a user without a password or with < 8 chars is rejected with 400.
+        assert_eq!(
+            call(Method::POST, "/admin/api/users", &sa_h, json!({"username": "fresh_user", "role": "user"})).status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(Method::POST, "/admin/api/users", &sa_h, json!({"username": "fresh_user", "role": "user", "password": "short"})).status(),
+            StatusCode::BAD_REQUEST
+        );
+        let created = call(
+            Method::POST,
+            "/admin/api/users",
+            &sa_h,
+            json!({"username": "fresh_user", "role": "user", "password": "strong-password-1", "must_change_password": true}),
+        );
         assert_eq!(created.status(), StatusCode::OK);
-        let default_login = call(
+        let fresh_login = call(
             Method::POST,
             "/auth/login",
             &HeaderMap::new(),
-            json!({"identifier": "Fresh_User", "password": "zako666"}),
+            json!({"identifier": "Fresh_User", "password": "strong-password-1"}),
         );
-        assert_eq!(default_login.status(), StatusCode::OK);
-        let default_login_body: Value = serde_json::from_slice(
-            &default_login.into_body().collect().await.unwrap().to_bytes(),
+        assert_eq!(fresh_login.status(), StatusCode::OK);
+        let fresh_login_body: Value = serde_json::from_slice(
+            &fresh_login.into_body().collect().await.unwrap().to_bytes(),
         ).unwrap();
-        assert_eq!(default_login_body["must_change_password"], true);
+        assert_eq!(fresh_login_body["must_change_password"], true);
 
         // Disabled user with wrong password returns 401 (not 403); correct password returns 403.
         assert_eq!(

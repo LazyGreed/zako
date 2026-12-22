@@ -1806,7 +1806,7 @@ impl ClusterState {
                         continue;
                     };
                     let timeout_dur = match action {
-                        WarmReconcileAction::Warm => Duration::from_secs(180),
+                        WarmReconcileAction::Warm => Duration::from_secs(210),
                         WarmReconcileAction::Unload => Duration::from_secs(30),
                     };
                     match tokio::time::timeout(timeout_dur, client.request(req)).await {

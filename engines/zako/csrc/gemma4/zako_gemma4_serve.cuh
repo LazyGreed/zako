@@ -622,8 +622,8 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
         double dec_sec = r.has_next_tok
             ? std::chrono::duration<double>(std::chrono::steady_clock::now() - r.t_dec0).count()
             : 0.0;
-        double dec_tps = (dec_sec > 1e-9 && s.generated_tokens > 0)
-            ? (static_cast<double>(s.generated_tokens) / dec_sec) : 0.0;
+        double dec_tps = (dec_sec > 1e-9 && s.generated_tokens > 1)
+            ? (static_cast<double>(s.generated_tokens - 1) / dec_sec) : 0.0;
         double acc = (r.spec_rounds > 0)
             ? (static_cast<double>(r.spec_rounds + r.spec_accepted) / static_cast<double>(r.spec_rounds))
             : 1.0;

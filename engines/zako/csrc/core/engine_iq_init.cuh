@@ -42,7 +42,7 @@ inline void Qwen4IQEngine::init(
     }
     if (const char* e = std::getenv("ZAKO_ADAPTIVE_SPEC")) use_hybridspec_adaptive = (atoi(e) != 0);
     if (const char* e = std::getenv("ZAKO_FUSED_GDN_COMMIT")) use_fused_gdn_commit = (atoi(e) != 0);
-    if (const char* e = std::getenv("ZAKO_GDN_STATE_BF16")) use_gdn_state_bf16 = (atoi(e) != 0);
+    use_gdn_state_bf16 = zako_gdn_state_bf16_enabled();
     if (const char* e = std::getenv("BW_CPU_COLD_MOE")) use_cpu_cold_moe = (atoi(e) != 0);
     if (const char* e = std::getenv("ZAKO_UVA_PREFETCH")) use_uva_prefetch = (atoi(e) != 0);
     size_t host_avail_ram_mb = 0;

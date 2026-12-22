@@ -35,6 +35,7 @@ pub struct FeConfig {
     pub health_probe_interval_secs: u64,
     pub usage_flush_interval_secs: u64,
     pub trust_proxy: bool,
+    pub trusted_proxies: Vec<String>,
     pub drain_timeout_secs: u64,
     pub upstream_timeout_secs: u64,
     pub sse_keepalive_secs: u64,
@@ -61,6 +62,7 @@ impl Default for FeConfig {
             health_probe_interval_secs: 15,
             usage_flush_interval_secs: 5,
             trust_proxy: false,
+            trusted_proxies: Vec::new(),
             drain_timeout_secs: 120,
             upstream_timeout_secs: 120,
             sse_keepalive_secs: 15,
@@ -154,6 +156,15 @@ impl FeConfig {
         {
             let norm = v.trim().to_ascii_lowercase();
             cfg.trust_proxy = matches!(norm.as_str(), "1" | "true" | "yes" | "on");
+        }
+        if let Ok(v) = std::env::var("ZAKO_FE_TRUSTED_PROXIES")
+            .or_else(|_| std::env::var("ZAKO_TRUSTED_PROXIES"))
+        {
+            cfg.trusted_proxies = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
         }
         if let Ok(v) = std::env::var("ZAKO_FE_DRAIN_TIMEOUT_SECS")
             .or_else(|_| std::env::var("ZAKO_DRAIN_TIMEOUT_SECS"))
@@ -330,6 +341,49 @@ impl FeConfig {
             return Err("at least one worker URL or --access-db must be configured".to_string());
         }
         Ok(cfg)
+    }
+}
+
+impl FeConfig {
+    pub fn peer_is_trusted_proxy(&self, peer_ip: Option<std::net::IpAddr>) -> bool {
+        if !self.trust_proxy {
+            return false;
+        }
+        let Some(ip) = peer_ip else {
+            return self.trusted_proxies.is_empty();
+        };
+        if self.trusted_proxies.is_empty() {
+            return ip.is_loopback();
+        }
+        self.trusted_proxies
+            .iter()
+            .any(|entry| ip_matches_cidr(ip, entry))
+    }
+}
+
+fn ip_matches_cidr(ip: std::net::IpAddr, entry: &str) -> bool {
+    if let Ok(exact) = entry.parse::<std::net::IpAddr>() {
+        return ip == exact;
+    }
+    let Some((net_str, prefix_str)) = entry.split_once('/') else {
+        return false;
+    };
+    let (Ok(net), Ok(prefix)) = (
+        net_str.parse::<std::net::IpAddr>(),
+        prefix_str.parse::<u8>(),
+    ) else {
+        return false;
+    };
+    match (ip, net) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) if prefix <= 32 => {
+            let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) if prefix <= 128 => {
+            let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
     }
 }
 

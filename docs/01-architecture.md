@@ -10,7 +10,7 @@ Zako separates inference into two layers: **native C++/CUDA engine binaries** (z
    - `zako-core`: Full-residency Qwen 4 MoE (`sm_86` / `sm_120a` / `sm_121a`) with paged INT8/INT4 KV, radix prefix cache, and DFlash2 speculative decoding.
    - `zako-lamq14`: Memory-constrained Qwen 4 MoE streaming cold experts from pinned host RAM over PCIe while keeping hot experts, QSA attention, and GDN state inside `<= 10 GiB` VRAM.
    - `zako-gemma4`: Gemma 4 dense (`12B`) and MoE (`26B-A4B`) engine with NVFP4 weights, sliding-window + global paged FP8 KV, vision tower, and batched CUDA Graph decode.
-   - `zako-glimmer`: GLM-5.1 / DeepSeek-style MLA + MoE CUDA engine with FP8/NVFP4 weights, vision tower (`glimmer_vision.cuh`), and paged KV cache.
+   - `zako-glimmer`: Muse Glimmer 1.5 (`30B`) dense `52L` `3:1` SWA-2048 / Global-NoPE GQA NVFP4 CUDA engine with DFlash-2 `5L` speculative decoding (`glimmer_dflash2.cuh`), vision tower (`glimmer_vision.cuh`), and ZKIP UDS serving.
 
 ## Core CUDA Kernels
 

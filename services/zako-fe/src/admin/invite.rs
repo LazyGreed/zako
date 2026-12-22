@@ -314,7 +314,7 @@ pub fn handle_public_invite_claim(
     body_bytes: &Bytes,
 ) -> Response<RespBody> {
     let now = unix_now_f64();
-    let rl_key = login_rate_limit_key(headers, "invite_claim", state.config.trust_proxy, peer_ip);
+    let rl_key = login_rate_limit_key(headers, "invite_claim", state.config.peer_is_trusted_proxy(peer_ip), peer_ip);
     if let Some(retry_after) = check_login_rate_limit(&rl_key, now) {
         return Response::builder()
             .status(StatusCode::TOO_MANY_REQUESTS)

@@ -15,7 +15,7 @@ PREVIOUS="$DEPLOY_ROOT/previous"
 REVISION_FILE="$DEPLOY_ROOT/revision"
 SERVICE="${ZAKO_WORKER_SERVICE:-zako-worker.service}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
-HEALTH_PROBE="${ZAKO_HEALTH_PROBE:-curl -fsS --max-time 2 http://127.0.0.1:8989/health}"
+HEALTH_PROBE="${ZAKO_HEALTH_PROBE:-curl -fsS --max-time 2 http://127.0.0.1:8989/ready}"
 HEALTH_ATTEMPTS="${ZAKO_HEALTH_ATTEMPTS:-10}"
 HEALTH_INTERVAL="${ZAKO_HEALTH_INTERVAL:-1}"
 
@@ -31,6 +31,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+mkdir -p "$DEPLOY_ROOT"
+if [[ "${ZAKO_DEPLOY_LOCK_HELD:-0}" -ne 1 ]]; then
+    exec {LOCK_FD}>"$DEPLOY_ROOT/.deploy.lock"
+    flock -n "$LOCK_FD" || { echo "rollback-worker: another deploy/rollback is already running for $DEPLOY_ROOT" >&2; exit 1; }
+fi
 if [[ -z "$TARGET" ]]; then
     if [[ ! -r "$PREVIOUS" ]]; then
         echo "rollback-worker: no previous release recorded ($PREVIOUS)" >&2

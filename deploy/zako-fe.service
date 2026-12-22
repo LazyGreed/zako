@@ -49,7 +49,6 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectKernelTunables=yes
-ProtectKernelModules=yes
 ProtectControlGroups=yes
 ReadWritePaths=%h/.config/zako %h/.local/share/zako-fe %h/.local/state/zako /dev/shm
 RestrictSUIDSGID=yes

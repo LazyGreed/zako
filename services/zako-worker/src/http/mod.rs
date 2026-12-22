@@ -1202,6 +1202,24 @@ pub fn resolve_think_budget(
     explicit_budget: Option<u32>,
     max_tokens: u32,
 ) -> u32 {
+    resolve_think_budget_for_model(
+        is_gemma4,
+        false,
+        thinking_enabled,
+        effort,
+        explicit_budget,
+        max_tokens,
+    )
+}
+
+pub fn resolve_think_budget_for_model(
+    is_gemma4: bool,
+    is_glimmer: bool,
+    thinking_enabled: bool,
+    effort: Option<&str>,
+    explicit_budget: Option<u32>,
+    max_tokens: u32,
+) -> u32 {
     if !thinking_enabled {
         return 0;
     }
@@ -1210,6 +1228,14 @@ pub fn resolve_think_budget(
     }
     let base = match explicit_budget {
         Some(v) => v,
+        None if is_glimmer => match normalize_reasoning_effort(effort) {
+            Some("low") => 2048,
+            Some("medium") => 8192,
+            Some("high") => 16384,
+            Some("xhigh") | None => 0, // unlimited before headroom clamp; default xhigh
+            Some("off") => 0,
+            Some(_) => 16384,
+        },
         None if is_gemma4 => match normalize_reasoning_effort(effort) {
             Some("off") => 0,
             Some("low") => 512,
@@ -1246,6 +1272,8 @@ fn resolve_stop_ids(tok: &TokenizerWrapper, stop: Option<&serde_json::Value>) ->
         "<end_of_turn>",
         "<eos>",
         "<|eot_id|>",
+        "<|eot|>",
+        "<|end_of_text|>",
     ] {
         if let Some(id) = tok.token_to_id(default_stop) {
             if !out.contains(&id) {
@@ -1311,10 +1339,14 @@ fn compute_request_latency(
         }
         _ => None,
     });
-    let engine_decode = done_stats
-        .and_then(|s| finite_non_neg(s.decode_tps))
-        .filter(|&v| v > 0.0)
-        .map(round1);
+    let engine_decode = (completion_tokens > 1)
+        .then(|| {
+            done_stats
+                .and_then(|s| finite_non_neg(s.decode_tps))
+                .filter(|&v| v > 0.0)
+                .map(round1)
+        })
+        .flatten();
     let decode_tok_s = engine_decode.or_else(|| match clean_ttft {
         Some(ttft) if completion_tokens > 1 && clean_total > ttft => {
             let decode_secs = (clean_total - ttft) / 1000.0;
@@ -1856,8 +1888,9 @@ async fn handle_chat_completions(
         .thinking_token_budget
         .or(req.think_budget)
         .or(thinking_budget_tokens);
-    let think_budget = resolve_think_budget(
+    let think_budget = resolve_think_budget_for_model(
         entry.is_gemma4(),
+        entry.is_glimmer(),
         thinking_enabled,
         eff_reasoning_effort,
         explicit_think_budget,

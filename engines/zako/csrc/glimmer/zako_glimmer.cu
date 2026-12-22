@@ -1174,7 +1174,8 @@ public:
 
     int32_t sample_from_row(int row_idx, const SamplingParams& sp, uint64_t& rng, const std::unordered_map<int32_t, int>& counts) {
         const float* row_ptr = d_logits + static_cast<int64_t>(row_idx) * cfg.vocab_size;
-        if (sp.temperature <= 1e-6f && sp.repetition_penalty == 1.0f) {
+        if (sp.temperature <= 1e-6f && sp.repetition_penalty == 1.0f &&
+            sp.presence_penalty == 0.0f && sp.frequency_penalty == 0.0f) {
             launch_glimmer_argmax(row_ptr, d_am_val, d_am_idx, d_am_out, cfg.vocab_size, stream);
             int32_t tok = 0;
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(&tok, d_am_out, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
@@ -1283,7 +1284,8 @@ public:
         constexpr int B = DFlash2Assistant::kBlockSize;
         int32_t block_ids[B];
         int32_t target_argmax[B];
-        const bool greedy_fast = (sp.temperature <= 1e-6f && sp.repetition_penalty == 1.0f);
+        const bool greedy_fast = (sp.temperature <= 1e-6f && sp.repetition_penalty == 1.0f &&
+                                  sp.presence_penalty == 0.0f && sp.frequency_penalty == 0.0f);
         std::vector<std::pair<float, int32_t>> top_probs;
 
         while (static_cast<int>(out_tokens) < sp.max_new && pos + B <= max_seq) {
@@ -1470,7 +1472,7 @@ public:
         float prefill_tps = 0.0f;
         uint64_t prefix_hit_ns = 0;
         bool dflash_primed = false;
-        bool in_think = true;
+        bool in_think = false;
         int  think_tokens = 0;
         std::chrono::steady_clock::time_point t_dec0;
     };
@@ -1603,7 +1605,9 @@ public:
             done.completion_tokens = as.completion_tokens;
             done.cached_tokens     = as.cached_tokens;
             done.prefill_tps       = as.prefill_tps;
-            done.decode_tps        = static_cast<float>(static_cast<double>(as.completion_tokens) / std::max(dec_s, 1e-6));
+            done.decode_tps        = (as.completion_tokens > 1 && dec_s > 1e-9)
+                ? static_cast<float>(static_cast<double>(as.completion_tokens - 1) / dec_s)
+                : 0.0f;
             done.prefix_hit_ns     = as.prefix_hit_ns;
             done.think_loop_cuts   = static_cast<uint32_t>(as.think_guard.loop_cuts);
             safe_send_done(as.req_id, cancelled ? zako_ipc::FLAG_CANCELLED : 0u, done);
@@ -1699,6 +1703,7 @@ public:
                 as.sp.max_new            = std::min(static_cast<int>(pa.req.hdr.max_new), max_seq - static_cast<int>(prompt.size()));
                 for (uint32_t st : pa.req.stop_ids) as.sp.stop_ids.push_back(static_cast<int32_t>(st));
                 as.rng = as.sp.seed;
+                as.in_think = (as.sp.think_budget > 0);
                 as.think_guard.reset();
 
                 const float* req_vis_ptr = nullptr;

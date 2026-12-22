@@ -5,14 +5,17 @@ set -euo pipefail
 DB_PATH="${ZAKO_ACCESS_DB:-$HOME/.config/zako/access.db}"
 BACKUP_DIR="${ZAKO_BACKUP_DIR:-$HOME/.local/share/zako-backups}"
 RETENTION_DAYS="${ZAKO_BACKUP_RETENTION_DAYS:-14}"
+MIN_KEEP="${ZAKO_BACKUP_MIN_KEEP:-3}"
 
 if [ ! -f "$DB_PATH" ]; then
-  echo "[zako-backup-db] skipped: $DB_PATH does not exist"
-  exit 0
+  echo "[zako-backup-db] error: source database $DB_PATH does not exist" >&2
+  exit 1
 fi
 
 mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR"
+exec {LOCK_FD}>"$BACKUP_DIR/.backup.lock"
+flock -n "$LOCK_FD" || { echo "[zako-backup-db] another backup is already running" >&2; exit 1; }
 ts="$(date -u +%Y%m%dT%H%M%SZ)"
 tmp="$(mktemp "$BACKUP_DIR/.access-${ts}.XXXXXX.tmp")"
 rm -f "$tmp"
@@ -37,5 +40,13 @@ chmod 600 "$tmp"
 mv -f "$tmp" "$dest"
 trap - EXIT
 
-find "$BACKUP_DIR" -maxdepth 1 -name 'access-*.db' -type f -mtime +"$RETENTION_DAYS" -delete
+# Keep at least $MIN_KEEP newest backups even if all are older than $RETENTION_DAYS.
+cutoff_epoch=$(( $(date +%s) - RETENTION_DAYS * 86400 ))
+mapfile -t backups < <(find "$BACKUP_DIR" -maxdepth 1 -name 'access-*.db' -type f -printf '%T@ %p\n' | sort -rn | cut -d' ' -f2-)
+for ((i = MIN_KEEP; i < ${#backups[@]}; i++)); do
+  mtime="$(stat -c%Y "${backups[$i]}")"
+  if [ "$mtime" -lt "$cutoff_epoch" ]; then
+    rm -f "${backups[$i]}"
+  fi
+done
 echo "[zako-backup-db] verified backup -> $dest ($(stat -c%s "$dest") bytes)"

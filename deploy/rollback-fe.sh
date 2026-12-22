@@ -6,7 +6,29 @@ set -euo pipefail
 DEPLOY_ROOT="${ZAKO_FE_DEPLOY_ROOT:-$HOME/.local/share/zako-fe}"
 SERVICE="${ZAKO_FE_SERVICE:-zako-fe.service}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
-HEALTH_PROBE="${ZAKO_FE_HEALTH_PROBE:-curl -fsS --max-time 2 http://127.0.0.1:8990/health}"
+resolve_fe_probe_url() {
+  local listen="${ZAKO_FE_LISTEN:-}" env_file="${ZAKO_FE_ENV_FILE:-$HOME/.config/zako/fe.env}"
+  if [ -z "$listen" ] && [ -r "$env_file" ]; then
+    listen="$(awk -F= '/^ZAKO_FE_LISTEN=/{sub(/^[^=]*=/,""); print; exit}' "$env_file")"
+  fi
+  listen="${listen:-127.0.0.1:8990}"
+  local host port
+  if [[ "$listen" =~ ^\[([^]]+)\]:([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"
+  else
+    host="${listen%:*}"; port="${listen##*:}"
+  fi
+  case "$host" in
+    0.0.0.0|"") host="127.0.0.1" ;;
+    ::) host="::1" ;;
+  esac
+  if [[ "$host" == *:* ]]; then
+    printf 'http://[%s]:%s/ready' "$host" "$port"
+  else
+    printf 'http://%s:%s/ready' "$host" "$port"
+  fi
+}
+HEALTH_PROBE="${ZAKO_FE_HEALTH_PROBE:-curl -fsS --max-time 2 $(resolve_fe_probe_url)}" 
 HEALTH_ATTEMPTS="${ZAKO_FE_HEALTH_ATTEMPTS:-10}"
 HEALTH_INTERVAL="${ZAKO_FE_HEALTH_INTERVAL:-1}"
 TARGET=""
@@ -26,6 +48,11 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+mkdir -p "$DEPLOY_ROOT"
+if [ "${ZAKO_DEPLOY_LOCK_HELD:-0}" -ne 1 ]; then
+  exec {LOCK_FD}>"$DEPLOY_ROOT/.deploy.lock"
+  flock -n "$LOCK_FD" || { echo "[rollback-fe] another deploy/rollback is already running for $DEPLOY_ROOT" >&2; exit 1; }
+fi
 if [ -z "$TARGET" ]; then
   [ -L "$DEPLOY_ROOT/previous" ] || { echo "[rollback-fe] No previous release at $DEPLOY_ROOT/previous" >&2; exit 1; }
   TARGET="$(readlink -f "$DEPLOY_ROOT/previous")"

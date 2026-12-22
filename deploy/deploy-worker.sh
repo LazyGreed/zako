@@ -22,7 +22,7 @@ PREVIOUS="$DEPLOY_ROOT/previous"
 REVISION_FILE="$DEPLOY_ROOT/revision"
 SERVICE="${ZAKO_WORKER_SERVICE:-zako-worker.service}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
-HEALTH_PROBE="${ZAKO_HEALTH_PROBE:-curl -fsS --max-time 2 http://127.0.0.1:8989/health}"
+HEALTH_PROBE="${ZAKO_HEALTH_PROBE:-curl -fsS --max-time 2 http://127.0.0.1:8989/ready}"
 HEALTH_ATTEMPTS="${ZAKO_HEALTH_ATTEMPTS:-10}"
 HEALTH_INTERVAL="${ZAKO_HEALTH_INTERVAL:-1}"
 
@@ -87,7 +87,7 @@ probe_health() {
 
 prev=""
 if [[ -L "$CURRENT" ]]; then
-    prev="$(readlink "$CURRENT")"
+    prev="$(readlink -f "$CURRENT" 2>/dev/null || readlink "$CURRENT")"
 fi
 prior_revision=""
 [[ -r "$REVISION_FILE" ]] && prior_revision="$(cat "$REVISION_FILE")"

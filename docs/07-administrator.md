@@ -21,7 +21,7 @@ journalctl --user -u zako-worker.service -n 100 --no-pager
 ## Health, Quotas, and Rollback
 
 1. **Non-waking health check**: `curl -fsS http://127.0.0.1:8990/health` verifies healthy workers, loaded models, and free slots without waking lazy-loaded engines.
-2. **Release layout**: Deploy compiled binaries (`zako-fe`, `zako-worker`, `zako-core`, `zako-lamq14`, `zako-gemma4`) into a dedicated release directory referenced by systemd units; keep previous binaries for instant rollback (`mv` + `systemctl --user restart`).
+2. **Release layout**: Deploy compiled binaries (`zako-fe`, `zako-worker`, `zako-core`, `zako-lamq14`, `zako-gemma4`, `zako-glimmer`) into a dedicated release directory referenced by systemd units. Use the SHA-256 verified atomic deploy/rollback scripts in `deploy/` (`deploy-fe.sh`, `deploy-worker.sh`, `rollback-fe.sh`, `rollback-worker.sh`) with `/ready` probes after restart.
 3. **Incident recovery**: If a worker reports `degraded` or OOMs, hold routing in `/admin`, inspect `journalctl --user -u zako-worker.service`, verify `pool.json` `max_slots`/`max_seq` against GPU VRAM/UMA headroom, and restart the worker unit.
 
 ## Session Gate & Multimodal Limits

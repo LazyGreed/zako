@@ -42,10 +42,9 @@ Environment=ZAKO_HEARTBEAT_INTERVAL=5.0
 Environment=CUDA_CACHE_DISABLE=1
 Environment=CUDA_CACHE_PATH=/dev/shm/zako-cuda-cache
 Environment=ZAKO_NO_NVME_WRITES=1
-Environment=TMPDIR=/dev/shm
 Environment=ZAKO_WORKER_EXTRA_ARGS=
-EnvironmentFile=-%h/.config/zako/worker.env
 EnvironmentFile=-%h/.local/share/zako-cluster-release/worker.env
+EnvironmentFile=-%h/.config/zako/worker.env
 
 # Set ZAKO_WORKER_SECRET in ~/.config/zako/worker.env (required unless --allow-unauthenticated).
 # $$ defers expansion to /bin/sh so fixed args stay quoted and only ZAKO_WORKER_EXTRA_ARGS splits (with globbing disabled).
@@ -56,16 +55,15 @@ PrivateTmp=yes
 PrivateDevices=no
 ProtectSystem=strict
 ProtectKernelTunables=yes
-ProtectKernelModules=yes
 ProtectControlGroups=yes
-ReadWritePaths=%h/.config/zako %h/.local/share/zako-worker %h/.local/share/zako-cluster-release %h/.local/state/zako /dev/shm
+ReadWritePaths=%h/.local/state/zako /dev/shm
 RestrictSUIDSGID=yes
 LockPersonality=yes
 Restart=on-failure
 LimitNOFILE=65536
 # MemoryMax=110G
 RestartSec=5
-TimeoutStartSec=180
+TimeoutStartSec=240
 TimeoutStopSec=160
 KillMode=mixed
 StandardOutput=journal

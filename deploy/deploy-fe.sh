@@ -9,7 +9,29 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEPLOY_ROOT="${ZAKO_FE_DEPLOY_ROOT:-$HOME/.local/share/zako-fe}"
 SERVICE="${ZAKO_FE_SERVICE:-zako-fe.service}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
-HEALTH_PROBE="${ZAKO_FE_HEALTH_PROBE:-curl -fsS --max-time 2 http://127.0.0.1:8990/health}"
+resolve_fe_probe_url() {
+  local listen="${ZAKO_FE_LISTEN:-}" env_file="${ZAKO_FE_ENV_FILE:-$HOME/.config/zako/fe.env}"
+  if [ -z "$listen" ] && [ -r "$env_file" ]; then
+    listen="$(awk -F= '/^ZAKO_FE_LISTEN=/{sub(/^[^=]*=/,""); print; exit}' "$env_file")"
+  fi
+  listen="${listen:-127.0.0.1:8990}"
+  local host port
+  if [[ "$listen" =~ ^\[([^]]+)\]:([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"
+  else
+    host="${listen%:*}"; port="${listen##*:}"
+  fi
+  case "$host" in
+    0.0.0.0|"") host="127.0.0.1" ;;
+    ::) host="::1" ;;
+  esac
+  if [[ "$host" == *:* ]]; then
+    printf 'http://[%s]:%s/ready' "$host" "$port"
+  else
+    printf 'http://%s:%s/ready' "$host" "$port"
+  fi
+}
+HEALTH_PROBE="${ZAKO_FE_HEALTH_PROBE:-curl -fsS --max-time 2 $(resolve_fe_probe_url)}" 
 HEALTH_ATTEMPTS="${ZAKO_FE_HEALTH_ATTEMPTS:-10}"
 HEALTH_INTERVAL="${ZAKO_FE_HEALTH_INTERVAL:-1}"
 REVISION=""
@@ -54,7 +76,16 @@ if [ "${actual_sha,,}" != "$EXPECTED_SHA256" ]; then
   exit 1
 fi
 
-RELEASES="$DEPLOY_ROOT/releases"
+EXPECTED_SHA256="${EXPECTED_SHA256,,}"
+if [[ ! "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "deploy-fe: invalid SHA-256 digest (expected 64 hex chars)" >&2
+  exit 2
+fi
+mkdir -p "$DEPLOY_ROOT"
+exec {LOCK_FD}>"$DEPLOY_ROOT/.deploy.lock"
+flock -n "$LOCK_FD" || { echo "deploy-fe: another deploy/rollback is already running for $DEPLOY_ROOT" >&2; exit 1; }
+export ZAKO_DEPLOY_LOCK_HELD=1
+RELEASES="$DEPLOY_ROOT/releases" 
 CURRENT="$DEPLOY_ROOT/current"
 PREVIOUS="$DEPLOY_ROOT/previous"
 
