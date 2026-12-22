@@ -731,11 +731,18 @@ html, body {
   min-width: 0;
   max-width: 100%;
 }
+.reveal-banner {
+  align-items: flex-end;
+}
 .reveal-copy {
   flex: 1 1 240px;
 }
 .reveal-code, #new-key-secret {
-  display: block;
+  display: flex;
+  align-items: center;
+  min-height: 38px;
+  padding: 8px 12px;
+  line-height: 1.35;
   max-width: 100%;
   overflow-wrap: anywhere;
   word-break: break-all;
@@ -745,9 +752,19 @@ html, body {
 }
 .reveal-actions {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 8px;
   flex-shrink: 0;
+}
+.reveal-actions button,
+.reveal-actions .btn {
+  min-height: 38px;
+  padding: 0 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
 }
 .table-wrap, pre, .pi-cmd-code, .pi-preview-code, .connection-disclosure-body pre {
   max-width: 100%;

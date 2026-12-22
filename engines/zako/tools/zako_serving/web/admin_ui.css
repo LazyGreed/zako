@@ -1041,9 +1041,9 @@ input:focus, select:focus {
   background: var(--paper-alt);
   padding: 14px 18px;
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: space-between;
-  gap: 16px;
+  gap: 10px 12px;
   flex-wrap: wrap;
 }
 .reveal-copy p { margin: 4px 0 8px; font-size: 13px; color: var(--graphite); }
