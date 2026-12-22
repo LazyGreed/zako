@@ -131,10 +131,7 @@
     Z.hideKeyRevealBanner();
     const pwInput = document.getElementById("admin-login-pw");
     if (pwInput) pwInput.value = "";
-    const totpWrap = document.getElementById("admin-login-totp-wrap");
-    const totpInput = document.getElementById("admin-login-totp");
-    if (totpWrap) { totpWrap.hidden = true; totpWrap.classList.remove("is-required-highlight"); }
-    if (totpInput) totpInput.value = "";
+    if (typeof closeAdminTotpModal === "function") closeAdminTotpModal(false);
     showAuthGate(reason || "");
   }
 
@@ -286,43 +283,234 @@
 
     const loginForm = document.getElementById("auth-login-form");
 
+    // --- Admin 6-digit 2FA modal controller (auto-verifies on 6th digit) ---
+    let pendingAdminCreds = null;
+    let adminTotpInFlight = false;
+    const adminTotpModal = document.getElementById("admin-totp-modal");
+    const adminTotpGrid = document.getElementById("admin-totp-otp-grid");
+    const adminTotpBoxes = adminTotpGrid ? Array.from(adminTotpGrid.querySelectorAll(".otp-digit")) : [];
+    const adminTotpErrorEl = document.getElementById("admin-totp-modal-error");
+    const adminTotpStatusEl = document.getElementById("admin-totp-modal-status");
+    const adminTotpAccountEl = document.getElementById("admin-totp-modal-account");
+    const adminTotpCancelBtn = document.getElementById("admin-totp-modal-cancel");
+    const adminTotpCloseBtn = document.getElementById("admin-totp-modal-close");
+
+    function syncAdminOtpClasses() {
+      for (const box of adminTotpBoxes) {
+        box.classList.toggle("is-filled", box.value.length === 1);
+      }
+    }
+
+    function clearAdminOtpBoxes() {
+      for (const box of adminTotpBoxes) {
+        box.value = "";
+        box.classList.remove("is-filled");
+      }
+    }
+
+    function setAdminTotpBusy(busy) {
+      adminTotpInFlight = busy;
+      for (const box of adminTotpBoxes) box.disabled = busy;
+      if (adminTotpCancelBtn) adminTotpCancelBtn.disabled = busy;
+      if (adminTotpCloseBtn) adminTotpCloseBtn.disabled = busy;
+      if (adminTotpStatusEl) adminTotpStatusEl.hidden = !busy;
+    }
+
+    function openAdminTotpModal(creds) {
+      pendingAdminCreds = creds;
+      clearAdminOtpBoxes();
+      setAdminTotpBusy(false);
+      if (adminTotpGrid) adminTotpGrid.classList.remove("is-error", "is-shake");
+      if (adminTotpErrorEl) {
+        adminTotpErrorEl.textContent = "";
+        adminTotpErrorEl.hidden = true;
+      }
+      if (adminTotpAccountEl) adminTotpAccountEl.textContent = creds.identifier || "your account";
+      if (adminTotpModal) adminTotpModal.hidden = false;
+      requestAnimationFrame(() => {
+        if (adminTotpBoxes[0]) adminTotpBoxes[0].focus();
+      });
+    }
+
+    function closeAdminTotpModal(returnFocus) {
+      if (adminTotpInFlight) return;
+      pendingAdminCreds = null;
+      clearAdminOtpBoxes();
+      if (adminTotpGrid) adminTotpGrid.classList.remove("is-error", "is-shake");
+      if (adminTotpErrorEl) {
+        adminTotpErrorEl.textContent = "";
+        adminTotpErrorEl.hidden = true;
+      }
+      if (adminTotpStatusEl) adminTotpStatusEl.hidden = true;
+      if (adminTotpModal) adminTotpModal.hidden = true;
+      if (returnFocus) {
+        const btn = document.getElementById("admin-login-submit");
+        if (btn) btn.focus();
+      }
+    }
+
+    async function completeAdminLoginSuccess(loginRes, password) {
+      if (loginRes && loginRes.must_change_password) {
+        document.getElementById("auth-gate").hidden = true;
+        document.getElementById("dashboard").hidden = true;
+        const fpwGate = document.getElementById("admin-force-pw");
+        const curInput = document.getElementById("admin-fpw-current");
+        if (curInput) curInput.value = password;
+        if (fpwGate) fpwGate.hidden = false;
+        const newInput = document.getElementById("admin-fpw-new");
+        if (newInput) newInput.focus();
+        return;
+      }
+      await verifySessionAndEnter(false);
+    }
+
+    async function submitAdminTotpCode(code) {
+      if (adminTotpInFlight || !pendingAdminCreds || code.length !== 6) return;
+      const creds = pendingAdminCreds;
+      if (adminTotpGrid) adminTotpGrid.classList.remove("is-error", "is-shake");
+      if (adminTotpErrorEl) adminTotpErrorEl.hidden = true;
+      setAdminTotpBusy(true);
+      try {
+        const loginRes = await apiRequest(
+          "POST",
+          "/auth/login",
+          { identifier: creds.identifier, password: creds.password, totp_code: code },
+          ""
+        );
+        setAdminTotpBusy(false);
+        closeAdminTotpModal(false);
+        await completeAdminLoginSuccess(loginRes, creds.password);
+      } catch (err) {
+        setAdminTotpBusy(false);
+        clearAdminOtpBoxes();
+        if (adminTotpGrid) {
+          adminTotpGrid.classList.add("is-error");
+          adminTotpGrid.classList.remove("is-shake");
+          void adminTotpGrid.offsetWidth;
+          adminTotpGrid.classList.add("is-shake");
+        }
+        if (adminTotpErrorEl) {
+          adminTotpErrorEl.textContent = err.message || "Invalid authentication code. Please try again.";
+          adminTotpErrorEl.hidden = false;
+        }
+        if (adminTotpBoxes[0]) adminTotpBoxes[0].focus();
+      }
+    }
+
+    function applyAdminOtpDigits(startIdx, rawText) {
+      const digits = String(rawText || "").replace(/\D/g, "").slice(0, 6);
+      if (!digits) return;
+      if (adminTotpGrid) adminTotpGrid.classList.remove("is-error", "is-shake");
+      if (adminTotpErrorEl) adminTotpErrorEl.hidden = true;
+      const base = digits.length >= 6 ? 0 : startIdx;
+      for (let i = 0; i < digits.length && base + i < adminTotpBoxes.length; i++) {
+        adminTotpBoxes[base + i].value = digits[i];
+      }
+      syncAdminOtpClasses();
+      const fullCode = adminTotpBoxes.map((b) => b.value).join("");
+      if (fullCode.length === 6) {
+        submitAdminTotpCode(fullCode);
+        return;
+      }
+      const nextIdx = Math.min(base + digits.length, adminTotpBoxes.length - 1);
+      adminTotpBoxes[nextIdx].focus();
+    }
+
+    adminTotpBoxes.forEach((box, idx) => {
+      box.addEventListener("focus", () => box.select());
+      box.addEventListener("input", () => {
+        if (adminTotpInFlight) return;
+        const digits = box.value.replace(/\D/g, "");
+        if (!digits) {
+          box.value = "";
+          syncAdminOtpClasses();
+          return;
+        }
+        if (digits.length > 1) {
+          applyAdminOtpDigits(idx, digits);
+          return;
+        }
+        box.value = digits;
+        if (adminTotpGrid) adminTotpGrid.classList.remove("is-error", "is-shake");
+        if (adminTotpErrorEl) adminTotpErrorEl.hidden = true;
+        syncAdminOtpClasses();
+        const fullCode = adminTotpBoxes.map((b) => b.value).join("");
+        if (fullCode.length === 6) {
+          submitAdminTotpCode(fullCode);
+        } else if (idx < adminTotpBoxes.length - 1) {
+          adminTotpBoxes[idx + 1].focus();
+        }
+      });
+      box.addEventListener("keydown", (e) => {
+        if (adminTotpInFlight) {
+          e.preventDefault();
+          return;
+        }
+        if (e.key === "Backspace") {
+          if (box.value) {
+            box.value = "";
+            syncAdminOtpClasses();
+            e.preventDefault();
+          } else if (idx > 0) {
+            e.preventDefault();
+            adminTotpBoxes[idx - 1].value = "";
+            syncAdminOtpClasses();
+            adminTotpBoxes[idx - 1].focus();
+          }
+        } else if (e.key === "ArrowLeft" && idx > 0) {
+          e.preventDefault();
+          adminTotpBoxes[idx - 1].focus();
+        } else if (e.key === "ArrowRight" && idx < adminTotpBoxes.length - 1) {
+          e.preventDefault();
+          adminTotpBoxes[idx + 1].focus();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          closeAdminTotpModal(true);
+        } else if (
+          e.key.length === 1 &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey &&
+          !/^[0-9]$/.test(e.key)
+        ) {
+          e.preventDefault();
+        }
+      });
+      box.addEventListener("paste", (e) => {
+        e.preventDefault();
+        if (adminTotpInFlight) return;
+        const pasted = (e.clipboardData || window.clipboardData)?.getData("text") || "";
+        applyAdminOtpDigits(idx, pasted);
+      });
+    });
+
+    if (adminTotpCancelBtn) adminTotpCancelBtn.addEventListener("click", () => closeAdminTotpModal(true));
+    if (adminTotpCloseBtn) adminTotpCloseBtn.addEventListener("click", () => closeAdminTotpModal(true));
+    if (adminTotpModal) {
+      adminTotpModal.addEventListener("click", (e) => {
+        if (e.target === adminTotpModal) closeAdminTotpModal(true);
+      });
+    }
+
     if (loginForm) {
       loginForm.addEventListener("submit", async (e) => {
         e.preventDefault();
         const errEl = document.getElementById("admin-login-error");
         const submitBtn = document.getElementById("admin-login-submit");
         errEl.hidden = true;
-        const identifier = document.getElementById("admin-login-id").value.trim();
-        const password = document.getElementById("admin-login-pw").value;
-        const totpCode = document.getElementById("admin-login-totp").value.trim();
-        const payload = { identifier, password };
-        if (totpCode) payload.totp_code = totpCode;
+        const creds = {
+          identifier: document.getElementById("admin-login-id").value.trim(),
+          password: document.getElementById("admin-login-pw").value,
+        };
 
         submitBtn.disabled = true;
-        submitBtn.textContent = "Signing in…";
+        submitBtn.textContent = "Checking…";
         try {
-          const loginRes = await apiRequest("POST", "/auth/login", payload, "");
-          document.getElementById("admin-login-totp").value = "";
-          document.getElementById("admin-login-totp-wrap").hidden = true;
-          document.getElementById("admin-login-totp-wrap").classList.remove("is-required-highlight");
-          if (loginRes && loginRes.must_change_password) {
-            document.getElementById("auth-gate").hidden = true;
-            document.getElementById("dashboard").hidden = true;
-            const fpwGate = document.getElementById("admin-force-pw");
-            const curInput = document.getElementById("admin-fpw-current");
-            if (curInput) curInput.value = password;
-            if (fpwGate) fpwGate.hidden = false;
-            const newInput = document.getElementById("admin-fpw-new");
-            if (newInput) newInput.focus();
-            return;
-          }
-          await verifySessionAndEnter(false);
+          const loginRes = await apiRequest("POST", "/auth/login", creds, "");
+          await completeAdminLoginSuccess(loginRes, creds.password);
         } catch (err) {
           if (err.code === "totp_required") {
-            document.getElementById("admin-login-totp-wrap").hidden = false; document.getElementById("admin-login-totp-wrap").classList.add("is-required-highlight");
-            errEl.textContent = err.message || "Enter your 6-digit 2FA code.";
-            errEl.hidden = false;
-            document.getElementById("admin-login-totp").focus();
+            openAdminTotpModal(creds);
           } else {
             errEl.textContent = err.message || "Sign in failed.";
             errEl.hidden = false;

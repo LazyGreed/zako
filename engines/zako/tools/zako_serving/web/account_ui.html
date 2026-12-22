@@ -58,10 +58,6 @@
           <span>Password</span>
           <input id="login-pw" type="password" autocomplete="current-password" placeholder="••••••••" required>
         </label>
-        <label id="login-totp-wrap" class="field" hidden>
-          <span>2FA authentication code</span>
-          <input id="login-totp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="6-digit code">
-        </label>
         <div id="login-error" class="error-box" role="alert" hidden></div>
         <div class="auth-actions">
           <button id="login-submit" class="btn primary" type="submit">Sign in</button>
@@ -458,6 +454,41 @@
         </div>
 
       </main>
+    </div>
+  </div>
+
+
+  <!-- 2FA VERIFICATION MODAL (6-digit auto-submit) -->
+  <div id="totp-modal" class="modal-overlay" hidden>
+    <div class="modal-dialog modal-sm" role="dialog" aria-modal="true" aria-labelledby="totp-modal-title">
+      <div class="modal-head">
+        <div>
+          <span class="index-label">Two-Factor Authentication</span>
+          <h2 id="totp-modal-title" class="modal-title">Enter 6-digit code</h2>
+        </div>
+        <button id="totp-modal-close" class="modal-close" type="button" aria-label="Close">&times;</button>
+      </div>
+      <p class="totp-modal-lead">
+        Enter the 6-digit verification code from your authenticator app for <span id="totp-modal-account" class="totp-modal-account"></span>.
+      </p>
+      <div id="totp-otp-grid" class="otp-grid" role="group" aria-label="6-digit authentication code">
+        <input class="otp-digit" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="1" autocomplete="one-time-code" aria-label="Digit 1 of 6" data-otp-idx="0">
+        <input class="otp-digit" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="1" autocomplete="off" aria-label="Digit 2 of 6" data-otp-idx="1">
+        <input class="otp-digit" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="1" autocomplete="off" aria-label="Digit 3 of 6" data-otp-idx="2">
+        <span class="otp-sep" aria-hidden="true">&ndash;</span>
+        <input class="otp-digit" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="1" autocomplete="off" aria-label="Digit 4 of 6" data-otp-idx="3">
+        <input class="otp-digit" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="1" autocomplete="off" aria-label="Digit 5 of 6" data-otp-idx="4">
+        <input class="otp-digit" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="1" autocomplete="off" aria-label="Digit 6 of 6" data-otp-idx="5">
+      </div>
+      <div id="totp-modal-status" class="totp-modal-status" hidden aria-live="polite">
+        <span class="totp-spinner" aria-hidden="true"></span>
+        <span>Verifying code…</span>
+      </div>
+      <div id="totp-modal-error" class="error-box" role="alert" hidden></div>
+      <p class="totp-modal-hint">Signs in automatically as soon as the 6th digit is entered.</p>
+      <div class="modal-actions">
+        <button id="totp-modal-cancel" class="btn ghost btn-sm" type="button">Back to sign in</button>
+      </div>
     </div>
   </div>
 

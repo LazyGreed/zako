@@ -539,42 +539,238 @@
     keysSearch.addEventListener("input", renderKeysTable);
   }
 
-  $("login-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    $("login-error").hidden = true;
-    const payload = {
-      identifier: $("login-id").value.trim(),
-      password: $("login-pw").value,
-    };
-    const totpVal = $("login-totp").value.trim();
-    if (totpVal) {
-      payload.totp_code = totpVal;
+  // --- 6-digit 2FA modal controller (auto-verifies on 6th digit) ---
+  let pendingLoginCreds = null;
+  let totpInFlight = false;
+  const totpModal = $("totp-modal");
+  const totpGrid = $("totp-otp-grid");
+  const totpBoxes = totpGrid ? Array.from(totpGrid.querySelectorAll(".otp-digit")) : [];
+  const totpErrorEl = $("totp-modal-error");
+  const totpStatusEl = $("totp-modal-status");
+  const totpAccountEl = $("totp-modal-account");
+  const totpCancelBtn = $("totp-modal-cancel");
+  const totpCloseBtn = $("totp-modal-close");
+
+  function syncOtpBoxClasses() {
+    for (const box of totpBoxes) {
+      box.classList.toggle("is-filled", box.value.length === 1);
     }
+  }
+
+  function clearOtpBoxes() {
+    for (const box of totpBoxes) {
+      box.value = "";
+      box.classList.remove("is-filled");
+    }
+  }
+
+  function setTotpBusy(busy) {
+    totpInFlight = busy;
+    for (const box of totpBoxes) box.disabled = busy;
+    if (totpCancelBtn) totpCancelBtn.disabled = busy;
+    if (totpCloseBtn) totpCloseBtn.disabled = busy;
+    if (totpStatusEl) totpStatusEl.hidden = !busy;
+  }
+
+  function openTotpModal(creds) {
+    pendingLoginCreds = creds;
+    clearOtpBoxes();
+    setTotpBusy(false);
+    if (totpGrid) totpGrid.classList.remove("is-error", "is-shake");
+    if (totpErrorEl) {
+      totpErrorEl.textContent = "";
+      totpErrorEl.hidden = true;
+    }
+    if (totpAccountEl) totpAccountEl.textContent = creds.identifier || "your account";
+    if (totpModal) totpModal.hidden = false;
+    requestAnimationFrame(() => {
+      if (totpBoxes[0]) totpBoxes[0].focus();
+    });
+  }
+
+  function closeTotpModal(returnFocus) {
+    if (totpInFlight) return;
+    pendingLoginCreds = null;
+    clearOtpBoxes();
+    if (totpGrid) totpGrid.classList.remove("is-error", "is-shake");
+    if (totpErrorEl) {
+      totpErrorEl.textContent = "";
+      totpErrorEl.hidden = true;
+    }
+    if (totpStatusEl) totpStatusEl.hidden = true;
+    if (totpModal) totpModal.hidden = true;
+    if (returnFocus) {
+      const btn = $("login-submit");
+      if (btn) btn.focus();
+    }
+  }
+
+  async function submitTotpCode(code) {
+    if (totpInFlight || !pendingLoginCreds || code.length !== 6) return;
+    const creds = pendingLoginCreds;
+    if (totpGrid) totpGrid.classList.remove("is-error", "is-shake");
+    if (totpErrorEl) totpErrorEl.hidden = true;
+    setTotpBusy(true);
     try {
       const res = await api("/auth/login", {
         method: "POST",
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          identifier: creds.identifier,
+          password: creds.password,
+          totp_code: code,
+        }),
       });
-      $("login-totp").value = "";
-      $("login-totp-wrap").hidden = true;
-      $("login-totp-wrap").classList.remove("is-required-highlight");
+      setTotpBusy(false);
+      closeTotpModal(false);
       if (res.must_change_password) {
-        $("fpw-current").value = $("login-pw").value;
+        $("fpw-current").value = creds.password;
+        setView("force-pw");
+      } else {
+        await loadMe();
+      }
+    } catch (err) {
+      setTotpBusy(false);
+      clearOtpBoxes();
+      if (totpGrid) {
+        totpGrid.classList.add("is-error");
+        totpGrid.classList.remove("is-shake");
+        void totpGrid.offsetWidth;
+        totpGrid.classList.add("is-shake");
+      }
+      if (totpErrorEl) {
+        totpErrorEl.textContent = err.message || "Invalid authentication code. Please try again.";
+        totpErrorEl.hidden = false;
+      }
+      if (totpBoxes[0]) totpBoxes[0].focus();
+    }
+  }
+
+  function applyOtpDigits(startIdx, rawText) {
+    const digits = String(rawText || "").replace(/\D/g, "").slice(0, 6);
+    if (!digits) return;
+    if (totpGrid) totpGrid.classList.remove("is-error", "is-shake");
+    if (totpErrorEl) totpErrorEl.hidden = true;
+    const base = digits.length >= 6 ? 0 : startIdx;
+    for (let i = 0; i < digits.length && base + i < totpBoxes.length; i++) {
+      totpBoxes[base + i].value = digits[i];
+    }
+    syncOtpBoxClasses();
+    const fullCode = totpBoxes.map((b) => b.value).join("");
+    if (fullCode.length === 6) {
+      submitTotpCode(fullCode);
+      return;
+    }
+    const nextIdx = Math.min(base + digits.length, totpBoxes.length - 1);
+    totpBoxes[nextIdx].focus();
+  }
+
+  totpBoxes.forEach((box, idx) => {
+    box.addEventListener("focus", () => box.select());
+    box.addEventListener("input", () => {
+      if (totpInFlight) return;
+      const digits = box.value.replace(/\D/g, "");
+      if (!digits) {
+        box.value = "";
+        syncOtpBoxClasses();
+        return;
+      }
+      if (digits.length > 1) {
+        applyOtpDigits(idx, digits);
+        return;
+      }
+      box.value = digits;
+      if (totpGrid) totpGrid.classList.remove("is-error", "is-shake");
+      if (totpErrorEl) totpErrorEl.hidden = true;
+      syncOtpBoxClasses();
+      const fullCode = totpBoxes.map((b) => b.value).join("");
+      if (fullCode.length === 6) {
+        submitTotpCode(fullCode);
+      } else if (idx < totpBoxes.length - 1) {
+        totpBoxes[idx + 1].focus();
+      }
+    });
+    box.addEventListener("keydown", (e) => {
+      if (totpInFlight) {
+        e.preventDefault();
+        return;
+      }
+      if (e.key === "Backspace") {
+        if (box.value) {
+          box.value = "";
+          syncOtpBoxClasses();
+          e.preventDefault();
+        } else if (idx > 0) {
+          e.preventDefault();
+          totpBoxes[idx - 1].value = "";
+          syncOtpBoxClasses();
+          totpBoxes[idx - 1].focus();
+        }
+      } else if (e.key === "ArrowLeft" && idx > 0) {
+        e.preventDefault();
+        totpBoxes[idx - 1].focus();
+      } else if (e.key === "ArrowRight" && idx < totpBoxes.length - 1) {
+        e.preventDefault();
+        totpBoxes[idx + 1].focus();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        closeTotpModal(true);
+      } else if (
+        e.key.length === 1 &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !/^[0-9]$/.test(e.key)
+      ) {
+        e.preventDefault();
+      }
+    });
+    box.addEventListener("paste", (e) => {
+      e.preventDefault();
+      if (totpInFlight) return;
+      const pasted = (e.clipboardData || window.clipboardData)?.getData("text") || "";
+      applyOtpDigits(idx, pasted);
+    });
+  });
+
+  if (totpCancelBtn) totpCancelBtn.addEventListener("click", () => closeTotpModal(true));
+  if (totpCloseBtn) totpCloseBtn.addEventListener("click", () => closeTotpModal(true));
+  if (totpModal) {
+    totpModal.addEventListener("click", (e) => {
+      if (e.target === totpModal) closeTotpModal(true);
+    });
+  }
+
+  $("login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("login-error").hidden = true;
+    const submitBtn = $("login-submit");
+    const creds = {
+      identifier: $("login-id").value.trim(),
+      password: $("login-pw").value,
+    };
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Checking…";
+    try {
+      const res = await api("/auth/login", {
+        method: "POST",
+        body: JSON.stringify(creds),
+      });
+      if (res.must_change_password) {
+        $("fpw-current").value = creds.password;
         setView("force-pw");
       } else {
         await loadMe();
       }
     } catch (err) {
       if (err.code === "totp_required") {
-        $("login-totp-wrap").hidden = false;
-        $("login-totp-wrap").classList.add("is-required-highlight");
-        $("login-error").textContent = err.message || "Enter your 6-digit 2FA code to continue.";
-        $("login-error").hidden = false;
-        $("login-totp").focus();
+        openTotpModal(creds);
         return;
       }
       $("login-error").textContent = err.message;
       $("login-error").hidden = false;
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Sign in";
     }
   });
 
@@ -777,9 +973,7 @@
     loggingOut = false;
     $("new-key-banner").hidden = true;
     $("totp-setup-box").hidden = true;
-    $("login-totp").value = "";
-    $("login-totp-wrap").hidden = true;
-    $("login-totp-wrap").classList.remove("is-required-highlight");
+    closeTotpModal(false);
     setView("login");
   });
 

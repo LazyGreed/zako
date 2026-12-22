@@ -1198,7 +1198,20 @@ pub fn handle_admin_route_with_peer(
             ));
         }
         if user.totp_enabled {
-            let code = body.get("totp_code").and_then(Value::as_str).unwrap_or("");
+            let code = body
+                .get("totp_code")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if code.is_empty() {
+                return Some(json_response(
+                    StatusCode::UNAUTHORIZED,
+                    json!({"error": {
+                        "code": "totp_required", "totp_required": true,
+                        "message": "Enter a valid 6-digit authentication code."
+                    }}).to_string(),
+                ));
+            }
             let secret = user.totp_secret.as_deref().unwrap_or("");
             let now = unix_now_f64() as i64;
             match verify_and_consume_totp(store, &user.id, secret, code, now.max(0) as u64) {
@@ -1209,7 +1222,7 @@ pub fn handle_admin_route_with_peer(
                         StatusCode::UNAUTHORIZED,
                         json!({"error": {
                             "code": "totp_required", "totp_required": true,
-                            "message": "Enter a valid 6-digit authentication code."
+                            "message": "Invalid authentication code. Please try again."
                         }}).to_string(),
                     ));
                 }
@@ -3980,6 +3993,35 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         }
         assert!(saw_429, "repeated TOTP failures must trigger 429 rate limit");
+    }
+
+    #[tokio::test]
+    async fn totp_step1_challenge_without_code_does_not_burn_rate_limit() {
+        let state = login_fixture();
+        let store = state.store.as_ref().unwrap();
+        store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE users SET totp_enabled = 1, totp_secret = 'JBSWY3DPEHPK3PXP' WHERE username = 'https_user'",
+                [],
+            )?;
+            Ok(())
+        }).unwrap();
+        let uri: Uri = "/auth/login".parse().unwrap();
+        let body = Bytes::from(json!({"username": "https_user", "password": "correct-horse-battery"}).to_string());
+        let peer: std::net::IpAddr = "203.0.113.56".parse().unwrap();
+        for _ in 0..(LOGIN_MAX_FAILURES + 2) {
+            let resp = handle_admin_route_with_peer(
+                Arc::clone(&state),
+                &Method::POST,
+                "/auth/login",
+                &uri,
+                &HeaderMap::new(),
+                &body,
+                Some(peer),
+            )
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
     }
 
     #[tokio::test]
