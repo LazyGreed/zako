@@ -173,7 +173,7 @@ public:
     std::vector<std::vector<int32_t>>        slot_cached_tokens;
     std::vector<int>                         slot_global_cap;
     double                                   kv_budget_gib = 0.0;
-    int                                      assistant_slot = -1;
+    int                                      max_batch_tokens = DFlash2Assistant::kMaxDraftTokens;
     __nv_bfloat16** d_batch_k_ptrs_all = nullptr; // [num_layers * max_slots]
     __nv_bfloat16** d_batch_v_ptrs_all = nullptr; // [num_layers * max_slots]
     uint8_t**       d_batch_k_fp8_ptrs_all   = nullptr;
@@ -411,9 +411,8 @@ public:
         if (slot < static_cast<int>(slot_v_scales_fp4.size()))  free_vec(slot_v_scales_fp4[slot]);
         if (slot < static_cast<int>(slot_cached_tokens.size())) slot_cached_tokens[slot].clear();
         slot_global_cap[slot] = 0;
-        if (assistant_slot == slot) {
-            assistant.reset_context();
-            assistant_slot = -1;
+        if (assistant.loaded) {
+            assistant.free_slot(slot);
         }
         if (slot == 0 && kv_mode == KvMode::BF16) {
             k_caches.clear();
@@ -626,8 +625,10 @@ public:
             k_caches = slot_k_caches[0];
             v_caches = slot_v_caches[0];
         }
+        chunk_cap = std::max(chunk_cap, DFlash2Assistant::kMaxDraftTokens);
+        max_batch_tokens = std::max(max_slots, DFlash2Assistant::kMaxDraftTokens);
         size_t total_kv_bytes = kv_bytes_for_cap(slot_global_cap[0]);
-        size_t batch_ptr_n = static_cast<size_t>(cfg.num_layers) * max_slots;
+        size_t batch_ptr_n = static_cast<size_t>(cfg.num_layers) * max_batch_tokens;
         if (kv_mode == KvMode::FP8) {
             d_batch_k_fp8_ptrs_all  = gpu_alloc<uint8_t*>(batch_ptr_n);
             d_batch_v_fp8_ptrs_all  = gpu_alloc<uint8_t*>(batch_ptr_n);
@@ -656,7 +657,7 @@ public:
             h_batch_k_ptrs.resize(batch_ptr_n, nullptr);
             h_batch_v_ptrs.resize(batch_ptr_n, nullptr);
         }
-        d_batch_positions  = gpu_alloc<int>(max_slots);
+        d_batch_positions  = gpu_alloc<int>(max_batch_tokens);
         d_pos_start        = gpu_alloc<int>(1);
 
         d_tok_ids  = gpu_alloc<int32_t>(chunk_cap);
@@ -670,16 +671,16 @@ public:
         d_proj_out = gpu_alloc<float>(static_cast<size_t>(chunk_cap) * D);
         d_mlp_gate = gpu_alloc<float>(static_cast<size_t>(chunk_cap) * I);
         d_mlp_up   = gpu_alloc<float>(static_cast<size_t>(chunk_cap) * I);
-        d_logits   = gpu_alloc<float>(static_cast<size_t>(std::max(16, max_slots)) * cfg.vocab_size);
+        d_logits   = gpu_alloc<float>(static_cast<size_t>(max_batch_tokens) * cfg.vocab_size);
 
         d_x_bf16   = gpu_alloc<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * I);
         d_w_bf16   = gpu_alloc<__nv_bfloat16>(static_cast<size_t>(I) * D);
 
         d_am_val   = gpu_alloc<float>(128);
         d_am_idx   = gpu_alloc<int32_t>(128);
-        d_am_out   = gpu_alloc<int32_t>(16);
+        d_am_out   = gpu_alloc<int32_t>(max_batch_tokens);
 
-        h_logits.resize(static_cast<size_t>(DFlash2Assistant::kBlockSize) * cfg.vocab_size);
+        h_logits.resize(static_cast<size_t>(max_batch_tokens) * cfg.vocab_size);
 
         fp4_lt.init(chunk_cap, cfg.vocab_size, std::max(cfg.intermediate_size, 5 * cfg.hidden_size));
         if (fp4_lt.ready) {
@@ -704,6 +705,7 @@ public:
         }
         if (!assistant_path.empty()) {
             assistant.load(assistant_path, chunk_cap, &fp4_lt, stream);
+            if (assistant.loaded) assistant.init_slots(max_slots);
         }
         if (!vision_path.empty()) {
             vision.load(vision_path);
@@ -924,11 +926,13 @@ public:
         run_body();
     }
 
-    // Batched decode across B active slots simultaneously in ONE FP4 Tensor Core pass!
-    void forward_batched_decode(const int* slots, const int32_t* h_tokens, const int* h_positions, int B) {
+    // Batched decode (AR or Batched DFlash-2 verify) across B tokens in ONE FP4 Tensor Core pass!
+    void forward_batched_decode(const int* slots, const int32_t* h_tokens, const int* h_positions, int B, bool capture_dflash = false) {
         const int D = cfg.hidden_size;
         const int I = cfg.intermediate_size;
         const float attn_scale = cfg.attn_scale();
+        const size_t stride = static_cast<size_t>(max_batch_tokens);
+        const size_t n_ptrs = static_cast<size_t>(cfg.num_layers) * stride;
 
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
             d_tok_ids, h_tokens, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -936,7 +940,7 @@ public:
             d_batch_positions, h_positions, B * sizeof(int), cudaMemcpyHostToDevice, stream));
         if (kv_mode == KvMode::FP8) {
             for (int l = 0; l < cfg.num_layers; ++l) {
-                size_t base = static_cast<size_t>(l) * max_slots;
+                size_t base = static_cast<size_t>(l) * stride;
                 for (int b = 0; b < B; ++b) {
                     h_batch_k_fp8_ptrs[base + b]  = slot_k_caches_fp8[slots[b]][l];
                     h_batch_v_fp8_ptrs[base + b]  = slot_v_caches_fp8[slots[b]][l];
@@ -944,7 +948,6 @@ public:
                     h_batch_vs_fp8_ptrs[base + b] = slot_v_scales_fp8[slots[b]][l];
                 }
             }
-            size_t n_ptrs = static_cast<size_t>(cfg.num_layers) * max_slots;
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                 d_batch_k_fp8_ptrs_all, h_batch_k_fp8_ptrs.data(),
                 n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
@@ -959,7 +962,7 @@ public:
                 n_ptrs * sizeof(float*), cudaMemcpyHostToDevice, stream));
         } else if (kv_mode == KvMode::NVFP4_MIXED) {
             for (int l = 0; l < cfg.num_layers; ++l) {
-                size_t base = static_cast<size_t>(l) * max_slots;
+                size_t base = static_cast<size_t>(l) * stride;
                 if (cfg.is_sliding_layer(l)) {
                     for (int b = 0; b < B; ++b) {
                         h_batch_k_ptrs[base + b] = slot_k_caches[slots[b]][l];
@@ -974,7 +977,6 @@ public:
                     }
                 }
             }
-            size_t n_ptrs = static_cast<size_t>(cfg.num_layers) * max_slots;
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                 d_batch_k_ptrs_all, h_batch_k_ptrs.data(),
                 n_ptrs * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
@@ -995,7 +997,7 @@ public:
                 n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
         } else {
             for (int l = 0; l < cfg.num_layers; ++l) {
-                size_t base = static_cast<size_t>(l) * max_slots;
+                size_t base = static_cast<size_t>(l) * stride;
                 for (int b = 0; b < B; ++b) {
                     h_batch_k_ptrs[base + b] = slot_k_caches[slots[b]][l];
                     h_batch_v_ptrs[base + b] = slot_v_caches[slots[b]][l];
@@ -1003,15 +1005,16 @@ public:
             }
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                 d_batch_k_ptrs_all, h_batch_k_ptrs.data(),
-                static_cast<size_t>(cfg.num_layers) * max_slots * sizeof(__nv_bfloat16*),
+                n_ptrs * sizeof(__nv_bfloat16*),
                 cudaMemcpyHostToDevice, stream));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                 d_batch_v_ptrs_all, h_batch_v_ptrs.data(),
-                static_cast<size_t>(cfg.num_layers) * max_slots * sizeof(__nv_bfloat16*),
+                n_ptrs * sizeof(__nv_bfloat16*),
                 cudaMemcpyHostToDevice, stream));
         }
 
-        auto bgit = batched_graphs.find(B);
+        const int gkey = (B << 1) | (capture_dflash ? 1 : 0);
+        auto bgit = batched_graphs.find(gkey);
         if (bgit != batched_graphs.end()) {
             GLIMMER_CUDA_CHECK(cudaGraphLaunch(bgit->second, stream));
             return;
@@ -1035,7 +1038,7 @@ public:
             linear_nvfp4(d_normed, lw.gate_proj, d_agate, B, true);
 
             if (kv_mode == KvMode::FP8) {
-                size_t loff = static_cast<size_t>(l) * max_slots;
+                size_t loff = static_cast<size_t>(l) * stride;
                 uint8_t* const* k_ptrs  = d_batch_k_fp8_ptrs_all  + loff;
                 uint8_t* const* v_ptrs  = d_batch_v_fp8_ptrs_all  + loff;
                 float* const*   ks_ptrs = d_batch_ks_fp8_ptrs_all + loff;
@@ -1050,7 +1053,7 @@ public:
                     B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
                     kv_cap, sliding, cfg.sliding_window, attn_scale, stream);
             } else if (kv_mode == KvMode::NVFP4_MIXED && !sliding) {
-                size_t loff = static_cast<size_t>(l) * max_slots;
+                size_t loff = static_cast<size_t>(l) * stride;
                 uint8_t* const* k_ptrs  = d_batch_k_fp4_ptrs_all  + loff;
                 uint8_t* const* v_ptrs  = d_batch_v_fp4_ptrs_all  + loff;
                 uint8_t* const* ks_ptrs = d_batch_ks_fp4_ptrs_all + loff;
@@ -1063,8 +1066,8 @@ public:
                     d_q, d_agate, k_ptrs, v_ptrs, ks_ptrs, vs_ptrs, d_batch_positions, d_attn_out,
                     B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim, attn_scale, stream);
             } else {
-                __nv_bfloat16* const* k_ptrs = d_batch_k_ptrs_all + static_cast<size_t>(l) * max_slots;
-                __nv_bfloat16* const* v_ptrs = d_batch_v_ptrs_all + static_cast<size_t>(l) * max_slots;
+                __nv_bfloat16* const* k_ptrs = d_batch_k_ptrs_all + static_cast<size_t>(l) * stride;
+                __nv_bfloat16* const* v_ptrs = d_batch_v_ptrs_all + static_cast<size_t>(l) * stride;
                 launch_glimmer_batched_qk_norm_rope_kv_write(
                     d_q, d_k, d_v, k_ptrs, v_ptrs, d_batch_positions,
                     B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
@@ -1088,6 +1091,13 @@ public:
 
             launch_glimmer_centered_rmsnorm_residual_add(
                 d_proj_out, lw.post_ff_ln, d_hidden, B, D, cfg.post_norm_eps, stream);
+
+            if (capture_dflash && assistant.loaded) {
+                int fslot = DFlash2Assistant::target_layer_slot(l);
+                if (fslot >= 0) {
+                    launch_dflash2_capture_feat(d_hidden, assistant.d_target_feats, B, D, fslot, stream);
+                }
+            }
         }
 
         launch_glimmer_centered_rmsnorm(d_hidden, final_norm, d_normed, B, D, cfg.rms_norm_eps, stream, 0.0f);
@@ -1097,7 +1107,7 @@ public:
             cfg.output_mult, cfg.logit_softcap, stream);
         };
 
-        int& bst = batched_graph_state[B];
+        int& bst = batched_graph_state[gkey];
         if (bst == 0) {
             run_batched_body();
             bst = 1;
@@ -1112,7 +1122,7 @@ public:
                 if (ce == cudaSuccess && graph != nullptr) {
                     cudaGraphExec_t exec = nullptr;
                     if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess) {
-                        batched_graphs.emplace(B, exec);
+                        batched_graphs.emplace(gkey, exec);
                         bst = 2;
                         cudaGraphDestroy(graph);
                         GLIMMER_CUDA_CHECK(cudaGraphLaunch(exec, stream));
@@ -1278,19 +1288,17 @@ public:
             prefix_hit_ns = 0;
         }
         if (capture_dflash && assistant.loaded) {
+            assistant.ensure_slot(slot);
             if (match == 0) {
-                assistant.reset_context();
-                assistant_slot = slot;
-            } else if (assistant_slot == slot && assistant.ctx_frontier >= match && assistant.ctx_valid_start == 0) {
-                assistant.ctx_frontier = match;
+                assistant.reset_context_slot(slot);
+            } else if (assistant.slot_ctx_frontier[slot] >= match && assistant.slot_ctx_valid_start[slot] == 0) {
+                assistant.slot_ctx_frontier[slot] = match;
             } else if (match <= 256) {
                 match = 0;
                 prefix_hit_ns = 0;
-                assistant.reset_context();
-                assistant_slot = slot;
+                assistant.reset_context_slot(slot);
             } else {
-                assistant.reset_context();
-                assistant_slot = -1;
+                assistant.reset_context_slot(slot);
             }
         }
         return match;
@@ -1315,11 +1323,12 @@ public:
             prefix_hit_ns = 0;
         }
         if (capture_dflash && assistant.loaded) {
-            if (match == 0 || assistant.ctx_frontier < match) {
+            assistant.ensure_slot(slot);
+            if (match == 0 || assistant.slot_ctx_frontier[slot] < match || assistant.slot_ctx_valid_start[slot] != 0) {
                 match = 0;
-                assistant.reset_context();
+                assistant.reset_context_slot(slot);
             } else {
-                assistant.ctx_frontier = match;
+                assistant.slot_ctx_frontier[slot] = match;
             }
         }
         int vis_cursor = 0;
@@ -1331,7 +1340,7 @@ public:
                                capture_dflash && assistant.loaded,
                                d_vis_all, total_vis, &vis_cursor);
             if (capture_dflash && assistant.loaded) {
-                assistant.materialize_context(B, pos, stream, &fp4_lt);
+                assistant.materialize_context_slot(slot, B, pos, stream, &fp4_lt);
             }
             pos += B;
         }
@@ -2052,7 +2061,6 @@ public:
             }
             while (!g_stop_requested.load() && static_cast<int>(active.size() + prefilling.size()) < max_slots) {
                 PendingAdd pa;
-                bool more_pending = false;
                 {
                     std::lock_guard<std::mutex> lk(q_mu);
                     if (pending_adds.empty()) break;
@@ -2064,7 +2072,6 @@ public:
                     }
                     pa = std::move(pending_adds[best_idx]);
                     pending_adds.erase(pending_adds.begin() + static_cast<std::ptrdiff_t>(best_idx));
-                    more_pending = !pending_adds.empty();
                 }
 
                 std::vector<int32_t> prompt;
@@ -2154,16 +2161,16 @@ public:
                 }
 
                 if (req_vis_ptr && req_vis_tokens > 0) {
-                    bool single_dflash = !as.want_logprobs && active.empty() && prefilling.empty() && !more_pending && assistant.loaded && spec_cutoff.should_spec(1);
+                    bool use_df_vis = !as.want_logprobs && assistant.loaded;
                     auto t_pf0 = std::chrono::steady_clock::now();
-                    int cached = prefill_slot_with_prefix(sid, prompt, as.prefix_hit_ns, single_dflash, req_vis_ptr, req_vis_tokens);
+                    int cached = prefill_slot_with_prefix(sid, prompt, as.prefix_hit_ns, use_df_vis, req_vis_ptr, req_vis_tokens);
                     GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
                     double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
                     as.cached_tokens = static_cast<uint32_t>(cached);
                     as.prefill_tps   = static_cast<float>(static_cast<double>(prompt.size() - cached) / std::max(pf_s, 1e-6));
                     as.pos           = static_cast<int>(prompt.size());
                     as.t_dec0        = std::chrono::steady_clock::now();
-                    as.dflash_primed = single_dflash;
+                    as.dflash_primed = use_df_vis && (assistant.slot_ctx_frontier[sid] >= as.pos);
 
                     int32_t tok0 = sample_from_row(0, as.sp, as.rng, as.counts);
                     if (is_eos_or_eot(tok0) && should_guard_premature_eos(as)) tok0 = resample_without_eos(0, as, as.rng);
@@ -2181,16 +2188,16 @@ public:
                         finish_slot(as, false);
                         continue;
                     }
-                    if (!active.empty()) {
-                        for (auto& ex : active) ex.dflash_primed = false;
-                    }
                     active.push_back(std::move(as));
                 } else {
                     PrefillingSlot ps;
                     ps.t_pf0 = std::chrono::steady_clock::now();
-                    ps.dflash_capture = !as.want_logprobs && active.empty() && prefilling.empty() && !more_pending && assistant.loaded && spec_cutoff.should_spec(1);
+                    ps.dflash_capture = !as.want_logprobs && assistant.loaded;
                     int cached = prepare_slot_prefix(sid, prompt, as.prefix_hit_ns, ps.dflash_capture, nullptr, 0);
-                    if (ps.dflash_capture && assistant_slot != sid) ps.dflash_capture = false;
+                    if (ps.dflash_capture && cached > 0 &&
+                        (assistant.slot_ctx_frontier[sid] < cached || assistant.slot_ctx_valid_start[sid] != 0)) {
+                        ps.dflash_capture = false;
+                    }
                     ps.as = std::move(as);
                     ps.prompt = std::move(prompt);
                     ps.cached = cached;
@@ -2198,11 +2205,6 @@ public:
                     int n_tok = static_cast<int>(ps.prompt.size());
                     int snap_t = (n_tok - 1) & ~255;
                     ps.snap_target = (kv_mode == KvMode::NVFP4_MIXED && snap_t >= cfg.sliding_window && snap_t <= kMaxSnapTokens && snap_t > cached) ? snap_t : 0;
-                    if (!active.empty() || !prefilling.empty()) {
-                        for (auto& ex : active) ex.dflash_primed = false;
-                        for (auto& px : prefilling) px.dflash_capture = false;
-                        ps.dflash_capture = false;
-                    }
                     prefilling.push_back(std::move(ps));
                 }
             }
@@ -2225,11 +2227,11 @@ public:
                     B = ps.snap_target - ps.prefill_pos;
                 }
                 const bool is_last = (ps.prefill_pos + B == n_tok);
-                const bool use_df = ps.dflash_capture && assistant.loaded && active.empty() && prefilling.size() == 1;
+                const bool use_df = ps.dflash_capture && assistant.loaded;
                 forward_batch_slot(ps.as.slot_id, ps.prompt.data() + ps.prefill_pos, B, ps.prefill_pos, is_last ? 1 : 0,
                                    use_df, nullptr, 0, nullptr);
                 if (use_df) {
-                    assistant.materialize_context(B, ps.prefill_pos, stream, &fp4_lt);
+                    assistant.materialize_context_slot(ps.as.slot_id, B, ps.prefill_pos, stream, &fp4_lt);
                 }
                 ps.prefill_pos += B;
                 if (ps.snap_target > 0 && !ps.snap_saved && ps.prefill_pos == ps.snap_target) {
@@ -2245,7 +2247,7 @@ public:
                     as.prefill_tps   = static_cast<float>(static_cast<double>(n_tok - ps.cached) / std::max(pf_s, 1e-6));
                     as.pos           = n_tok;
                     as.t_dec0        = std::chrono::steady_clock::now();
-                    as.dflash_primed = use_df && (assistant_slot == as.slot_id) && (assistant.ctx_frontier >= n_tok);
+                    as.dflash_primed = use_df && (assistant.slot_ctx_frontier[as.slot_id] >= n_tok);
                     prefilling.erase(prefilling.begin() + static_cast<std::ptrdiff_t>(best_pf));
 
                     int32_t tok0 = sample_from_row(0, as.sp, as.rng, as.counts);
@@ -2261,9 +2263,6 @@ public:
                                static_cast<int>(as.completion_tokens) >= as.sp.max_new || as.pos >= max_seq) {
                         finish_slot(as, false);
                     } else {
-                        if (!active.empty()) {
-                            for (auto& ex : active) ex.dflash_primed = false;
-                        }
                         active.push_back(std::move(as));
                     }
                 }
@@ -2271,181 +2270,306 @@ public:
 
             if (active.empty()) continue;
 
-            // 4. Decode step: DFlash-2 fast path when active == 1, else true batched FP4 Tensor Core decode!
-            bool has_pending = false;
-            {
-                std::lock_guard<std::mutex> lk(q_mu);
-                has_pending = !pending_adds.empty();
+            // 4. Decode step: Batched DFlash-2 (S = 1..8) with CUDA-graphed draft+verify, else batched AR decode!
+            const int S = static_cast<int>(active.size());
+            bool all_spec_eligible = assistant.loaded && S >= 1 && S <= DFlash2Assistant::kMaxDraftBatch &&
+                                     spec_cutoff.should_spec(S);
+            bool all_primed = true;
+            if (all_spec_eligible) {
+                for (int s = 0; s < S; ++s) {
+                    const auto& as = active[s];
+                    if (as.want_logprobs ||
+                        as.pos + DFlash2Assistant::kBlockSize > max_seq ||
+                        static_cast<int>(as.completion_tokens) >= as.sp.max_new) {
+                        all_spec_eligible = false;
+                        break;
+                    }
+                    if (!as.dflash_primed) all_primed = false;
+                }
             }
 
-            // Re-prime DFlash-2 when concurrency drops back to 1 and dynamic cutoff allows spec decode
-            if (active.size() == 1 && !active[0].want_logprobs && !has_pending && prefilling.empty() && assistant.loaded && !active[0].dflash_primed &&
-                spec_cutoff.should_spec(1) &&
-                active[0].pos + 1 < max_seq &&
-                static_cast<int>(active[0].completion_tokens) < active[0].sp.max_new)
-            {
-                ActiveSlot& as = active[0];
-                if (as.pos + DFlash2Assistant::kBlockSize > slot_global_cap[as.slot_id]) {
-                    ensure_slot_kv(as.slot_id, as.pos + DFlash2Assistant::kBlockSize, as.pos);
+            // Re-prime unprimed slots in a single 1-token batched capture step when concurrency <= 8
+            if (all_spec_eligible && !all_primed) {
+                b_slots.resize(S);
+                b_toks.resize(S);
+                b_pos.resize(S);
+                for (int s = 0; s < S; ++s) {
+                    auto& as = active[s];
+                    if (as.pos + DFlash2Assistant::kBlockSize > slot_global_cap[as.slot_id]) {
+                        ensure_slot_kv(as.slot_id, as.pos + DFlash2Assistant::kBlockSize, as.pos);
+                    }
+                    if (!as.dflash_primed) {
+                        assistant.ensure_slot(as.slot_id);
+                        assistant.reset_context_slot(as.slot_id);
+                    }
+                    b_slots[s] = as.slot_id;
+                    b_toks[s]  = as.last_tok;
+                    b_pos[s]   = as.pos;
                 }
-                assistant.reset_context();
-                assistant_slot = as.slot_id;
-                forward_batch_slot(as.slot_id, &as.last_tok, 1, as.pos, 1, true);
-                assistant.materialize_context(1, as.pos, stream, &fp4_lt);
-                int32_t tok = sample_from_row(0, as.sp, as.rng, as.counts);
-                if (is_eos_or_eot(tok) && should_guard_premature_eos(as)) tok = resample_without_eos(0, as, as.rng);
-                apply_think_budget(as, tok);
-                slot_cached_tokens[as.slot_id].push_back(as.last_tok);
-                as.pos += 1;
-                as.counts[tok]++;
-                as.completion_tokens++;
-                as.last_tok = tok;
-                as.dflash_primed = true;
-                if (!safe_send_tok(as.req_id, tok)) {
-                    finish_slot(as, true);
-                    active.clear();
-                } else if (is_stop_tok_sp(tok, as.sp) ||
-                           static_cast<int>(as.completion_tokens) >= as.sp.max_new || as.pos >= max_seq) {
-                    finish_slot(as, false);
-                    active.clear();
+                if (S == 1) {
+                    forward_batch_slot(b_slots[0], b_toks.data(), 1, b_pos[0], 1, true);
+                } else {
+                    forward_batched_decode(b_slots.data(), b_toks.data(), b_pos.data(), S, /*capture_dflash=*/true);
                 }
+                int rp_cnt[DFlash2Assistant::kMaxDraftBatch];
+                int rp_off[DFlash2Assistant::kMaxDraftBatch];
+                for (int s = 0; s < S; ++s) {
+                    rp_cnt[s] = 1;
+                    rp_off[s] = s;
+                    active[s].dflash_primed = true;
+                }
+                assistant.materialize_context_batch(S, b_slots.data(), rp_cnt, b_pos.data(), rp_off, stream, &fp4_lt);
+                std::vector<ActiveSlot> next_active;
+                next_active.reserve(S);
+                for (int s = 0; s < S; ++s) {
+                    auto& as = active[s];
+                    int32_t tok = sample_from_row(s, as.sp, as.rng, as.counts);
+                    if (is_eos_or_eot(tok) && should_guard_premature_eos(as)) tok = resample_without_eos(s, as, as.rng);
+                    apply_think_budget(as, tok);
+                    slot_cached_tokens[as.slot_id].push_back(as.last_tok);
+                    as.pos += 1;
+                    as.counts[tok]++;
+                    as.completion_tokens++;
+                    as.last_tok = tok;
+                    if (!safe_send_tok(as.req_id, tok)) {
+                        finish_slot(as, true);
+                    } else if (is_stop_tok_sp(tok, as.sp) ||
+                               static_cast<int>(as.completion_tokens) >= as.sp.max_new || as.pos >= max_seq) {
+                        finish_slot(as, false);
+                    } else {
+                        next_active.push_back(std::move(as));
+                    }
+                }
+                active = std::move(next_active);
                 continue;
             }
 
-            if (active.size() == 1 && !active[0].want_logprobs && !has_pending && prefilling.empty() && assistant.loaded && active[0].dflash_primed &&
-                spec_cutoff.should_spec(1) &&
-                active[0].pos + DFlash2Assistant::kBlockSize <= max_seq &&
-                static_cast<int>(active[0].completion_tokens) < active[0].sp.max_new)
-            {
-                ActiveSlot& as = active[0];
+            if (all_spec_eligible && all_primed) {
                 constexpr int B = DFlash2Assistant::kBlockSize;
-                if (as.pos + B > slot_global_cap[as.slot_id]) {
-                    ensure_slot_kv(as.slot_id, as.pos + B, as.pos);
-                }
-                int32_t block_ids[B];
-                int32_t target_argmax[B];
-                const bool greedy_fast = (as.sp.temperature <= 1e-6f && as.sp.repetition_penalty == 1.0f &&
-                                          as.sp.presence_penalty == 0.0f && as.sp.frequency_penalty == 0.0f);
-                std::vector<std::pair<float, int32_t>> top_probs;
+                const int total_B = S * B;
+                int h_slots[DFlash2Assistant::kMaxDraftBatch];
+                int32_t h_anchors[DFlash2Assistant::kMaxDraftBatch];
+                int h_pos_Fs[DFlash2Assistant::kMaxDraftBatch];
+                int32_t block_ids[DFlash2Assistant::kMaxDraftTokens];
+                int32_t target_argmax[DFlash2Assistant::kMaxDraftTokens];
+                bool greedy_flags[DFlash2Assistant::kMaxDraftBatch];
+                bool all_greedy = true;
 
-                assistant.propose_block(
-                    as.last_tok, as.pos, block_ids,
+                for (int s = 0; s < S; ++s) {
+                    auto& as = active[s];
+                    if (as.pos + B > slot_global_cap[as.slot_id]) {
+                        ensure_slot_kv(as.slot_id, as.pos + B, as.pos);
+                    }
+                    h_slots[s]   = as.slot_id;
+                    h_anchors[s] = as.last_tok;
+                    h_pos_Fs[s]  = as.pos;
+                    greedy_flags[s] = (as.sp.temperature <= 1e-6f && as.sp.repetition_penalty == 1.0f &&
+                                       as.sp.presence_penalty == 0.0f && as.sp.frequency_penalty == 0.0f);
+                    if (!greedy_flags[s]) all_greedy = false;
+                }
+
+                // 1. Batched CUDA-graphed DFlash-2 draft proposal for all S slots
+                assistant.propose_block_batch(
+                    S, h_slots, h_anchors, h_pos_Fs, block_ids,
                     embed_tokens.w_packed, embed_tokens.w_scale, embed_tokens.scale2,
                     lm_head.w_packed, lm_head.w_scale, lm_head.scale2,
                     cfg.output_mult, cfg.logit_softcap, cfg.vocab_size,
                     d_logits, cublas, &fp4_lt, stream, lm_head.w_scale_swiz);
 
-                forward_batch_slot(as.slot_id, block_ids, B, as.pos, B, true);
-
-                int accepted_draft = 0;
-                bool done_req = false;
-                bool cancel_req = false;
-                int32_t next_anchor = block_ids[0];
-
-                if (greedy_fast) {
-                    argmax_rows(B, target_argmax);
-                    next_anchor = target_argmax[0];
-                    for (int i = 0; i < B - 1; ++i) {
-                        int32_t t_tok = target_argmax[i];
-                        bool eos_overridden = false;
-                        if (is_eos_or_eot(t_tok) && should_guard_premature_eos(as)) {
-                            t_tok = resample_without_eos(i, as, as.rng);
-                            eos_overridden = true;
-                        }
-                        const bool overridden = apply_think_budget(as, t_tok) || eos_overridden;
-                        next_anchor = t_tok;
-                        if (!safe_send_tok(as.req_id, t_tok)) { cancel_req = true; break; }
-                        as.completion_tokens++;
-                        as.counts[t_tok]++;
-                        if (is_stop_tok_sp(t_tok, as.sp) ||
-                            static_cast<int>(as.completion_tokens) >= as.sp.max_new) {
-                            done_req = true;
-                            break;
-                        }
-                        if (!overridden && t_tok == block_ids[i + 1]) {
-                            accepted_draft++;
-                        } else {
-                            break;
+                // 2. Single batched target verify pass across all S * 16 tokens (reads weights ONCE!)
+                if (S == 1) {
+                    forward_batch_slot(h_slots[0], block_ids, B, h_pos_Fs[0], B, true);
+                } else {
+                    b_slots.resize(total_B);
+                    b_toks.resize(total_B);
+                    b_pos.resize(total_B);
+                    for (int s = 0; s < S; ++s) {
+                        for (int j = 0; j < B; ++j) {
+                            b_slots[s * B + j] = h_slots[s];
+                            b_toks[s * B + j]  = block_ids[s * B + j];
+                            b_pos[s * B + j]   = h_pos_Fs[s] + j;
                         }
                     }
+                    forward_batched_decode(b_slots.data(), b_toks.data(), b_pos.data(), total_B, /*capture_dflash=*/true);
+                }
+
+                // 3. Logit extraction (argmax-only fast path if all greedy, else D2H copy)
+                if (all_greedy) {
+                    argmax_rows(total_B, target_argmax);
                 } else {
                     GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                         h_logits.data(), d_logits,
-                        static_cast<size_t>(B) * cfg.vocab_size * sizeof(float),
+                        static_cast<size_t>(total_B) * cfg.vocab_size * sizeof(float),
                         cudaMemcpyDeviceToHost, stream));
                     GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+                }
 
-                    for (int i = 0; i < B - 1; ++i) {
-                        float* row = h_logits.data() + static_cast<size_t>(i) * cfg.vocab_size;
-                        build_target_top_probs(row, as.sp, as.counts, top_probs);
-                        auto [accepted, t_tok] = verify_draft_token_exact(top_probs, block_ids[i + 1], as.rng);
-                        bool eos_overridden = false;
-                        if (is_eos_or_eot(t_tok) && should_guard_premature_eos(as)) {
-                            t_tok = resample_without_eos(i, as, as.rng);
-                            eos_overridden = true;
+                // 4. Verify all S slots, then batch-materialize accepted features once across all S slots
+                std::vector<std::pair<float, int32_t>> top_probs;
+                std::vector<ActiveSlot> next_active;
+                next_active.reserve(S);
+                int sum_accepted_draft = 0;
+                int mat_slots[DFlash2Assistant::kMaxDraftBatch];
+                int mat_counts[DFlash2Assistant::kMaxDraftBatch];
+                int mat_pos[DFlash2Assistant::kMaxDraftBatch];
+                int mat_offs[DFlash2Assistant::kMaxDraftBatch];
+                int mat_n = 0;
+
+                for (int s = 0; s < S; ++s) {
+                    auto& as = active[s];
+                    const int row_base = s * B;
+                    const int32_t* s_blk = block_ids + row_base;
+                    const bool greedy_fast = greedy_flags[s];
+
+                    int accepted_draft = 0;
+                    bool done_req = false;
+                    bool cancel_req = false;
+                    int32_t next_anchor = s_blk[0];
+
+                    if (all_greedy) {
+                        next_anchor = target_argmax[row_base];
+                        for (int i = 0; i < B - 1; ++i) {
+                            int32_t t_tok = target_argmax[row_base + i];
+                            bool eos_overridden = false;
+                            if (is_eos_or_eot(t_tok) && should_guard_premature_eos(as)) {
+                                t_tok = resample_without_eos(row_base + i, as, as.rng);
+                                eos_overridden = true;
+                            }
+                            const bool overridden = apply_think_budget(as, t_tok) || eos_overridden;
+                            next_anchor = t_tok;
+                            if (!safe_send_tok(as.req_id, t_tok)) { cancel_req = true; break; }
+                            as.completion_tokens++;
+                            as.counts[t_tok]++;
+                            if (is_stop_tok_sp(t_tok, as.sp) ||
+                                static_cast<int>(as.completion_tokens) >= as.sp.max_new) {
+                                done_req = true;
+                                break;
+                            }
+                            if (!overridden && t_tok == s_blk[i + 1]) {
+                                accepted_draft++;
+                            } else {
+                                break;
+                            }
                         }
-                        if (apply_think_budget(as, t_tok) || eos_overridden) {
-                            accepted = false;
+                    } else if (greedy_fast) {
+                        for (int i = 0; i < B - 1; ++i) {
+                            const float* row = h_logits.data() + static_cast<size_t>(row_base + i) * cfg.vocab_size;
+                            int32_t t_tok = 0;
+                            float best_v = row[0];
+                            for (int v = 1; v < cfg.vocab_size; ++v) {
+                                if (row[v] > best_v) { best_v = row[v]; t_tok = v; }
+                            }
+                            bool eos_overridden = false;
+                            if (is_eos_or_eot(t_tok) && should_guard_premature_eos(as)) {
+                                t_tok = resample_without_eos(row_base + i, as, as.rng);
+                                eos_overridden = true;
+                            }
+                            const bool overridden = apply_think_budget(as, t_tok) || eos_overridden;
+                            next_anchor = t_tok;
+                            if (!safe_send_tok(as.req_id, t_tok)) { cancel_req = true; break; }
+                            as.completion_tokens++;
+                            as.counts[t_tok]++;
+                            if (is_stop_tok_sp(t_tok, as.sp) ||
+                                static_cast<int>(as.completion_tokens) >= as.sp.max_new) {
+                                done_req = true;
+                                break;
+                            }
+                            if (!overridden && t_tok == s_blk[i + 1]) {
+                                accepted_draft++;
+                            } else {
+                                break;
+                            }
                         }
-                        next_anchor = t_tok;
-                        if (!safe_send_tok(as.req_id, t_tok)) { cancel_req = true; break; }
-                        as.completion_tokens++;
-                        as.counts[t_tok]++;
-                        if (is_stop_tok_sp(t_tok, as.sp) ||
-                            static_cast<int>(as.completion_tokens) >= as.sp.max_new) {
-                            done_req = true;
-                            break;
+                    } else {
+                        for (int i = 0; i < B - 1; ++i) {
+                            float* row = h_logits.data() + static_cast<size_t>(row_base + i) * cfg.vocab_size;
+                            build_target_top_probs(row, as.sp, as.counts, top_probs);
+                            auto [accepted, t_tok] = verify_draft_token_exact(top_probs, s_blk[i + 1], as.rng);
+                            bool eos_overridden = false;
+                            if (is_eos_or_eot(t_tok) && should_guard_premature_eos(as)) {
+                                t_tok = resample_without_eos(row_base + i, as, as.rng);
+                                eos_overridden = true;
+                            }
+                            if (apply_think_budget(as, t_tok) || eos_overridden) {
+                                accepted = false;
+                            }
+                            next_anchor = t_tok;
+                            if (!safe_send_tok(as.req_id, t_tok)) { cancel_req = true; break; }
+                            as.completion_tokens++;
+                            as.counts[t_tok]++;
+                            if (is_stop_tok_sp(t_tok, as.sp) ||
+                                static_cast<int>(as.completion_tokens) >= as.sp.max_new) {
+                                done_req = true;
+                                break;
+                            }
+                            if (accepted) {
+                                accepted_draft++;
+                            } else {
+                                break;
+                            }
                         }
-                        if (accepted) {
-                            accepted_draft++;
+                    }
+
+                    int committed = accepted_draft + 1;
+                    if (!done_req && !cancel_req && accepted_draft == B - 1) {
+                        int32_t bonus = 0;
+                        if (all_greedy) {
+                            bonus = target_argmax[row_base + B - 1];
+                        } else if (greedy_fast) {
+                            const float* row = h_logits.data() + static_cast<size_t>(row_base + B - 1) * cfg.vocab_size;
+                            float best_v = row[0];
+                            for (int v = 1; v < cfg.vocab_size; ++v) {
+                                if (row[v] > best_v) { best_v = row[v]; bonus = v; }
+                            }
                         } else {
-                            break;
+                            float* row = h_logits.data() + static_cast<size_t>(row_base + B - 1) * cfg.vocab_size;
+                            build_target_top_probs(row, as.sp, as.counts, top_probs);
+                            bonus = sample_from_probs(top_probs, as.rng);
+                        }
+                        if (is_eos_or_eot(bonus) && should_guard_premature_eos(as)) bonus = resample_without_eos(row_base + B - 1, as, as.rng);
+                        apply_think_budget(as, bonus);
+                        next_anchor = bonus;
+                        if (!safe_send_tok(as.req_id, bonus)) {
+                            cancel_req = true;
+                        } else {
+                            as.completion_tokens++;
+                            as.counts[bonus]++;
+                            if (is_stop_tok_sp(bonus, as.sp) ||
+                                static_cast<int>(as.completion_tokens) >= as.sp.max_new) {
+                                done_req = true;
+                            }
                         }
                     }
-                }
 
-                int committed = accepted_draft + 1;
-                if (!done_req && !cancel_req && accepted_draft == B - 1) {
-                    int32_t bonus = 0;
-                    if (greedy_fast) {
-                        bonus = target_argmax[B - 1];
-                    } else {
-                        float* row = h_logits.data() + static_cast<size_t>(B - 1) * cfg.vocab_size;
-                        build_target_top_probs(row, as.sp, as.counts, top_probs);
-                        bonus = sample_from_probs(top_probs, as.rng);
+                    for (int c = 0; c < committed; ++c) slot_cached_tokens[as.slot_id].push_back(s_blk[c]);
+                    if (!cancel_req && !done_req) {
+                        mat_slots[mat_n]  = as.slot_id;
+                        mat_counts[mat_n] = committed;
+                        mat_pos[mat_n]    = as.pos;
+                        mat_offs[mat_n]   = row_base;
+                        mat_n++;
                     }
-                    if (is_eos_or_eot(bonus) && should_guard_premature_eos(as)) bonus = resample_without_eos(B - 1, as, as.rng);
-                    apply_think_budget(as, bonus);
-                    next_anchor = bonus;
-                    if (!safe_send_tok(as.req_id, bonus)) {
-                        cancel_req = true;
+                    as.dflash_steps++;
+                    as.dflash_committed += static_cast<uint32_t>(committed);
+                    sum_accepted_draft += accepted_draft;
+                    as.pos += committed;
+                    as.last_tok = next_anchor;
+                    if (cancel_req || done_req) {
+                        finish_slot(as, cancel_req);
                     } else {
-                        as.completion_tokens++;
-                        as.counts[bonus]++;
-                        if (is_stop_tok_sp(bonus, as.sp) ||
-                            static_cast<int>(as.completion_tokens) >= as.sp.max_new) {
-                            done_req = true;
-                        }
+                        next_active.push_back(std::move(as));
                     }
                 }
-
-                for (int c = 0; c < committed; ++c) slot_cached_tokens[as.slot_id].push_back(block_ids[c]);
-                assistant.materialize_context(committed, as.pos, stream, &fp4_lt);
-                as.dflash_steps++;
-                as.dflash_committed += static_cast<uint32_t>(committed);
-                spec_cutoff.observe_spec(1, static_cast<float>(accepted_draft));
-                as.pos += committed;
-                as.last_tok = next_anchor;
-                if (cancel_req || done_req) {
-                    finish_slot(as, cancel_req);
-                    active.clear();
+                if (mat_n > 0) {
+                    assistant.materialize_context_batch(mat_n, mat_slots, mat_counts, mat_pos, mat_offs, stream, &fp4_lt);
                 }
+                spec_cutoff.observe_spec(S, static_cast<float>(sum_accepted_draft) / static_cast<float>(S));
+                active = std::move(next_active);
             } else {
                 int B = static_cast<int>(active.size());
                 b_slots.resize(B);
                 b_toks.resize(B);
                 b_pos.resize(B);
-                assistant_slot = -1;
                 for (int b = 0; b < B; ++b) {
                     if (active[b].pos + 1 > slot_global_cap[active[b].slot_id]) {
                         ensure_slot_kv(active[b].slot_id, active[b].pos + 1, active[b].pos);
