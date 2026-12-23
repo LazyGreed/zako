@@ -233,7 +233,12 @@ public:
 
     BlackwellFp4Lt       fp4_lt;
     DFlash2Assistant     assistant;
-    zako::DynamicSpecCutoff spec_cutoff{zako::DynamicSpecCutoffConfig::from_env()};
+    static zako::DynamicSpecCutoff make_spec_cutoff() {
+        auto scfg = zako::DynamicSpecCutoffConfig::from_env();
+        if (!std::getenv("ZAKO_SPEC_MAX_BATCH")) scfg.max_batch = DFlash2Assistant::kMaxDraftBatch;
+        return zako::DynamicSpecCutoff{scfg};
+    }
+    zako::DynamicSpecCutoff spec_cutoff{make_spec_cutoff()};
     GlimmerVisionEncoder vision;
     float*               d_vis_embeds     = nullptr;
     int                  vis_embeds_cap   = 0;
@@ -632,9 +637,15 @@ public:
             k_caches = slot_k_caches[0];
             v_caches = slot_v_caches[0];
         }
+        {
+            size_t free_vram = 0, total_vram = 0;
+            if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && free_vram > (24ULL << 30)) {
+                chunk_cap = std::max(chunk_cap, 1024);
+            }
+        }
         chunk_cap = std::max(chunk_cap, DFlash2Assistant::kMaxDraftTokens);
         max_batch_tokens = std::max({max_slots, DFlash2Assistant::kMaxDraftTokens, chunk_cap});
-        const int max_logit_rows = std::max(max_slots, DFlash2Assistant::kMaxDraftTokens);
+        const int max_logit_rows = std::max(max_slots, 128);
         size_t total_kv_bytes = kv_bytes_for_cap(slot_global_cap[0]);
         size_t batch_ptr_n = static_cast<size_t>(cfg.num_layers) * max_batch_tokens;
         if (kv_mode == KvMode::FP8) {
@@ -2755,6 +2766,7 @@ public:
                     int v = std::atoi(ke);
                     if (v >= 2 && v <= DFlash2Assistant::kBlockSize) B = v;
                 }
+                B = std::min(B, std::max(2, 128 / S));
                 const int total_B = S * B;
                 int h_slots[DFlash2Assistant::kMaxDraftBatch];
                 int32_t h_anchors[DFlash2Assistant::kMaxDraftBatch];

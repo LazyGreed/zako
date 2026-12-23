@@ -755,8 +755,8 @@ inline void launch_dflash2_tc_block_attention_batch(
     float* Out, float* PartO, float* PartM, float* PartL,
     int S, int n_q_heads, int n_kv_heads, int ring_cap, float attn_scale, cudaStream_t stream)
 {
-    int splits = (S <= 4) ? 8 : 4;
-    if (PartO != nullptr && S <= 8) {
+    int splits = (S <= 4) ? 8 : (S <= 8 ? 4 : 2);
+    if (PartO != nullptr && S <= 16) {
         dim3 grid(n_kv_heads, S, splits);
         dflash2_tc_block_attention_kernel<true><<<grid, 128, 0, stream>>>(
             Q_blk, K_blk, V_blk, K_caches, V_caches, d_ctx_starts, d_ctx_ends,
@@ -1304,7 +1304,7 @@ struct DFlash2Assistant {
     static constexpr int kConvProjOut    = 1664; // 2 * 2 * (6656/16)
     static constexpr int kSelectorRank   = 256;
     static constexpr int kRingCap        = 2048;
-    static constexpr int kMaxDraftBatch  = 8;
+    static constexpr int kMaxDraftBatch  = 16;
     static constexpr int kMaxDraftTokens = kMaxDraftBatch * kBlockSize;
     static constexpr int kTargetLayers[5] = {1, 13, 25, 37, 49};
 
