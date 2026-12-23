@@ -1753,11 +1753,18 @@ struct InferenceLease {
     pool: ModelPool,
     model: Option<String>,
     cancelled: Arc<AtomicU64>,
+    track_cancel: bool,
 }
 
 impl InferenceLease {
     fn new(pool: &ModelPool, id: &str, cancelled: Arc<AtomicU64>) -> Self {
-        Self { pool: pool.clone(), model: Some(id.to_owned()), cancelled }
+        Self { pool: pool.clone(), model: Some(id.to_owned()), cancelled, track_cancel: false }
+    }
+
+    /// Arm cancellation counting once engine execution/streaming begins so
+    /// pre-inference validation or tokenization errors do not inflate `requests_cancelled`.
+    fn arm_cancel_tracking(&mut self) {
+        self.track_cancel = true;
     }
 
     async fn release(mut self) {
@@ -1765,6 +1772,7 @@ impl InferenceLease {
         if let Some(id) = &self.model {
             self.pool.release(id).await;
             self.model = None;
+            self.track_cancel = false;
         }
     }
 }
@@ -1772,7 +1780,9 @@ impl InferenceLease {
 impl Drop for InferenceLease {
     fn drop(&mut self) {
         if let Some(id) = self.model.take() {
-            self.cancelled.fetch_add(1, Ordering::Relaxed);
+            if self.track_cancel {
+                self.cancelled.fetch_add(1, Ordering::Relaxed);
+            }
             let pool = self.pool.clone();
             tokio::spawn(async move { pool.release(&id).await });
         }
@@ -1799,7 +1809,7 @@ async fn handle_chat_completions(
         .acquire(&req.model, needs_vision, needs_audio)
         .await?;
     let canonical = entry.model_id.clone();
-    let lease = InferenceLease::new(&state.pool, &canonical, state.requests_cancelled.clone());
+    let mut lease = InferenceLease::new(&state.pool, &canonical, state.requests_cancelled.clone());
 
     let tok = match state.get_tokenizer(&canonical).await {
         Ok(t) => t,
@@ -3055,7 +3065,7 @@ async fn handle_completions(
 ) -> WorkerResult<Response> {
     let (entry, handle) = state.pool.acquire(&req.model, false, false).await?;
     let canonical = entry.model_id.clone();
-    let lease = InferenceLease::new(&state.pool, &canonical, state.requests_cancelled.clone());
+    let mut lease = InferenceLease::new(&state.pool, &canonical, state.requests_cancelled.clone());
 
     let tok = match state.get_tokenizer(&canonical).await {
         Ok(t) => t,

@@ -467,20 +467,22 @@ impl NodePrefixBlocks {
         }
         for &h in evicted {
             let key = (model.to_owned(), h);
-            if self.set.remove(&key) {
-                self.order.retain(|k| k != &key);
-            }
+            self.set.remove(&key);
         }
         for &h in inserted {
             let key = (model.to_owned(), h);
             if self.set.insert(key.clone()) {
                 self.order.push_back(key);
-                while self.order.len() > cap {
-                    if let Some(old) = self.order.pop_front() {
-                        self.set.remove(&old);
-                    }
+                while self.set.len() > cap {
+                    let Some(old) = self.order.pop_front() else {
+                        break;
+                    };
+                    self.set.remove(&old);
                 }
             }
+        }
+        if self.order.len() > cap.saturating_mul(2).max(64) {
+            self.order.retain(|k| self.set.contains(k));
         }
     }
 

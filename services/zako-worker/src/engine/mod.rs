@@ -160,6 +160,7 @@ struct PendingTable {
 
 struct EngineInner {
     uds_path: PathBuf,
+    model_id: String,
     ready_info: ReadyInfo,
     writer: Mutex<ZkipWriter>,
     pending: Arc<std::sync::Mutex<PendingTable>>,
@@ -287,13 +288,28 @@ fn spawn_reader_task(
     model_id: String,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut kv_delta_overflowed = false;
         loop {
             match reader.read_frame().await {
                 Ok(frame) => {
                     if let ZkipMessage::KvDelta(delta) = frame.message {
                         if delta.clear || !delta.inserted.is_empty() || !delta.evicted.is_empty() {
                             if let Some(tx) = KV_DELTA_TX.get() {
-                                let _ = tx.try_send((model_id.clone(), delta));
+                                if kv_delta_overflowed {
+                                    let resync = zako_ipc::KvDelta {
+                                        clear: true,
+                                        inserted: Vec::new(),
+                                        evicted: Vec::new(),
+                                    };
+                                    if tx.try_send((model_id.clone(), resync)).is_ok() {
+                                        kv_delta_overflowed = false;
+                                        if tx.try_send((model_id.clone(), delta)).is_err() {
+                                            kv_delta_overflowed = true;
+                                        }
+                                    }
+                                } else if tx.try_send((model_id.clone(), delta)).is_err() {
+                                    kv_delta_overflowed = true;
+                                }
                             }
                         }
                         continue;
@@ -395,11 +411,30 @@ impl EngineHandle {
         child: Option<Child>,
         ready_timeout: Duration,
     ) -> WorkerResult<Self> {
+        let path = uds_path.into();
+        let fallback_id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_owned();
+        Self::connect_until(
+            path,
+            child,
+            tokio::time::Instant::now() + ready_timeout,
+            Arc::new(AtomicBool::new(true)),
+            fallback_id,
+        )
+        .await
+    }
+
+    pub async fn connect_uds_for_model(
+        uds_path: impl Into<PathBuf>,
+        child: Option<Child>,
+        ready_timeout: Duration,
+        model_id: String,
+    ) -> WorkerResult<Self> {
         Self::connect_until(
             uds_path.into(),
             child,
             tokio::time::Instant::now() + ready_timeout,
             Arc::new(AtomicBool::new(true)),
+            model_id,
         )
         .await
     }
@@ -409,6 +444,7 @@ impl EngineHandle {
         mut child: Option<Child>,
         deadline: tokio::time::Instant,
         alive: Arc<AtomicBool>,
+        model_id: String,
     ) -> WorkerResult<Self> {
         let mut client = loop {
             match tokio::time::timeout_at(deadline, ZkipClient::connect(&uds_path))
@@ -471,7 +507,7 @@ impl EngineHandle {
             Arc::clone(&pending),
             Arc::clone(&alive),
             Arc::clone(&slots),
-            uds_path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_owned(),
+            model_id.clone(),
         );
 
         Ok(Self {
@@ -479,6 +515,7 @@ impl EngineHandle {
             timings: Arc::new(StreamTimings::new()),
             inner: Arc::new(EngineInner {
                 uds_path,
+                model_id,
                 ready_info,
                 writer: Mutex::new(writer),
                 pending,
@@ -511,7 +548,7 @@ impl EngineHandle {
         let _ = std::fs::remove_file(&uds_path);
         let child = spawn_engine_child(&engine_bin, entry, &uds_path)?;
         let result = async {
-            let mut handle = Self::connect_uds(&uds_path, Some(child), ready_timeout).await?;
+            let mut handle = Self::connect_uds_for_model(&uds_path, Some(child), ready_timeout, entry.model_id.clone()).await?;
             if crate::pool::native_batch(entry) {
                 handle.connect_batch_peer(entry.max_seq).await?;
             }
@@ -578,6 +615,7 @@ impl EngineHandle {
             None,
             self.inner.ready_deadline,
             self.inner.alive.clone(),
+            self.inner.model_id.clone(),
         )
         .await?;
         validate(peer.ready_info())?;

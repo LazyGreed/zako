@@ -9,6 +9,7 @@ HEALTH_ATTEMPTS="${ZAKO_FE_HEALTH_ATTEMPTS:-15}"
 HEALTH_INTERVAL="${ZAKO_FE_HEALTH_INTERVAL:-1}"
 CUSTOM_HEALTH_PROBE="${ZAKO_FE_HEALTH_PROBE:-}"
 REASON="manual"
+TO_DIR=""
 
 read -r -a SYSTEMCTL_CMD <<< "$SYSTEMCTL"
 if [[ ! " ${SYSTEMCTL_CMD[*]} " =~ " --user " ]] && [[ ! " ${SYSTEMCTL_CMD[*]} " =~ " --system " ]]; then
@@ -18,8 +19,9 @@ fi
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --deploy-root) DEPLOY_ROOT="${2:-}"; shift 2 ;;
+    --to) TO_DIR="${2:-}"; shift 2 ;;
     --reason) REASON="${2:-manual}"; shift 2 ;;
-    -h|--help) echo "Usage: $0 [--deploy-root <dir>] [--reason <text>]" >&2; exit 0 ;;
+    -h|--help) echo "Usage: $0 [--deploy-root <dir>] [--to <dir>] [--reason <text>]" >&2; exit 0 ;;
     *) echo "rollback-fe: unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -93,12 +95,36 @@ fi
 
 CURRENT="$DEPLOY_ROOT/current"
 PREVIOUS="$DEPLOY_ROOT/previous"
-if [ ! -e "$PREVIOUS" ]; then
-  echo "[rollback-fe] no previous release to restore ($PREVIOUS)" >&2
+if [ -n "$TO_DIR" ]; then
+  PREV_TARGET="$(readlink -f "$TO_DIR" 2>/dev/null || true)"
+else
+  if [ ! -e "$PREVIOUS" ]; then
+    echo "[rollback-fe] no previous release to restore ($PREVIOUS)" >&2
+    exit 1
+  fi
+  PREV_TARGET="$(readlink -f "$PREVIOUS" 2>/dev/null || true)"
+fi
+
+PREV_BIN="$PREV_TARGET/zako-fe"
+if [ -z "$PREV_TARGET" ] || [ ! -x "$PREV_BIN" ]; then
+  echo "[rollback-fe] target binary missing or not executable: $PREV_BIN" >&2
   exit 1
 fi
 
-PREV_TARGET="$(readlink -f "$PREVIOUS")"
+EXPECTED_SHA=""
+if [ -f "$PREV_TARGET/SHA256" ]; then
+  EXPECTED_SHA="$(awk '{print $1}' "$PREV_TARGET/SHA256" | head -n1)"
+elif [ -f "$PREV_TARGET/SHA256SUMS" ]; then
+  EXPECTED_SHA="$(awk '{print $1}' "$PREV_TARGET/SHA256SUMS" | head -n1)"
+fi
+if [ -n "$EXPECTED_SHA" ]; then
+  ACTUAL_SHA="$(sha256sum "$PREV_BIN" | awk '{print $1}')"
+  if [ "${ACTUAL_SHA,,}" != "${EXPECTED_SHA,,}" ]; then
+    echo "[rollback-fe] digest mismatch for $PREV_BIN: expected $EXPECTED_SHA got $ACTUAL_SHA" >&2
+    exit 1
+  fi
+fi
+
 atomic_symlink "$PREV_TARGET" "$CURRENT"
 PROBE_URL="$(resolve_fe_probe_url)"
 

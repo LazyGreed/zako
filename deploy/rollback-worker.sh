@@ -9,6 +9,7 @@ HEALTH_ATTEMPTS="${ZAKO_HEALTH_ATTEMPTS:-20}"
 HEALTH_INTERVAL="${ZAKO_HEALTH_INTERVAL:-2}"
 CUSTOM_HEALTH_PROBE="${ZAKO_HEALTH_PROBE:-}"
 REASON="manual"
+TO_DIR=""
 
 read -r -a SYSTEMCTL_CMD <<< "$SYSTEMCTL"
 if [ "${SYSTEMCTL_CMD[0]}" = "systemctl" ] || [ "${SYSTEMCTL_CMD[0]}" = "/usr/bin/systemctl" ] || [ "${SYSTEMCTL_CMD[0]}" = "/bin/systemctl" ]; then
@@ -20,8 +21,9 @@ fi
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --deploy-root) DEPLOY_ROOT="${2:-}"; shift 2 ;;
+    --to) TO_DIR="${2:-}"; shift 2 ;;
     --reason) REASON="${2:-manual}"; shift 2 ;;
-    -h|--help) echo "Usage: $0 [--deploy-root <dir>] [--reason <text>]" >&2; exit 0 ;;
+    -h|--help) echo "Usage: $0 [--deploy-root <dir>] [--to <dir>] [--reason <text>]" >&2; exit 0 ;;
     *) echo "rollback-worker: unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -110,15 +112,18 @@ CURRENT="$DEPLOY_ROOT/current"
 PREVIOUS="$DEPLOY_ROOT/previous"
 REV_FILE="$DEPLOY_ROOT/revision"
 
-if [ ! -L "$PREVIOUS" ] && [ ! -f "$PREVIOUS" ]; then
-  echo "[rollback-worker] no previous release to restore ($PREVIOUS)" >&2
-  exit 1
-fi
-
-if [ -L "$PREVIOUS" ]; then
-  PREV_TARGET="$(readlink -f "$PREVIOUS" 2>/dev/null || true)"
+if [ -n "$TO_DIR" ]; then
+  PREV_TARGET="$(readlink -f "$TO_DIR" 2>/dev/null || true)"
 else
-  PREV_TARGET="$(head -n1 "$PREVIOUS" | tr -d '\r\n')"
+  if [ ! -L "$PREVIOUS" ] && [ ! -f "$PREVIOUS" ]; then
+    echo "[rollback-worker] no previous release to restore ($PREVIOUS)" >&2
+    exit 1
+  fi
+  if [ -L "$PREVIOUS" ]; then
+    PREV_TARGET="$(readlink -f "$PREVIOUS" 2>/dev/null || true)"
+  else
+    PREV_TARGET="$(head -n1 "$PREVIOUS" | tr -d '\r\n')"
+  fi
 fi
 
 PREV_BIN="$PREV_TARGET/zako-worker"

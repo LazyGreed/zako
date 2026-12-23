@@ -1743,10 +1743,8 @@ __global__ void __launch_bounds__(128) k_qsa_kv_tree_compact_batch_iq(
             if (tid < n_u32) {
                 reinterpret_cast<uint32_t*>(dst_k)[(size_t)dst_phys * n_u32 + tid] =
                     reinterpret_cast<const uint32_t*>(src_k)[(size_t)src_phys * n_u32 + tid];
-            } else if (tid >= 128 && tid < 128 + n_u32) {
-                int j = tid - 128;
-                reinterpret_cast<uint32_t*>(dst_v)[(size_t)dst_phys * n_u32 + j] =
-                    reinterpret_cast<const uint32_t*>(src_v)[(size_t)src_phys * n_u32 + j];
+                reinterpret_cast<uint32_t*>(dst_v)[(size_t)dst_phys * n_u32 + tid] =
+                    reinterpret_cast<const uint32_t*>(src_v)[(size_t)src_phys * n_u32 + tid];
             }
         } else if (tid < n_u4) {
             reinterpret_cast<uint4*>(dst_k)[(size_t)dst_phys * n_u4 + tid] =
