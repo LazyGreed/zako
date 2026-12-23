@@ -1,3 +1,4 @@
+pub mod request_log;
 pub mod schema;
 pub mod usage;
 
@@ -510,6 +511,172 @@ impl AccessStore {
                 })
             })?;
             rows.collect()
+        })
+    }
+
+
+    pub fn insert_request_log(
+        &self,
+        entry: &request_log::RequestLogEntry,
+        max_rows: i64,
+    ) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO request_logs (
+                    id, created_at, finished_at, status, http_status,
+                    user_id, username, key_id, key_name, key_prefix,
+                    auth_method, endpoint, model, node, stream,
+                    prompt_tokens, completion_tokens, latency_ms,
+                    request_content, response_content
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                rusqlite::params![
+                    entry.id,
+                    entry.created_at,
+                    entry.finished_at,
+                    entry.status,
+                    entry.http_status,
+                    entry.user_id,
+                    entry.username,
+                    entry.key_id,
+                    entry.key_name,
+                    entry.key_prefix,
+                    entry.auth_method,
+                    entry.endpoint,
+                    entry.model,
+                    entry.node,
+                    if entry.stream { 1i64 } else { 0i64 },
+                    entry.prompt_tokens,
+                    entry.completion_tokens,
+                    entry.latency_ms,
+                    entry.request_content,
+                    entry.response_content,
+                ],
+            )?;
+            if max_rows > 0 {
+                conn.execute(
+                    "DELETE FROM request_logs WHERE id NOT IN (
+                        SELECT id FROM request_logs ORDER BY created_at DESC LIMIT ?1
+                     )",
+                    rusqlite::params![max_rows],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn list_request_logs(
+        &self,
+        filter: &request_log::RequestLogFilter,
+    ) -> Result<Vec<request_log::RequestLogEntry>, StorageError> {
+        let limit = filter.limit.clamp(1, 500);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, created_at, finished_at, status, http_status,
+                        user_id, username, key_id, key_name, key_prefix,
+                        auth_method, endpoint, model, node, stream,
+                        prompt_tokens, completion_tokens, latency_ms,
+                        request_content, response_content
+                 FROM request_logs
+                 ORDER BY created_at DESC
+                 LIMIT ?1",
+            )?;
+            let fetch_lim = if filter.model.is_some()
+                || filter.user.is_some()
+                || filter.key.is_some()
+                || filter.status.is_some()
+                || filter.query.is_some()
+            {
+                request_log::MAX_DB_ROWS
+            } else {
+                limit as i64
+            };
+            let rows = stmt.query_map(rusqlite::params![fetch_lim], |r| {
+                Ok(request_log::RequestLogEntry {
+                    id: r.get(0)?,
+                    created_at: r.get(1)?,
+                    finished_at: r.get(2)?,
+                    status: r.get(3)?,
+                    http_status: r.get(4)?,
+                    user_id: r.get(5)?,
+                    username: r.get(6)?,
+                    key_id: r.get(7)?,
+                    key_name: r.get(8)?,
+                    key_prefix: r.get(9)?,
+                    auth_method: r.get(10)?,
+                    endpoint: r.get(11)?,
+                    model: r.get(12)?,
+                    node: r.get(13)?,
+                    stream: r.get::<_, i64>(14)? != 0,
+                    prompt_tokens: r.get(15)?,
+                    completion_tokens: r.get(16)?,
+                    latency_ms: r.get(17)?,
+                    request_content: r.get(18)?,
+                    response_content: r.get(19)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let entry = row?;
+                if request_log::matches_filter(&entry, filter) {
+                    out.push(entry);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_request_log(
+        &self,
+        id: &str,
+    ) -> Result<Option<request_log::RequestLogEntry>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, created_at, finished_at, status, http_status,
+                        user_id, username, key_id, key_name, key_prefix,
+                        auth_method, endpoint, model, node, stream,
+                        prompt_tokens, completion_tokens, latency_ms,
+                        request_content, response_content
+                 FROM request_logs
+                 WHERE id = ?1",
+            )?;
+            let mut rows = stmt.query_map(rusqlite::params![id], |r| {
+                Ok(request_log::RequestLogEntry {
+                    id: r.get(0)?,
+                    created_at: r.get(1)?,
+                    finished_at: r.get(2)?,
+                    status: r.get(3)?,
+                    http_status: r.get(4)?,
+                    user_id: r.get(5)?,
+                    username: r.get(6)?,
+                    key_id: r.get(7)?,
+                    key_name: r.get(8)?,
+                    key_prefix: r.get(9)?,
+                    auth_method: r.get(10)?,
+                    endpoint: r.get(11)?,
+                    model: r.get(12)?,
+                    node: r.get(13)?,
+                    stream: r.get::<_, i64>(14)? != 0,
+                    prompt_tokens: r.get(15)?,
+                    completion_tokens: r.get(16)?,
+                    latency_ms: r.get(17)?,
+                    request_content: r.get(18)?,
+                    response_content: r.get(19)?,
+                })
+            })?;
+            match rows.next() {
+                Some(r) => Ok(Some(r?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub fn clear_request_logs(&self) -> Result<usize, StorageError> {
+        self.with_conn(|conn| {
+            let n = conn.execute("DELETE FROM request_logs", [])?;
+            Ok(n)
         })
     }
 

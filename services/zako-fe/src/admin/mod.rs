@@ -355,6 +355,7 @@ pub fn lookup_ui_asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/admin/admin/operations.js" => ("admin/operations.js", "application/javascript; charset=utf-8"),
         "/admin/admin/overview.js" => ("admin/overview.js", "application/javascript; charset=utf-8"),
         "/admin/admin/leaderboard.js" => ("admin/leaderboard.js", "application/javascript; charset=utf-8"),
+        "/admin/admin/requests.js" => ("admin/requests.js", "application/javascript; charset=utf-8"),
         "/admin/admin/pi_setup.js" => ("admin/pi_setup.js", "application/javascript; charset=utf-8"),
         "/account" | "/account/" => ("account_ui.html", "text/html; charset=utf-8"),
         "/account/account_ui.css" => ("account_ui.css", "text/css; charset=utf-8"),
@@ -1677,6 +1678,7 @@ pub fn handle_admin_route_with_peer(
             0.0
         };
         return Some(ok_json(json!({
+            "active_requests": state.request_log.active_count(),
             "settings": settings,
             "stats": {
                 "total_users": users.len(),
@@ -2547,6 +2549,64 @@ pub fn handle_admin_route_with_peer(
     }
 
     // Audit & Operations
+    if path == "/admin/api/requests" && *method == Method::GET {
+        let mut filter = crate::storage::request_log::RequestLogFilter {
+            limit: 100,
+            ..Default::default()
+        };
+        if let Some(q) = uri.query() {
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    let v_spaces = v.replace('+', "%20");
+                    let dec = decode_segment(&v_spaces).unwrap_or_else(|| v.replace('+', " "));
+                    let trimmed = dec.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match k {
+                        "limit" => {
+                            if let Ok(n) = trimmed.parse::<usize>() {
+                                filter.limit = n.clamp(1, 500);
+                            }
+                        }
+                        "model" => filter.model = Some(trimmed.to_string()),
+                        "user" => filter.user = Some(trimmed.to_string()),
+                        "key" => filter.key = Some(trimmed.to_string()),
+                        "status" => filter.status = Some(trimmed.to_string()),
+                        "q" => filter.query = Some(trimmed.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let (active, items) = state.request_log.list(&filter);
+        return Some(ok_json(json!({
+            "active_count": state.request_log.active_count(),
+            "active": active,
+            "items": items,
+        })));
+    }
+    if path == "/admin/api/requests" && *method == Method::DELETE {
+        if ctx.role != "super_admin" {
+            return Some(forbidden("Super-admin access required."));
+        }
+        let cleared = state.request_log.clear();
+        return Some(ok_json(json!({ "cleared": cleared })));
+    }
+    if let Some(raw_id) = path.strip_prefix("/admin/api/requests/") {
+        if *method == Method::GET {
+            let Some(id) = decode_segment(raw_id) else {
+                return Some(bad_req("Invalid request id"));
+            };
+            return Some(match state.request_log.get(&id) {
+                Some(entry) => json_response(
+                    StatusCode::OK,
+                    serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into()),
+                ),
+                None => not_found("Request log entry not found"),
+            });
+        }
+    }
     if path == "/admin/api/audit" && *method == Method::GET {
         if ctx.role != "super_admin" {
             return Some(forbidden("Super-admin access required."));
@@ -4263,5 +4323,192 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert!(seen[0].starts_with("POST /internal/models/warm "));
         assert!(seen[1].starts_with("POST /internal/models/unload "));
+    }
+
+    #[tokio::test]
+    async fn request_log_admin_endpoints_list_get_and_clear() {
+        let db_path = std::env::temp_dir().join(format!("zako_req_log_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+        let store = Arc::new(AccessStore::open(&db_path).unwrap());
+        let now = unix_now_f64();
+        let exp = (now as i64) + 3600;
+
+        for (uid, uname, role, sid) in [
+            ("u_sa", "root", "super_admin", "sess_req_sa"),
+            ("u_adm", "ops", "admin", "sess_req_adm"),
+        ] {
+            store
+                .insert_user(&UserRecord {
+                    id: uid.into(),
+                    username: uname.into(),
+                    role: role.into(),
+                    enabled: true,
+                    created_at: now,
+                    allowed_models: "*".into(),
+                    max_ctx: None,
+                    max_tokens: None,
+                    max_rpm: None,
+                    max_concurrent: None,
+                    total_requests: 0,
+                    total_prompt_tokens: 0,
+                    total_completion_tokens: 0,
+                    last_seen_at: None,
+                    email: None,
+                    password_hash: None,
+                    must_change_password: false,
+                    total_errors: 0,
+                    total_latency_ms: 0.0,
+                    max_latency_ms: 0.0,
+                    totp_secret: None,
+                    totp_enabled: false,
+                    totp_pending_secret: None,
+                    totp_last_step: -1,
+                })
+                .unwrap();
+            store
+                .insert_session(&SessionRecord {
+                    id: sid.into(),
+                    user_id: uid.into(),
+                    expires_at: exp,
+                })
+                .unwrap();
+        }
+
+        let mut fe = FeState::new(crate::config::FeConfig::default());
+        let secret = fe.session_secret_bytes();
+        fe.auth = Some(Arc::new(crate::auth::Authenticator::new(
+            Arc::clone(&store),
+            secret.clone(),
+            None,
+            None,
+        )));
+        fe.store = Some(Arc::clone(&store));
+        fe.request_log.set_store(Some(Arc::clone(&store)));
+        let state = Arc::new(fe);
+
+        let sa_tok = sign_session_token(
+            &secret,
+            &SessionPayload {
+                uid: "u_sa".into(),
+                role: "super_admin".into(),
+                sid: "sess_req_sa".into(),
+                iat: now as i64,
+                exp,
+            },
+        )
+        .unwrap();
+        let adm_tok = sign_session_token(
+            &secret,
+            &SessionPayload {
+                uid: "u_adm".into(),
+                role: "admin".into(),
+                sid: "sess_req_adm".into(),
+                iat: now as i64,
+                exp,
+            },
+        )
+        .unwrap();
+
+        let in_flight = crate::storage::request_log::RequestLogGuard::start(
+            state.request_log.clone(),
+            crate::storage::request_log::RequestLogEntry {
+                id: crate::storage::request_log::RequestLogTracker::next_id(now),
+                created_at: now,
+                finished_at: None,
+                status: "in_flight".into(),
+                http_status: None,
+                user_id: "u_alice".into(),
+                username: "alice".into(),
+                key_id: Some("k_prod".into()),
+                key_name: Some("prod-agent".into()),
+                key_prefix: Some("zk_live_abcd".into()),
+                auth_method: "api_key".into(),
+                endpoint: "/v1/chat/completions".into(),
+                model: "gemma-4-26b-a4b-it".into(),
+                node: None,
+                stream: true,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                latency_ms: 0.0,
+                request_content: "user: hello streaming".into(),
+                response_content: String::new(),
+            },
+        );
+        in_flight.set_node("dgx");
+
+        let done_id = crate::storage::request_log::RequestLogTracker::next_id(now);
+        let done_guard = crate::storage::request_log::RequestLogGuard::start(
+            state.request_log.clone(),
+            crate::storage::request_log::RequestLogEntry {
+                id: done_id.clone(),
+                created_at: now,
+                finished_at: None,
+                status: "in_flight".into(),
+                http_status: None,
+                user_id: "u_alice".into(),
+                username: "alice".into(),
+                key_id: Some("k_prod".into()),
+                key_name: Some("prod-agent".into()),
+                key_prefix: Some("zk_live_abcd".into()),
+                auth_method: "api_key".into(),
+                endpoint: "/v1/chat/completions".into(),
+                model: "muse-4-32b".into(),
+                node: None,
+                stream: false,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                latency_ms: 0.0,
+                request_content: "user: ping".into(),
+                response_content: String::new(),
+            },
+        );
+        done_guard.set_node("ftc");
+        done_guard.finish(200, false, 12, 8, 42.5, "pong!".into(), now + 0.05);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let call = |method: Method, uri_str: &str, tok: &str| {
+            let state = state.clone();
+            let uri: Uri = uri_str.parse().unwrap();
+            let mut h = HeaderMap::new();
+            h.insert(
+                hyper::header::COOKIE,
+                format!("{}={tok}", crate::auth::session::SESSION_COOKIE_NAME)
+                    .parse()
+                    .unwrap(),
+            );
+            async move {
+                let resp = handle_admin_route(state, &method, uri.path(), &uri, &h, &Bytes::new())
+                    .expect("route matched");
+                let status = resp.status();
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                (status, json)
+            }
+        };
+
+        let (st, list) = call(Method::GET, "/admin/api/requests?user=alice", &sa_tok).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(list["active_count"].as_u64(), Some(1));
+        assert_eq!(list["active"].as_array().unwrap().len(), 1);
+        assert_eq!(list["active"][0]["key_name"], "prod-agent");
+        assert_eq!(list["active"][0]["key_prefix"], "zk_live_abcd");
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(list["items"][0]["model"], "muse-4-32b");
+
+        let (st, detail) = call(Method::GET, &format!("/admin/api/requests/{done_id}"), &sa_tok).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(detail["request_content"], "user: ping");
+        assert_eq!(detail["response_content"], "pong!");
+        assert_eq!(detail["key_prefix"], "zk_live_abcd");
+
+        let (st, _) = call(Method::DELETE, "/admin/api/requests", &adm_tok).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, cleared) = call(Method::DELETE, "/admin/api/requests", &sa_tok).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(cleared["cleared"].as_u64().unwrap_or(0) >= 1);
+
+        drop(in_flight);
+        let _ = std::fs::remove_file(&db_path);
     }
 }

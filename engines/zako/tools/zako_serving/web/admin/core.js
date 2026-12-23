@@ -53,6 +53,7 @@
     users: "Users",
     policy: "Policy",
     operations: "Operations",
+    requests: "Requests",
     leaderboard: "Leaderboard",
     "pi-setup": "Pi Setup",
   };
@@ -69,6 +70,9 @@
     cluster: "cluster",
     clusters: "cluster",
     clusteres: "cluster",
+    requests: "requests",
+    traffic: "requests",
+    logs: "requests",
     leaderboard: "leaderboard",
     ranks: "leaderboard",
     top: "leaderboard",

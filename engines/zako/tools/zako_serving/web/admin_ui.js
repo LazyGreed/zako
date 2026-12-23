@@ -30,6 +30,7 @@
       else link.removeAttribute("aria-current");
     });
 
+    if (view === "requests" && state.authenticated && Z.refreshRequests) Z.refreshRequests(false);
     if (view === "operations" && state.authenticated) Z.refreshOperations();
     if (view === "cluster" && state.authenticated) Z.refreshWorkerPolicies();
     if (view === "users" && state.authenticated && Z.refreshInvites) Z.refreshInvites();
@@ -232,6 +233,7 @@
     }
     Z.initCore();
     Z.initOverview();
+    Z.initRequests();
     Z.initOperations();
     Z.initSettingsForm();
     Z.initUsers();

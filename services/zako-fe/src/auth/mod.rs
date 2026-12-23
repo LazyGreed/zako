@@ -38,6 +38,10 @@ pub struct AuthContext {
     pub email: Option<String>,
     pub role: String,
     pub key_id: String,
+    #[serde(default)]
+    pub key_name: Option<String>,
+    #[serde(default)]
+    pub key_prefix: Option<String>,
     pub eff_max_ctx: i64,
     pub eff_max_tokens: i64,
     pub eff_max_rpm: i64,
@@ -149,6 +153,8 @@ impl Authenticator {
             &user,
             &settings,
             key_rec.id,
+            Some(key_rec.name),
+            Some(key_rec.key_prefix),
             "api_key",
             policy,
             total_tokens_used,
@@ -179,6 +185,8 @@ impl Authenticator {
             &user,
             &settings,
             String::new(),
+            None,
+            None,
             "session",
             None,
             0,
@@ -254,10 +262,13 @@ fn check_user_access(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_auth_context(
     user: &UserRecord,
     settings: &GlobalSettings,
     key_id: String,
+    key_name: Option<String>,
+    key_prefix: Option<String>,
     auth_method: &str,
     policy: Option<KeyPolicy>,
     total_tokens_used: u64,
@@ -270,6 +281,8 @@ fn build_auth_context(
         email: user.email.clone(),
         role: user.role.clone(),
         key_id,
+        key_name,
+        key_prefix,
         eff_max_ctx: user.max_ctx.unwrap_or(settings.default_max_ctx),
         eff_max_tokens: user.max_tokens.unwrap_or(settings.default_max_tokens),
         eff_max_rpm: user.max_rpm.unwrap_or(settings.default_max_rpm),

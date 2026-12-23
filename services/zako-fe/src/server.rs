@@ -140,6 +140,7 @@ pub struct FeState {
     pub store: Option<Arc<AccessStore>>,
     pub auth: Option<Arc<Authenticator>>,
     pub usage_buffer: Option<Arc<UsageBuffer>>,
+    pub request_log: Arc<crate::storage::request_log::RequestLogTracker>,
     session_secret: Vec<u8>,
     pub client: Client<HttpConnector, Full<Bytes>>,
     pub draining: AtomicBool,
@@ -179,6 +180,7 @@ impl FeState {
             store: None,
             auth: None,
             usage_buffer: None,
+            request_log: Arc::new(crate::storage::request_log::RequestLogTracker::new(None)),
             session_secret,
             client,
             draining: AtomicBool::new(false),
@@ -224,6 +226,7 @@ impl FeState {
                 Some(Arc::clone(&usage_buffer)),
             ));
             state.session_secret = secret;
+            state.request_log.set_store(Some(Arc::clone(&store)));
             state.store = Some(store);
             state.auth = Some(auth);
             state.usage_buffer = Some(usage_buffer);

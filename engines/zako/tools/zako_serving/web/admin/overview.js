@@ -19,6 +19,12 @@
     setTxt("nav-count-models", models.length);
     setTxt("nav-count-keys", keys.length);
     setTxt("nav-count-users", users.length);
+    const activeReqs = Number((state.summary && state.summary.active_requests) || 0);
+    const reqPill = document.getElementById("nav-count-requests");
+    if (reqPill && (activeReqs > 0 || state.activeView !== "requests")) {
+      reqPill.textContent = String(activeReqs);
+      reqPill.classList.toggle("is-live", activeReqs > 0);
+    }
   }
 
   function workerLoadMeter(name, active, capacity) {
@@ -123,6 +129,7 @@
         Z.fetchCluster(undefined, true),
         Z.fetchModels(undefined, true),
         Z.refreshWorkerPolicies(true),
+        (state.activeView === "requests" && Z.refreshRequests) ? Z.refreshRequests(true) : Promise.resolve(),
       ]);
       state.summary = data;
       state.lastUpdatedAt = new Date();

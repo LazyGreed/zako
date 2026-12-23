@@ -467,6 +467,8 @@ pub fn handle_public_invite_claim(
                 email: user.email.clone(),
                 role: user.role.clone(),
                 key_id: String::new(),
+                key_name: None,
+                key_prefix: None,
                 eff_max_ctx: user.max_ctx.unwrap_or(0),
                 eff_max_tokens: user.max_tokens.unwrap_or(0),
                 eff_max_rpm: user.max_rpm.unwrap_or(0),

@@ -3,13 +3,14 @@ use std::collections::HashSet;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-pub const TABLE_NAMES: [&str; 12] = [
+pub const TABLE_NAMES: [&str; 13] = [
     "api_keys",
     "audit_events",
     "invites",
     "model_configs",
     "node_policies",
     "operator_events",
+    "request_logs",
     "routing_groups",
     "sessions",
     "settings",
@@ -165,6 +166,31 @@ CREATE TABLE IF NOT EXISTS routing_groups (
     description TEXT NOT NULL DEFAULT '',
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS request_logs (
+    id TEXT PRIMARY KEY,
+    created_at REAL NOT NULL,
+    finished_at REAL,
+    status TEXT NOT NULL DEFAULT 'ok',
+    http_status INTEGER,
+    user_id TEXT NOT NULL DEFAULT '',
+    username TEXT NOT NULL DEFAULT '',
+    key_id TEXT,
+    key_name TEXT,
+    key_prefix TEXT,
+    auth_method TEXT NOT NULL DEFAULT '',
+    endpoint TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    node TEXT,
+    stream INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    latency_ms REAL NOT NULL DEFAULT 0.0,
+    request_content TEXT NOT NULL DEFAULT '',
+    response_content TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS warm_schedules (
     node_name TEXT NOT NULL,

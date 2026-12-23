@@ -1,0 +1,600 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::storage::AccessStore;
+
+pub const MAX_CONTENT_BYTES: usize = 32 * 1024;
+pub const MAX_PREVIEW_CHARS: usize = 220;
+pub const MAX_DB_ROWS: i64 = 1000;
+const MAX_MEM_RECENT: usize = 200;
+
+static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestLogEntry {
+    pub id: String,
+    pub created_at: f64,
+    pub finished_at: Option<f64>,
+    pub status: String,
+    pub http_status: Option<i64>,
+    pub user_id: String,
+    pub username: String,
+    pub key_id: Option<String>,
+    pub key_name: Option<String>,
+    pub key_prefix: Option<String>,
+    pub auth_method: String,
+    pub endpoint: String,
+    pub model: String,
+    pub node: Option<String>,
+    pub stream: bool,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub latency_ms: f64,
+    pub request_content: String,
+    pub response_content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestLogSummary {
+    pub id: String,
+    pub created_at: f64,
+    pub finished_at: Option<f64>,
+    pub status: String,
+    pub http_status: Option<i64>,
+    pub user_id: String,
+    pub username: String,
+    pub key_id: Option<String>,
+    pub key_name: Option<String>,
+    pub key_prefix: Option<String>,
+    pub auth_method: String,
+    pub endpoint: String,
+    pub model: String,
+    pub node: Option<String>,
+    pub stream: bool,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub latency_ms: f64,
+    pub request_preview: String,
+    pub response_preview: String,
+    pub request_bytes: usize,
+    pub response_bytes: usize,
+}
+
+impl RequestLogEntry {
+    pub fn to_summary(&self) -> RequestLogSummary {
+        RequestLogSummary {
+            id: self.id.clone(),
+            created_at: self.created_at,
+            finished_at: self.finished_at,
+            status: self.status.clone(),
+            http_status: self.http_status,
+            user_id: self.user_id.clone(),
+            username: self.username.clone(),
+            key_id: self.key_id.clone(),
+            key_name: self.key_name.clone(),
+            key_prefix: self.key_prefix.clone(),
+            auth_method: self.auth_method.clone(),
+            endpoint: self.endpoint.clone(),
+            model: self.model.clone(),
+            node: self.node.clone(),
+            stream: self.stream,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            latency_ms: self.latency_ms,
+            request_preview: make_preview(&self.request_content),
+            response_preview: make_preview(&self.response_content),
+            request_bytes: self.request_content.len(),
+            response_bytes: self.response_content.len(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct RequestLogFilter {
+    pub limit: usize,
+    pub model: Option<String>,
+    pub user: Option<String>,
+    pub key: Option<String>,
+    pub status: Option<String>,
+    pub query: Option<String>,
+}
+
+pub struct RequestLogTracker {
+    in_flight: Mutex<HashMap<String, RequestLogEntry>>,
+    recent: Mutex<VecDeque<RequestLogEntry>>,
+    store: Mutex<Option<Arc<AccessStore>>>,
+}
+
+impl Default for RequestLogTracker {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl RequestLogTracker {
+    pub fn new(store: Option<Arc<AccessStore>>) -> Self {
+        Self {
+            in_flight: Mutex::new(HashMap::new()),
+            recent: Mutex::new(VecDeque::with_capacity(MAX_MEM_RECENT)),
+            store: Mutex::new(store),
+        }
+    }
+
+    pub fn set_store(&self, store: Option<Arc<AccessStore>>) {
+        let mut g = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        *g = store;
+    }
+
+    pub fn next_id(now_secs: f64) -> String {
+        let ms = (now_secs * 1000.0) as u64;
+        let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("req_{ms:x}_{seq:x}")
+    }
+
+    pub fn start(&self, entry: RequestLogEntry) -> String {
+        let id = entry.id.clone();
+        let mut g = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(id.clone(), entry);
+        id
+    }
+
+    pub fn update_node(&self, id: &str, node: &str) {
+        let mut g = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = g.get_mut(id) {
+            e.node = Some(node.to_string());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish(
+        &self,
+        id: &str,
+        http_status: i64,
+        error: bool,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        latency_ms: f64,
+        response_content: String,
+        finished_at: f64,
+    ) {
+        let entry_opt = {
+            let mut g = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            g.remove(id)
+        };
+        let Some(mut entry) = entry_opt else {
+            return;
+        };
+        entry.finished_at = Some(finished_at);
+        entry.status = if error { "error".into() } else { "ok".into() };
+        entry.http_status = Some(http_status);
+        entry.prompt_tokens = prompt_tokens.max(0);
+        entry.completion_tokens = completion_tokens.max(0);
+        entry.latency_ms = latency_ms.max(0.0);
+        entry.response_content = truncate_utf8(&response_content, MAX_CONTENT_BYTES);
+
+        {
+            let mut rec = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+            if rec.len() >= MAX_MEM_RECENT {
+                rec.pop_back();
+            }
+            rec.push_front(entry.clone());
+        }
+
+        let store_opt = self.store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(store) = store_opt {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = store.insert_request_log(&entry, MAX_DB_ROWS);
+                });
+            } else {
+                let _ = store.insert_request_log(&entry, MAX_DB_ROWS);
+            }
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn list(&self, filter: &RequestLogFilter) -> (Vec<RequestLogSummary>, Vec<RequestLogSummary>) {
+        let limit = filter.limit.clamp(1, 500);
+        let mut active: Vec<RequestLogEntry> = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        active.sort_by(|a, b| {
+            b.created_at
+                .partial_cmp(&a.created_at)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let active_summaries: Vec<RequestLogSummary> = active
+            .iter()
+            .filter(|e| matches_filter(e, filter))
+            .map(RequestLogEntry::to_summary)
+            .collect();
+
+        let store_opt = self.store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let completed_entries: Vec<RequestLogEntry> = if let Some(store) = store_opt {
+            store.list_request_logs(filter).unwrap_or_default()
+        } else {
+            self.recent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|e| matches_filter(e, filter))
+                .take(limit)
+                .cloned()
+                .collect()
+        };
+
+        let completed_summaries = completed_entries
+            .iter()
+            .map(RequestLogEntry::to_summary)
+            .collect();
+        (active_summaries, completed_summaries)
+    }
+
+    pub fn get(&self, id: &str) -> Option<RequestLogEntry> {
+        if let Some(e) = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+        {
+            return Some(e.clone());
+        }
+        if let Some(e) = self
+            .recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|e| e.id == id)
+        {
+            return Some(e.clone());
+        }
+        let store_opt = self.store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        store_opt.and_then(|s| s.get_request_log(id).ok().flatten())
+    }
+
+    pub fn clear(&self) -> usize {
+        let mem_cleared = {
+            let mut rec = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+            let n = rec.len();
+            rec.clear();
+            n
+        };
+        let store_opt = self.store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(store) = store_opt {
+            store.clear_request_logs().unwrap_or(mem_cleared)
+        } else {
+            mem_cleared
+        }
+    }
+}
+
+pub fn matches_filter(e: &RequestLogEntry, f: &RequestLogFilter) -> bool {
+    if let Some(ref st) = f.status {
+        if !st.is_empty() && st != "all" && !e.status.eq_ignore_ascii_case(st) {
+            return false;
+        }
+    }
+    if let Some(ref m) = f.model {
+        if !m.is_empty() && !e.model.to_lowercase().contains(&m.to_lowercase()) {
+            return false;
+        }
+    }
+    if let Some(ref u) = f.user {
+        if !u.is_empty() {
+            let ul = u.to_lowercase();
+            if !e.username.to_lowercase().contains(&ul) && !e.user_id.to_lowercase().contains(&ul) {
+                return false;
+            }
+        }
+    }
+    if let Some(ref k) = f.key {
+        if !k.is_empty() {
+            let kl = k.to_lowercase();
+            let hit = e.key_name.as_deref().unwrap_or("").to_lowercase().contains(&kl)
+                || e.key_prefix.as_deref().unwrap_or("").to_lowercase().contains(&kl)
+                || e.key_id.as_deref().unwrap_or("").to_lowercase().contains(&kl);
+            if !hit {
+                return false;
+            }
+        }
+    }
+    if let Some(ref q) = f.query {
+        if !q.is_empty() {
+            let ql = q.to_lowercase();
+            let hit = e.model.to_lowercase().contains(&ql)
+                || e.username.to_lowercase().contains(&ql)
+                || e.key_name.as_deref().unwrap_or("").to_lowercase().contains(&ql)
+                || e.key_prefix.as_deref().unwrap_or("").to_lowercase().contains(&ql)
+                || e.request_content.to_lowercase().contains(&ql)
+                || e.response_content.to_lowercase().contains(&ql);
+            if !hit {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].to_string();
+    out.push_str("\n…[truncated]");
+    out
+}
+
+pub fn push_capped(buf: &mut String, piece: &str, max_bytes: usize) {
+    if piece.is_empty() || buf.len() >= max_bytes {
+        return;
+    }
+    let rem = max_bytes - buf.len();
+    if piece.len() <= rem {
+        buf.push_str(piece);
+    } else {
+        let mut end = rem;
+        while end > 0 && !piece.is_char_boundary(end) {
+            end -= 1;
+        }
+        buf.push_str(&piece[..end]);
+    }
+}
+
+fn make_preview(s: &str) -> String {
+    let clean: String = s
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean.chars().count() <= MAX_PREVIEW_CHARS {
+        clean
+    } else {
+        let mut out: String = clean.chars().take(MAX_PREVIEW_CHARS).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn format_content_value(v: &Value, out: &mut String) {
+    match v {
+        Value::String(s) => push_capped(out, s, MAX_CONTENT_BYTES),
+        Value::Array(parts) => {
+            for (i, part) in parts.iter().enumerate() {
+                if i > 0 {
+                    push_capped(out, "\n", MAX_CONTENT_BYTES);
+                }
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    push_capped(out, t, MAX_CONTENT_BYTES);
+                } else if let Some(kind) = part.get("type").and_then(Value::as_str) {
+                    if kind == "image_url" || kind == "image" || kind == "input_image" {
+                        push_capped(out, "[image]", MAX_CONTENT_BYTES);
+                    } else if kind == "input_audio" || kind == "audio" {
+                        push_capped(out, "[audio]", MAX_CONTENT_BYTES);
+                    } else if let Some(c) = part.get("content").and_then(Value::as_str) {
+                        push_capped(out, c, MAX_CONTENT_BYTES);
+                    } else {
+                        push_capped(out, &format!("[{kind}]"), MAX_CONTENT_BYTES);
+                    }
+                }
+            }
+        }
+        Value::Null => {}
+        other => push_capped(out, &other.to_string(), MAX_CONTENT_BYTES),
+    }
+}
+
+pub fn extract_request_content(body: &Value) -> String {
+    let mut out = String::new();
+    if let Some(sys) = body.get("system") {
+        push_capped(&mut out, "[system]\n", MAX_CONTENT_BYTES);
+        format_content_value(sys, &mut out);
+        push_capped(&mut out, "\n\n", MAX_CONTENT_BYTES);
+    }
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        for (i, m) in msgs.iter().enumerate() {
+            if out.len() >= MAX_CONTENT_BYTES {
+                break;
+            }
+            if i > 0 {
+                push_capped(&mut out, "\n\n", MAX_CONTENT_BYTES);
+            }
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("message");
+            push_capped(&mut out, &format!("[{role}]\n"), MAX_CONTENT_BYTES);
+            if let Some(c) = m.get("content") {
+                format_content_value(c, &mut out);
+            }
+            if let Some(tc) = m.get("tool_calls").and_then(Value::as_array) {
+                if !tc.is_empty() {
+                    push_capped(&mut out, &format!("\n[tool_calls: {}]", tc.len()), MAX_CONTENT_BYTES);
+                }
+            }
+        }
+        return truncate_utf8(&out, MAX_CONTENT_BYTES);
+    }
+    if let Some(prompt) = body.get("prompt") {
+        format_content_value(prompt, &mut out);
+        return truncate_utf8(&out, MAX_CONTENT_BYTES);
+    }
+    if let Some(input) = body.get("input") {
+        format_content_value(input, &mut out);
+        return truncate_utf8(&out, MAX_CONTENT_BYTES);
+    }
+    if let Some(contents) = body.get("contents").and_then(Value::as_array) {
+        for (i, c) in contents.iter().enumerate() {
+            if i > 0 {
+                push_capped(&mut out, "\n\n", MAX_CONTENT_BYTES);
+            }
+            let role = c.get("role").and_then(Value::as_str).unwrap_or("user");
+            push_capped(&mut out, &format!("[{role}]\n"), MAX_CONTENT_BYTES);
+            if let Some(parts) = c.get("parts") {
+                format_content_value(parts, &mut out);
+            }
+        }
+        return truncate_utf8(&out, MAX_CONTENT_BYTES);
+    }
+    truncate_utf8(&body.to_string(), MAX_CONTENT_BYTES)
+}
+
+pub fn extract_response_content(body: &Value) -> String {
+    if let Some(err) = body.get("error") {
+        if !err.is_null() {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| err.to_string());
+            return truncate_utf8(&format!("[error] {msg}"), MAX_CONTENT_BYTES);
+        }
+    }
+    if let Some(choices) = body.get("choices").and_then(Value::as_array) {
+        if let Some(first) = choices.first() {
+            let mut content = String::new();
+            let mut reasoning = String::new();
+            if let Some(msg) = first.get("message") {
+                if let Some(r) = msg.get("reasoning_content").and_then(Value::as_str) {
+                    push_capped(&mut reasoning, r, MAX_CONTENT_BYTES);
+                }
+                if let Some(c) = msg.get("content") {
+                    format_content_value(c, &mut content);
+                }
+                if let Some(tc) = msg.get("tool_calls").and_then(Value::as_array) {
+                    if !tc.is_empty() {
+                        push_capped(&mut content, &format!("\n[tool_calls] {}", Value::Array(tc.clone())), MAX_CONTENT_BYTES);
+                    }
+                }
+            } else if let Some(txt) = first.get("text").and_then(Value::as_str) {
+                push_capped(&mut content, txt, MAX_CONTENT_BYTES);
+            }
+            return combine_response_content(&content, &reasoning);
+        }
+    }
+    if let Some(out_text) = body.get("output_text").and_then(Value::as_str) {
+        return truncate_utf8(out_text, MAX_CONTENT_BYTES);
+    }
+    truncate_utf8(&body.to_string(), MAX_CONTENT_BYTES)
+}
+
+pub fn append_sse_delta(content: &mut String, reasoning: &mut String, val: &Value) {
+    if let Some(err) = val.get("error") {
+        if !err.is_null() {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("stream error");
+            push_capped(content, &format!("\n[error] {msg}"), MAX_CONTENT_BYTES);
+            return;
+        }
+    }
+    if let Some(choices) = val.get("choices").and_then(Value::as_array) {
+        if let Some(first) = choices.first() {
+            if let Some(delta) = first.get("delta") {
+                if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str) {
+                    push_capped(reasoning, r, MAX_CONTENT_BYTES);
+                }
+                if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                    push_capped(content, c, MAX_CONTENT_BYTES);
+                }
+            } else if let Some(txt) = first.get("text").and_then(Value::as_str) {
+                push_capped(content, txt, MAX_CONTENT_BYTES);
+            }
+        }
+    }
+}
+
+pub fn combine_response_content(content: &str, reasoning: &str) -> String {
+    if reasoning.is_empty() {
+        truncate_utf8(content, MAX_CONTENT_BYTES)
+    } else if content.is_empty() {
+        truncate_utf8(&format!("[reasoning]\n{reasoning}"), MAX_CONTENT_BYTES)
+    } else {
+        truncate_utf8(
+            &format!("[reasoning]\n{reasoning}\n\n[response]\n{content}"),
+            MAX_CONTENT_BYTES,
+        )
+    }
+}
+
+pub struct RequestLogGuard {
+    tracker: Arc<RequestLogTracker>,
+    id: Option<String>,
+    started_at: std::time::Instant,
+}
+
+impl RequestLogGuard {
+    pub fn start(tracker: Arc<RequestLogTracker>, entry: RequestLogEntry) -> Self {
+        let id = tracker.start(entry);
+        Self {
+            tracker,
+            id: Some(id),
+            started_at: std::time::Instant::now(),
+        }
+    }
+
+    pub fn set_node(&self, node: &str) {
+        if let Some(ref id) = self.id {
+            self.tracker.update_node(id, node);
+        }
+    }
+
+    pub fn finish(
+        mut self,
+        http_status: i64,
+        error: bool,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        latency_ms: f64,
+        response_content: String,
+        finished_at: f64,
+    ) {
+        if let Some(id) = self.id.take() {
+            self.tracker.finish(
+                &id,
+                http_status,
+                error,
+                prompt_tokens,
+                completion_tokens,
+                latency_ms,
+                response_content,
+                finished_at,
+            );
+        }
+    }
+}
+
+impl Drop for RequestLogGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            self.tracker.finish(
+                &id,
+                500,
+                true,
+                0,
+                0,
+                self.started_at.elapsed().as_secs_f64() * 1000.0,
+                "[aborted or failed]".to_string(),
+                now,
+            );
+        }
+    }
+}

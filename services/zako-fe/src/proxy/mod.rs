@@ -29,6 +29,10 @@ use crate::protocol::responses::{
 };
 use crate::protocol::SseEvent;
 use crate::server::{is_hop_by_hop, json_response, FeMetrics, FeState, RespBody};
+use crate::storage::request_log::{
+    append_sse_delta, combine_response_content, extract_request_content,
+    extract_response_content, RequestLogEntry, RequestLogGuard, RequestLogTracker,
+};
 use crate::storage::usage::UsageEvent;
 
 const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -1036,6 +1040,37 @@ pub async fn handle_inference(
     let mut last_ctx_err: Option<(StatusCode, Bytes)> = None;
     let mut last_mem_err: Option<(StatusCode, Bytes)> = None;
 
+    let req_now = unix_now_f64();
+    let req_content = parsed_forward
+        .as_ref()
+        .map(extract_request_content)
+        .unwrap_or_else(|| String::from_utf8_lossy(&forward_bytes).chars().take(4096).collect());
+    let mut req_guard = Some(RequestLogGuard::start(
+        Arc::clone(&state.request_log),
+        RequestLogEntry {
+            id: RequestLogTracker::next_id(req_now),
+            created_at: req_now,
+            finished_at: None,
+            status: "in_flight".into(),
+            http_status: None,
+            user_id: ctx.as_ref().map(|c| c.user_id.clone()).unwrap_or_default(),
+            username: ctx.as_ref().map(|c| c.username.clone()).unwrap_or_else(|| "anonymous".into()),
+            key_id: ctx.as_ref().and_then(|c| if c.key_id.is_empty() { None } else { Some(c.key_id.clone()) }),
+            key_name: ctx.as_ref().and_then(|c| c.key_name.clone()),
+            key_prefix: ctx.as_ref().and_then(|c| c.key_prefix.clone()),
+            auth_method: ctx.as_ref().map(|c| c.auth_method.clone()).unwrap_or_else(|| "open".into()),
+            endpoint: path.to_string(),
+            model: model_ref.to_string(),
+            node: None,
+            stream: is_stream,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            latency_ms: 0.0,
+            request_content: req_content,
+            response_content: String::new(),
+        },
+    ));
+
     for attempt in 0..max_attempts {
         let (node, mut lease) = match state.cluster.reserve_for_request_with_session(
             model_ref,
@@ -1058,6 +1093,7 @@ pub async fn handle_inference(
             return auth_err_response(e);
         }
         exclude.push(node.name.clone());
+        if let Some(ref g) = req_guard { g.set_node(&node.name); }
 
         let target_uri: Uri = match format!("{}{}", node.base_url, upstream_path).parse() {
             Ok(u) => u,
@@ -1162,6 +1198,7 @@ pub async fn handle_inference(
                             continue;
                         }
                     }
+                    let err_ts = unix_now_f64();
                     if let (Some(buf), Some(c)) = (&state.usage_buffer, &ctx) {
                         buf.record(UsageEvent {
                             user_id: c.user_id.clone(),
@@ -1171,8 +1208,14 @@ pub async fn handle_inference(
                             completion_tokens: 0,
                             error: true,
                             latency_ms: lease.elapsed_ms(),
-                            timestamp: unix_now_f64(),
+                            timestamp: err_ts,
                         });
+                    }
+                    if let Some(g) = req_guard.take() {
+                        let err_txt = serde_json::from_slice::<Value>(&body)
+                            .map(|v| extract_response_content(&v))
+                            .unwrap_or_else(|_| String::from_utf8_lossy(&body).into_owned());
+                        g.finish(status.as_u16() as i64, true, 0, 0, lease.elapsed_ms(), err_txt, err_ts);
                     }
                     return Response::builder()
                         .status(status)
@@ -1210,7 +1253,8 @@ pub async fn handle_inference(
                         )
                         .with_quota(quota.take())
                         .with_metrics(Arc::clone(&state.metrics), upstream_started)
-                        .with_keepalive(keepalive);
+                        .with_keepalive(keepalive)
+                        .with_request_log(req_guard.take());
                         return out_builder.body(body.boxed()).expect("valid sse response");
                     }
                     state.metrics.observe_upstream_ttft(upstream_started.elapsed());
@@ -1246,6 +1290,14 @@ pub async fn handle_inference(
                         &mut lease,
                         &mut quota,
                     );
+                    if let Some(g) = req_guard.take() {
+                        let parsed_resp = serde_json::from_slice::<Value>(&body_bytes).ok();
+                        let pt = parsed_resp.as_ref().and_then(|v| v.get("usage")).and_then(|u| u.get("prompt_tokens")).and_then(Value::as_i64).unwrap_or(0);
+                        let ct = parsed_resp.as_ref().and_then(|v| v.get("usage")).and_then(|u| u.get("completion_tokens")).and_then(Value::as_i64).unwrap_or(0);
+                        let is_err = !status.is_success() || parsed_resp.as_ref().is_some_and(|v| !v["error"].is_null());
+                        let txt = parsed_resp.as_ref().map(extract_response_content).unwrap_or_else(|| String::from_utf8_lossy(&body_bytes).into_owned());
+                        g.finish(status.as_u16() as i64, is_err, pt, ct, lease.elapsed_ms(), txt, unix_now_f64());
+                    }
                     let mut b = Response::builder()
                         .status(status)
                         .header(CONTENT_TYPE, "application/json")
@@ -1284,7 +1336,8 @@ pub async fn handle_inference(
                     )
                     .with_quota(quota.take())
                     .with_metrics(Arc::clone(&state.metrics), upstream_started)
-                    .with_keepalive(keepalive);
+                    .with_keepalive(keepalive)
+                    .with_request_log(req_guard.take());
                     let mut b = Response::builder()
                         .status(StatusCode::OK)
                         .header(CONTENT_TYPE, "text/event-stream")
@@ -1342,6 +1395,13 @@ pub async fn handle_inference(
                     lease.elapsed_ms(),
                     &mut quota,
                 );
+                if let Some(g) = req_guard.take() {
+                    let pt = oai_resp.get("usage").and_then(|u| u.get("prompt_tokens")).and_then(Value::as_i64).unwrap_or(0);
+                    let ct = oai_resp.get("usage").and_then(|u| u.get("completion_tokens")).and_then(Value::as_i64).unwrap_or(0);
+                    let is_err = !status.is_success() || !oai_resp["error"].is_null();
+                    let txt = extract_response_content(&oai_resp);
+                    g.finish(status.as_u16() as i64, is_err, pt, ct, lease.elapsed_ms(), txt, unix_now_f64());
+                }
                 let translated = match kind {
                     ProtocolKind::Anthropic => {
                         openai_to_anthropic_response(&oai_resp, requested_model.as_deref())
@@ -1949,6 +2009,9 @@ struct TranslatedSseBody<B> {
     /// Tracks consecutive trailing newlines (`\r` ignored) across forwarded chunks.
     /// Starts at 2 (clean SSE event boundary); keep-alives are emitted only when >= 2.
     trailing_newlines: u8,
+    request_log: Option<RequestLogGuard>,
+    sse_content: String,
+    sse_reasoning: String,
 }
 
 impl<B> TranslatedSseBody<B> {
@@ -1980,6 +2043,9 @@ impl<B> TranslatedSseBody<B> {
             ttft_recorded: false,
             keepalive: None,
             trailing_newlines: 2,
+            request_log: None,
+            sse_content: String::new(),
+            sse_reasoning: String::new(),
         }
     }
 
@@ -1990,6 +2056,11 @@ impl<B> TranslatedSseBody<B> {
 
     fn with_metrics(mut self, metrics: Arc<FeMetrics>, started_at: Instant) -> Self {
         self.metrics = Some((metrics, started_at));
+        self
+    }
+
+    fn with_request_log(mut self, guard: Option<RequestLogGuard>) -> Self {
+        self.request_log = guard;
         self
     }
 
@@ -2034,6 +2105,7 @@ impl<B> TranslatedSseBody<B> {
                 quota.release();
             }
         }
+        let lat_ms = lease.as_ref().map(|l| l.elapsed_ms()).unwrap_or(0.0);
         if let (Some(buf), Some(c), Some(lease)) = (&self.usage_buffer, &self.ctx, lease) {
             buf.record(UsageEvent {
                 user_id: c.user_id.clone(),
@@ -2045,6 +2117,18 @@ impl<B> TranslatedSseBody<B> {
                 latency_ms: lease.elapsed_ms(),
                 timestamp: now,
             });
+        }
+        if let Some(g) = self.request_log.take() {
+            let resp_txt = combine_response_content(&self.sse_content, &self.sse_reasoning);
+            g.finish(
+                if self.saw_error { 500 } else { 200 },
+                self.saw_error,
+                self.prompt_tokens,
+                self.completion_tokens,
+                lat_ms,
+                resp_txt,
+                now,
+            );
         }
     }
 
@@ -2066,8 +2150,8 @@ impl<B> TranslatedSseBody<B> {
             }
             return;
         }
-        // In passthrough mode, skip JSON parsing unless the chunk might carry error or usage fields.
-        if self.translator.is_none() {
+        // In passthrough mode, skip JSON parsing unless needed for error, usage, or request logging.
+        if self.translator.is_none() && self.request_log.is_none() {
             let need_usage = self.usage_buffer.is_some()
                 || self.quota.is_some()
                 || self.lease.as_ref().is_some_and(NodeLease::has_hint);
@@ -2077,6 +2161,9 @@ impl<B> TranslatedSseBody<B> {
         }
         if let Ok(val) = serde_json::from_str::<Value>(payload_str) {
             self.saw_error |= !val["error"].is_null();
+            if self.request_log.is_some() {
+                append_sse_delta(&mut self.sse_content, &mut self.sse_reasoning, &val);
+            }
             if let Some(u) = val.get("usage") {
                 if let Some(pt) = u.get("prompt_tokens").and_then(Value::as_i64) {
                     self.prompt_tokens = self.prompt_tokens.max(pt);

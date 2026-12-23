@@ -120,6 +120,11 @@
             <span class="nav-text">Workers</span>
             <span id="nav-count-nodes" class="nav-pill">0</span>
           </a>
+          <a href="#requests" class="side-link" data-view="requests">
+            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 4h11M2.5 8h8M2.5 12h11"/><circle cx="12.5" cy="8" r="1.5" fill="currentColor" stroke="none"/></svg>
+            <span class="nav-text">Requests</span>
+            <span id="nav-count-requests" class="nav-pill">0</span>
+          </a>
           <a href="#leaderboard" class="side-link" data-view="leaderboard">
             <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 13.5v-5h3v5M6.5 13.5v-10h3v10M10.5 13.5v-7h3v7"/></svg>
             <span class="nav-text">Leaderboard</span>
@@ -993,6 +998,84 @@
 
         <!-- 07 / LEADERBOARD -->
 
+        <section id="sec-requests" class="panel view-panel" data-view="requests" aria-labelledby="requests-heading" hidden>
+          <div class="workspace-heading">
+            <div>
+              <p class="workspace-kicker">Monitoring / Requests</p>
+              <h2 id="requests-heading" class="workspace-title">Live &amp; Recent Requests</h2>
+            </div>
+            <div class="workspace-actions">
+              <span id="requests-count-meta" class="req-count-meta">0 in flight · 0 recent</span>
+              <button id="req-refresh-btn" class="btn-outline btn-sm" type="button">Refresh</button>
+              <button id="req-clear-btn" class="btn-outline btn-sm" type="button">Clear history</button>
+            </div>
+          </div>
+
+          <div class="sub-card">
+            <div class="req-filter-bar">
+              <input id="req-filter-q" class="field-input req-filter-wide" type="search" placeholder="Search prompt, response, user, key, model…" aria-label="Search requests" />
+              <input id="req-filter-user" class="field-input" type="search" placeholder="User" aria-label="Filter by user" />
+              <input id="req-filter-key" class="field-input" type="search" placeholder="Key name or prefix" aria-label="Filter by API key" />
+              <input id="req-filter-model" class="field-input" type="search" placeholder="Model" aria-label="Filter by model" />
+              <select id="req-filter-status" class="field-input" aria-label="Filter by status">
+                <option value="">All statuses</option>
+                <option value="in_flight">In flight</option>
+                <option value="ok">OK</option>
+                <option value="error">Error</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="request-inspector" class="sub-card req-inspector" hidden>
+            <div class="sub-card-head">
+              <div>
+                <h3 id="req-insp-title" class="sub-title">Request inspector</h3>
+              </div>
+              <button id="req-insp-close" class="btn-outline btn-sm" type="button">Close</button>
+            </div>
+            <div id="req-insp-meta" class="req-meta-grid"></div>
+            <div class="req-inspector-grid">
+              <div class="req-pane">
+                <div class="req-pane-head">
+                  <span class="req-pane-label">Request content</span>
+                  <button id="req-insp-copy-req" class="btn-outline btn-sm" type="button">Copy</button>
+                </div>
+                <pre id="req-insp-request" class="req-content-pre"></pre>
+              </div>
+              <div class="req-pane">
+                <div class="req-pane-head">
+                  <span class="req-pane-label">Response / reasoning</span>
+                  <button id="req-insp-copy-res" class="btn-outline btn-sm" type="button">Copy</button>
+                </div>
+                <pre id="req-insp-response" class="req-content-pre"></pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="sub-card">
+            <div class="sub-card-head">
+              <div><h3 class="sub-title">Traffic log</h3></div>
+              <span class="req-muted">Click any row to inspect full prompt &amp; response</span>
+            </div>
+            <div class="table-wrap">
+              <table id="requests-table" class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Time</th>
+                    <th scope="col">Caller</th>
+                    <th scope="col">API Key</th>
+                    <th scope="col">Model / Node</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Tokens / Latency</th>
+                    <th scope="col">Contents</th>
+                  </tr>
+                </thead>
+                <tbody id="requests-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
         <section id="sec-leaderboard" class="panel view-panel" data-view="leaderboard" aria-labelledby="leaderboard-heading" hidden>
           <div class="workspace-heading">
             <div>
@@ -1383,6 +1466,7 @@
   <script src="/admin/admin/operations.js"></script>
   <script src="/admin/admin/leaderboard.js"></script>
   <script src="/admin/admin/pi_setup.js"></script>
+  <script src="/admin/admin/requests.js"></script>
   <script src="/admin/admin/overview.js"></script>
   <script src="/admin/admin_ui.js?bootstrap=1"></script>
 </body>
