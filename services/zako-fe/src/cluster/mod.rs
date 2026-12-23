@@ -101,6 +101,35 @@ impl ClusterNode {
         self.active_requests = self.active_requests.saturating_sub(1).max(self.gateway_active);
     }
 
+    pub(super) fn release_model_slot(&mut self, model_key: &str) {
+        let Some(canonical) = self
+            .model_metadata
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(model_key))
+            .cloned()
+        else {
+            return;
+        };
+        let max_slots = self.model_max_slots(&canonical);
+        let Some(meta) = self
+            .model_metadata
+            .get_mut(&canonical)
+            .and_then(Value::as_object_mut)
+        else {
+            return;
+        };
+        if let Some(active) = meta.get("active_requests").and_then(Value::as_u64) {
+            meta.insert(
+                "active_requests".into(),
+                Value::from(active.saturating_sub(1)),
+            );
+        }
+        if let Some(avail) = meta.get("available_slots").and_then(Value::as_u64) {
+            let next = (avail as usize).saturating_add(1).min(max_slots);
+            meta.insert("available_slots".into(), Value::from(next as u64));
+        }
+    }
+
     pub(super) fn allows_dispatch(&self, leases: usize) -> bool {
         // A heartbeat can lag a gateway lease, or already include it.
         let active = self.active_requests.max(self.gateway_active).max(leases);
@@ -1298,6 +1327,30 @@ impl ClusterState {
         )
     }
 
+    /// Retain nodes with free slots only within the best warmth tier so a saturated/stale
+    /// warm node is never evicted solely in favor of a cold (`is_model_loaded == Some(false)`) node.
+    fn retain_free_slots_within_warmth<'a>(
+        pool: &mut Vec<&'a ClusterNode>,
+        model: &str,
+        free_slots: impl Fn(&ClusterNode) -> usize,
+    ) {
+        if pool.len() <= 1 {
+            return;
+        }
+        let warm_has_free = pool
+            .iter()
+            .any(|n| n.is_model_loaded(model) != Some(false) && free_slots(n) > 0);
+        if warm_has_free {
+            pool.retain(|n| n.is_model_loaded(model) != Some(false) && free_slots(n) > 0);
+            return;
+        }
+        if pool.iter().all(|n| n.is_model_loaded(model) == Some(false))
+            && pool.iter().any(|n| free_slots(n) > 0)
+        {
+            pool.retain(|n| free_slots(n) > 0);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn select_snapshot(
         &self,
@@ -1432,9 +1485,7 @@ impl ClusterState {
                 .filter(|n| ordinary_target(n))
                 .collect();
             filter_by_context(&mut fallback);
-            if fallback.iter().any(|n| free_slots(n) > 0) {
-                fallback.retain(|n| free_slots(n) > 0);
-            }
+            Self::retain_free_slots_within_warmth(&mut fallback, model_str, free_slots);
             return fallback
                 .into_iter()
                 .min_by(|a, b| {
@@ -1448,8 +1499,8 @@ impl ClusterState {
         if serial && strategy != "priority" && candidates.iter().any(|n| n.active_requests == 0) {
             candidates.retain(|n| n.active_requests == 0);
         }
-        if !serial && candidates.iter().any(|n| free_slots(n) > 0) {
-            candidates.retain(|n| free_slots(n) > 0);
+        if !serial {
+            Self::retain_free_slots_within_warmth(&mut candidates, model_str, free_slots);
         }
         match strategy.as_str() {
             "priority" => candidates.first().cloned().cloned(),
@@ -3008,5 +3059,133 @@ mod tests {
         cluster.record_upstream_error("worker-0", "502".into(), now + 0.2);
         assert!(cluster.select_node(None, None, &[]).is_none());
         assert!(cluster.select_node(None, Some("grp"), &[]).is_none());
+    }
+
+    #[test]
+    fn select_node_keeps_warm_node_over_cold_when_warm_has_stale_zero_free_slots() {
+        let cluster = ClusterState::new(&["http://dgx:8989".into(), "http://ftc:8989".into()], &[]);
+        let model = "qwen4-35b-a3b";
+        let mut dgx_meta = BTreeMap::new();
+        dgx_meta.insert(
+            model.to_string(),
+            serde_json::json!({
+                "id": model,
+                "engine_loaded": true,
+                "execution_slots": 8,
+                "available_slots": 0,
+                "active_requests": 8
+            }),
+        );
+        let mut ftc_meta = BTreeMap::new();
+        ftc_meta.insert(
+            model.to_string(),
+            serde_json::json!({
+                "id": model,
+                "engine_loaded": false,
+                "execution_slots": 8,
+                "available_slots": 8,
+                "active_requests": 0
+            }),
+        );
+        {
+            let mut inner = cluster.inner.write().unwrap();
+            let dgx = inner.nodes.get_mut("worker-0").unwrap();
+            dgx.healthy = true;
+            dgx.models = vec![model.into()];
+            dgx.model_metadata = dgx_meta;
+            let ftc = inner.nodes.get_mut("worker-1").unwrap();
+            ftc.healthy = true;
+            ftc.models = vec![model.into()];
+            ftc.model_metadata = ftc_meta;
+        }
+        assert_eq!(
+            cluster.select_node(Some(model), None, &[]).map(|n| n.name),
+            Some("worker-0".into())
+        );
+    }
+
+    #[test]
+    fn select_node_sheds_from_full_warm_node_to_free_warm_node() {
+        let cluster = ClusterState::new(&["http://dgx-a:8989".into(), "http://dgx-b:8989".into()], &[]);
+        let model = "qwen4-35b-a3b";
+        {
+            let mut inner = cluster.inner.write().unwrap();
+            let a = inner.nodes.get_mut("worker-0").unwrap();
+            a.healthy = true;
+            a.models = vec![model.into()];
+            a.model_metadata.insert(
+                model.into(),
+                serde_json::json!({
+                    "id": model,
+                    "engine_loaded": true,
+                    "execution_slots": 8,
+                    "available_slots": 0,
+                    "active_requests": 8
+                }),
+            );
+            let b = inner.nodes.get_mut("worker-1").unwrap();
+            b.healthy = true;
+            b.models = vec![model.into()];
+            b.model_metadata.insert(
+                model.into(),
+                serde_json::json!({
+                    "id": model,
+                    "engine_loaded": true,
+                    "execution_slots": 8,
+                    "available_slots": 8,
+                    "active_requests": 0
+                }),
+            );
+        }
+        assert_eq!(
+            cluster.select_node(Some(model), None, &[]).map(|n| n.name),
+            Some("worker-1".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn lease_drop_decays_model_metadata_active_requests_and_available_slots() {
+        let cluster = ClusterState::new(&["http://dgx:8989".into()], &[]);
+        let model = "qwen4-35b-a3b";
+        {
+            let mut inner = cluster.inner.write().unwrap();
+            let dgx = inner.nodes.get_mut("worker-0").unwrap();
+            dgx.healthy = true;
+            dgx.models = vec![model.into()];
+            dgx.model_metadata.insert(
+                model.into(),
+                serde_json::json!({
+                    "id": model,
+                    "engine_loaded": true,
+                    "execution_slots": 8,
+                    "available_slots": 8,
+                    "active_requests": 0
+                }),
+            );
+        }
+        let (_node, lease) = cluster
+            .reserve(model, None, &[], None, b"{}")
+            .await
+            .expect("reserve");
+        {
+            let mut inner = cluster.inner.write().unwrap();
+            let dgx = inner.nodes.get_mut("worker-0").unwrap();
+            dgx.model_metadata.insert(
+                model.into(),
+                serde_json::json!({
+                    "id": model,
+                    "engine_loaded": true,
+                    "execution_slots": 8,
+                    "available_slots": 7,
+                    "active_requests": 1
+                }),
+            );
+        }
+        drop(lease);
+        let dgx = cluster.get_node("worker-0").unwrap();
+        let meta = dgx.model_metadata.get(model).unwrap();
+        assert_eq!(meta["active_requests"].as_u64(), Some(0));
+        assert_eq!(meta["available_slots"].as_u64(), Some(8));
+        assert_eq!(dgx.model_free_slots(model, 0, 0), 8);
     }
 }

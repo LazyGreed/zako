@@ -1034,6 +1034,139 @@
         prefix_cache_hits++;
     }
 
+    struct PrefillState {
+        std::vector<int64_t> prompt_ids;
+        std::vector<std::pair<int, int>> chunks;
+        size_t ci = 0;
+        int total = 0;
+        int start_off = 0;
+        int matched_idx = -1;
+        int snap_boundary = 0;
+        int base_boundary = -1;
+        int df_win_start = 0;
+        bool cache_hit = false;
+        bool want_snapshot = false;
+        bool initialized = false;
+        uint32_t cached_tokens = 0;
+        double pf_cpu_s = 0.0;
+        std::chrono::steady_clock::time_point t_pf_all0;
+        int remaining_tokens() const {
+            if (!initialized) return total;
+            return (ci < chunks.size()) ? (total - chunks[ci].first) : 0;
+        }
+    };
+
+    bool prefill_begin_state(PrefillState& ps, std::vector<int64_t>&& pids) {
+        static constexpr int CONTEXT_SAFETY_MARGIN = 16;
+        const int max_prompt_len = std::max(1, cache.max_seq - CONTEXT_SAFETY_MARGIN);
+        if (pids.empty() || static_cast<int>(pids.size()) >= max_prompt_len) return false;
+        ps = PrefillState{};
+        ps.prompt_ids = std::move(pids);
+        ps.total = static_cast<int>(ps.prompt_ids.size());
+        ps.t_pf_all0 = std::chrono::steady_clock::now();
+        last_cached_tokens = 0;
+
+        ps.matched_idx = prefix_cache_enabled ? find_best_prefix_slot(ps.prompt_ids) : -1;
+        if (ps.matched_idx >= 0) {
+            restore_prefix_snapshot(ps.matched_idx);
+            ps.start_off = cache.seen_tokens;
+            ps.cached_tokens = static_cast<uint32_t>(std::min(ps.start_off, ps.total));
+            last_cached_tokens = ps.cached_tokens;
+            ps.cache_hit = true;
+        } else {
+            cache.reset(stream);
+            ple_cpu.reset_ctx();
+            dflash.reset(stream);
+        }
+        CUDA_CHECK(cudaMemsetAsync(d_exp_counts, 0, 40 * 256 * 4, stream));
+        exp_counts_pin_primed = false;
+
+        ps.want_snapshot = prefix_cache_enabled && prefix_cache_fits(ps.total - 1) &&
+                           (!ps.cache_hit || (ps.total - 1 - ps.start_off) >= 256);
+        ps.snap_boundary = ps.want_snapshot
+            ? ((ps.total - 1 >= MAX_CHUNK) ? (((ps.total - 1) / MAX_CHUNK) * MAX_CHUNK) : (ps.total - 1))
+            : ps.total;
+        if (ps.want_snapshot && !ps.cache_hit && ps.total >= 2 * MAX_CHUNK) {
+            static constexpr int64_t IM_START_ID = 248045;
+            int im_seen = 0, turn_pos = -1;
+            for (int i = ps.total - 1; i >= 0; --i) {
+                if (ps.prompt_ids[i] == IM_START_ID && ++im_seen == 2) { turn_pos = i; break; }
+            }
+            if (turn_pos >= MAX_CHUNK) {
+                int cand = (turn_pos / MAX_CHUNK) * MAX_CHUNK;
+                if (cand >= MAX_CHUNK && cand < ps.snap_boundary && prefix_cache_fits(cand)) {
+                    if (ps.snap_boundary - cand < 256) ps.snap_boundary = cand;
+                    else ps.base_boundary = cand;
+                }
+            }
+        }
+        ps.df_win_start = dump_dflash_fp ? 0 : std::max(0, ps.total - DF_SLIDING_WIN);
+        for (int off = ps.start_off; off < ps.total; ) {
+            int step_cap = pf_chunk;
+            if (ps.base_boundary > 0 && off < ps.base_boundary && off + step_cap > ps.base_boundary)
+                step_cap = ps.base_boundary - off;
+            if (ps.want_snapshot && off < ps.snap_boundary && off + step_cap > ps.snap_boundary)
+                step_cap = ps.snap_boundary - off;
+            int chunk = std::min(step_cap, ps.total - off);
+            ps.chunks.push_back({off, chunk});
+            off += chunk;
+        }
+        ps.initialized = true;
+        return !ps.chunks.empty();
+    }
+
+    int prefill_step_chunk(
+        PrefillState& ps,
+        const SamplingParams& sp,
+        const std::unordered_map<int, int>& token_counts,
+        std::mt19937_64& rng,
+        zako_grammar::JsonGrammarMask* grammar,
+        int& out_tok
+    ) {
+        if (!ps.initialized || ps.ci >= ps.chunks.size()) return -1;
+        const int off = ps.chunks[ps.ci].first;
+        const int chunk = ps.chunks[ps.ci].second;
+        const bool is_last = (ps.ci + 1 == ps.chunks.size());
+
+        auto tc0 = std::chrono::steady_clock::now();
+        ple_cpu.lookup_bf16_overlapped(ps.prompt_ids.data() + off, chunk, h_ple_emb_pin, [&]() {
+            embed_cpu.lookup_bf16(ps.prompt_ids.data() + off, chunk, h_x_emb_pin);
+        });
+        ps.pf_cpu_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+
+        CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, static_cast<size_t>(chunk) * H * 2, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, static_cast<size_t>(chunk) * H * 2, cudaMemcpyHostToDevice, stream));
+        const bool use_df_tc = (dflash.enabled && !dump_dflash_fp && (off + chunk > ps.df_win_start));
+        const int df_tap_skip = use_df_tc ? std::max(0, ps.df_win_start - off) : -1;
+        const int df_tap_n = use_df_tc ? (chunk - df_tap_skip) : 0;
+        run_body(chunk, cache.seen_tokens, nullptr, is_last, false, false, 0, df_tap_skip, df_tap_n);
+        cache.seen_tokens += chunk;
+
+        if (ps.base_boundary > 0 && cache.seen_tokens == ps.base_boundary) {
+            save_prefix_snapshot(ps.prompt_ids.data(), ps.base_boundary, -1);
+            if (!prefix_cache_pool.empty() && prefix_cache_pool.back().valid &&
+                prefix_cache_pool.back().prefix_len == ps.base_boundary) {
+                ps.matched_idx = static_cast<int>(prefix_cache_pool.size()) - 1;
+            }
+        }
+        if (ps.want_snapshot && cache.seen_tokens == ps.snap_boundary) {
+            save_prefix_snapshot(ps.prompt_ids.data(), ps.snap_boundary, ps.matched_idx);
+        }
+        ps.ci++;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (!is_last) return 0;
+
+        double pf_wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ps.t_pf_all0).count();
+        if (ps.total >= 256) {
+            fprintf(stderr, "[PREFILL %d] cache_hit=%d start=%d cpu_emb_ple=%.3fs wall=%.3fs (wall_tps=%.1f)\n",
+                    ps.total, (int)ps.cache_hit, ps.start_off, ps.pf_cpu_s, pf_wall_s,
+                    static_cast<double>(ps.total) / std::max(1e-6, pf_wall_s));
+        }
+        bool in_think = sp.detect_in_think_from_prompt(ps.prompt_ids);
+        out_tok = sample_next_token(sp, token_counts, rng, in_think, grammar);
+        return (out_tok >= 0) ? 1 : -1;
+    }
+
     int prefill(const std::vector<int64_t>& prompt_ids, const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng, zako_grammar::JsonGrammarMask* grammar = nullptr) {
         last_cached_tokens = 0;
         static constexpr int CONTEXT_SAFETY_MARGIN = 16;

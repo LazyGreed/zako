@@ -566,6 +566,41 @@ fn chat_template_qwen4_xml_tools_and_history_parity() {
     );
     assert!(gemma_prompt.contains("<|tool>declaration:bash"));
     assert!(gemma_prompt.contains("<|tool_call>call:bash{"));
+
+    // Official Qwen4 chat_template.jinja emits Reasoning effort + # Tools in the first
+    // <|im_start|>system block, and keeps caller system/developer messages in separate
+    // <|im_start|>system blocks afterward.
+    let sys_msgs = vec![
+        ChatMessage {
+            role: "system".into(),
+            content: serde_json::json!("Be concise."),
+            name: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            tool_calls: None,
+        },
+        ChatMessage {
+            role: "user".into(),
+            content: serde_json::json!("Weather?"),
+            name: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            tool_calls: None,
+        },
+    ];
+    let (sys_prompt, _) = apply_chat_template_with_options(
+        "qwen4-35b-a3b",
+        &sys_msgs,
+        Some(&tools),
+        Some("high"),
+        None,
+        true,
+    );
+    let tools_end = sys_prompt.find("</tool_call><|im_end|>\n").expect("tools end");
+    let sys_pos = sys_prompt
+        .find("<|im_start|>system\nBe concise.<|im_end|>\n")
+        .expect("separate system block");
+    assert!(sys_pos > tools_end);
 }
 
 #[tokio::test]

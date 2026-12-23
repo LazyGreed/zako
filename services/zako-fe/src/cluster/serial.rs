@@ -1347,14 +1347,24 @@ impl Drop for NodeLease {
                     }
                 }
             }
+            let model_key = self
+                .ordinary_model
+                .as_deref()
+                .or(self.serial_model.as_deref());
             if let Some(node) = inner.nodes.get_mut(&self.node_name).filter(|n| n.gateway_active != 0) {
                 node.release();
+                if let Some(key) = model_key {
+                    node.release_model_slot(key);
+                }
             } else if let Some(node) = inner
                 .nodes
                 .values_mut()
                 .find(|n| n.base_url == self.url && n.gateway_active != 0)
             {
                 node.release();
+                if let Some(key) = model_key {
+                    node.release_model_slot(key);
+                }
             }
             if let (Some(hash), Some(ref model_key)) = (self.session_hash, &self.session_model) {
                 let kv_pressure = inner
