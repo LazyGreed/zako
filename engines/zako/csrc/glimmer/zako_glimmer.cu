@@ -12,6 +12,7 @@
 #include "../gemma4/gemma4_format.hpp"
 #include "../include/zako_ipc_uds.hpp"
 #include "../include/zako_think_guard.hpp"
+#include "../include/glimmer_think_guard.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -1633,7 +1634,7 @@ public:
         SamplingParams sp;
         uint64_t rng = 42ULL;
         std::unordered_map<int32_t, int> counts;
-        zako_think_guard::ThinkLoopGuard think_guard;
+        zako_glimmer_guard::GlimmerTurnState turn;
         int pos = 0;
         int32_t last_tok = 0;
         uint32_t completion_tokens = 0;
@@ -1641,23 +1642,15 @@ public:
         float prefill_tps = 0.0f;
         uint64_t prefix_hit_ns = 0;
         bool dflash_primed = false;
-        bool in_think = false;
-        bool saw_think_end = false;
-        int  think_tokens = 0;
-        int  answer_tokens = 0;
         std::chrono::steady_clock::time_point t_dec0;
     };
-
-    static constexpr int64_t kThinkEndTokenId = 200007LL;
 
     bool is_eos_or_eot(int32_t tok) const {
         return tok == cfg.eos_token_id || tok == cfg.eot_token_id;
     }
 
     static bool should_guard_premature_eos(const ActiveSlot& as) {
-        const bool can_continue =
-            static_cast<int>(as.completion_tokens) + 1 < as.sp.max_new;
-        return can_continue && (as.in_think || (as.saw_think_end && as.answer_tokens == 0));
+        return as.turn.should_guard_premature_eos(as.completion_tokens, as.sp.max_new);
     }
 
     int32_t resample_without_eos(int row_idx, const ActiveSlot& as, uint64_t& rng) {
@@ -1675,21 +1668,8 @@ public:
         return sample_from_probs(probs, rng);
     }
 
-    static bool apply_think_budget(ActiveSlot& as, int32_t& tok) {
-        const bool was_in_think = as.in_think;
-        int64_t t = tok;
-        const bool overridden = zako_think_guard::apply_think_budget_guarded(
-            as.think_guard, as.sp.think_budget,
-            -1LL, kThinkEndTokenId,
-            as.in_think, as.think_tokens, t);
-        tok = static_cast<int32_t>(t);
-        if (tok == static_cast<int32_t>(kThinkEndTokenId)) {
-            as.saw_think_end = true;
-            as.in_think = false;
-        } else if (!was_in_think && !as.in_think && as.saw_think_end) {
-            as.answer_tokens++;
-        }
-        return overridden;
+    bool apply_think_budget(ActiveSlot& as, int32_t& tok) const {
+        return as.turn.apply(as.sp.think_budget, cfg.eos_token_id, cfg.eot_token_id, tok);
     }
 
     bool is_stop_tok_sp(int32_t tok, const SamplingParams& sp) const {
@@ -1823,7 +1803,7 @@ public:
                 ? static_cast<float>(static_cast<double>(as.completion_tokens - 1) / dec_s)
                 : 0.0f;
             done.prefix_hit_ns     = as.prefix_hit_ns;
-            done.think_loop_cuts   = static_cast<uint32_t>(as.think_guard.loop_cuts);
+            done.think_loop_cuts   = static_cast<uint32_t>(as.turn.think_guard.loop_cuts);
             safe_send_done(as.req_id, cancelled ? zako_ipc::FLAG_CANCELLED : 0u, done);
             slot_used[as.slot_id] = false;
         };
@@ -1932,8 +1912,7 @@ public:
                 as.sp.max_new            = std::min(static_cast<int>(pa.req.hdr.max_new), max_seq - static_cast<int>(prompt.size()));
                 for (uint32_t st : pa.req.stop_ids) as.sp.stop_ids.push_back(static_cast<int32_t>(st));
                 as.rng = as.sp.seed;
-                as.in_think = (as.sp.think_budget > 0);
-                as.think_guard.reset();
+                as.turn.init(prompt);
 
                 const float* req_vis_ptr = nullptr;
                 int req_vis_tokens = 0;

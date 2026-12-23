@@ -207,7 +207,7 @@ impl ReasoningToolParser {
 
     fn drain(&mut self, flush_all: bool, out: &mut ParsedDelta) {
         loop {
-            if self.buf.is_empty() {
+            if self.buf.is_empty() && !(flush_all && !self.tool_buf.is_empty()) {
                 break;
             }
             match self.mode {
@@ -393,6 +393,17 @@ impl ReasoningToolParser {
                         continue;
                     }
                     if flush_all {
+                        let mut rem = String::new();
+                        rem.push_str(&self.tool_buf);
+                        rem.push_str(&self.buf);
+                        let trimmed = rem.trim();
+                        let is_known_header_prefix = trimmed.is_empty()
+                            || "to=self".starts_with(trimmed)
+                            || "to=user".starts_with(trimmed)
+                            || "to=commentary".starts_with(trimmed);
+                        if !is_known_header_prefix {
+                            out.content.push_str(&rem);
+                        }
                         self.tool_buf.clear();
                         self.buf.clear();
                         self.mode = ParserMode::Normal;
@@ -947,5 +958,20 @@ mod glimmer_tests {
         assert_eq!(tcs.len(), 2);
         assert_eq!(tcs[0]["function"]["name"], "get_weather");
         assert_eq!(tcs[1]["function"]["name"], "get_time");
+    }
+
+    #[test]
+    fn glimmer_header_flush_preserves_unexpected_text_and_drops_partial_channel() {
+        let mut p1 = ReasoningToolParser::new(false, false);
+        let mut out1 = p1.push("<|start|>assistant to=us");
+        let fin1 = p1.finish();
+        out1.content.push_str(&fin1.content);
+        assert_eq!(out1.content, "");
+
+        let mut p2 = ReasoningToolParser::new(false, false);
+        let mut out2 = p2.push("<|start|>assistant NEEDLE-84B482FA");
+        let fin2 = p2.finish();
+        out2.content.push_str(&fin2.content);
+        assert_eq!(out2.content, " NEEDLE-84B482FA");
     }
 }

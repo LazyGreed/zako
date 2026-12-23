@@ -132,6 +132,7 @@ test:
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/core tests/test_qwen4_vision.cpp -o $(TEST_TMP)/zako_test_qwen4_vision && $(TEST_TMP)/zako_test_qwen4_vision
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -pthread -I csrc/include tests/test_ipc_uds.cpp -o $(TEST_TMP)/zako_test_ipc_uds && $(TEST_TMP)/zako_test_ipc_uds
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include tests/test_think_guard.cpp -o $(TEST_TMP)/zako_test_think_guard && $(TEST_TMP)/zako_test_think_guard
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include tests/test_glimmer_think_guard.cpp -o $(TEST_TMP)/zako_test_glimmer_think_guard && $(TEST_TMP)/zako_test_glimmer_think_guard
 	$(CXX) -O2 -std=c++17 -Wall -Wextra tests/test_adaptive_spec.cpp -o $(TEST_TMP)/zako_test_adaptive_spec && $(TEST_TMP)/zako_test_adaptive_spec
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include tests/test_gdn_state_quant.cpp -o $(TEST_TMP)/zako_test_gdn_state_quant && $(TEST_TMP)/zako_test_gdn_state_quant
 	@if command -v $(NVCC) >/dev/null 2>&1 || [ -x "$(NVCC)" ]; then \
