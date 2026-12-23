@@ -924,6 +924,124 @@ __global__ void vis_qkv_norm_rope_2d_kernel(
 // Tiled online-softmax full bidirectional scaled dot-product attention for one image.
 // Grid: (N_img, num_heads), Block: 128 threads (head_dim <= 128).
 // Zero N_img x N_img global memory allocation; O(N_img^2 * D) compute.
+// Pack [n_img, H, Dh] -> [H, n_img, Dh] BF16 for batched cuBLAS attention
+__global__ void vis_pack_qkv_hm_kernel(
+    const __nv_bfloat16* __restrict__ q_in,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    __nv_bfloat16* __restrict__ q_hm,
+    __nv_bfloat16* __restrict__ k_hm,
+    __nv_bfloat16* __restrict__ v_hm,
+    int patch_offset,
+    int n_img,
+    int H,
+    int Dh)
+{
+    const int total = n_img * H * Dh;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int d = idx % Dh;
+    const int tmp = idx / Dh;
+    const int h = tmp % H;
+    const int p = tmp / H;
+    const int src = ((patch_offset + p) * H + h) * Dh + d;
+    const int dst = (h * n_img + p) * Dh + d;
+    q_hm[dst] = q_in[src];
+    k_hm[dst] = k_in[src];
+    v_hm[dst] = v_in[src];
+}
+
+// Online-softmax update + O rescale per (h, qi) row for tiled bidirectional attention
+__global__ void vis_tiled_online_softmax_kernel(
+    const float* __restrict__ S_f32,   // [H, qb, kb]
+    __nv_bfloat16* __restrict__ P_bf16,// [H, qb, kb]
+    float* __restrict__ O_f32,         // [H, qb, Dh]
+    float* __restrict__ m_buf,         // [H, qb]
+    float* __restrict__ l_buf,         // [H, qb]
+    int qb,
+    int kb,
+    int Dh,
+    int is_first_tile)
+{
+    const int qi = blockIdx.x;
+    const int h  = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int row_idx = h * qb + qi;
+    const float* s_row = S_f32 + static_cast<size_t>(row_idx) * kb;
+    __nv_bfloat16* p_row = P_bf16 + static_cast<size_t>(row_idx) * kb;
+    float* o_row = O_f32 + static_cast<size_t>(row_idx) * Dh;
+
+    float local_max = -1e30f;
+    for (int k = tid; k < kb; k += blockDim.x) {
+        local_max = fmaxf(local_max, s_row[k]);
+    }
+    __shared__ float smem[4];
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffff, local_max, off));
+    }
+    if ((tid & 31) == 0) smem[tid >> 5] = local_max;
+    __syncthreads();
+    if (tid == 0) {
+        float m = smem[0];
+        for (int w = 1; w < (blockDim.x >> 5); ++w) m = fmaxf(m, smem[w]);
+        smem[0] = m;
+    }
+    __syncthreads();
+    const float tile_max = smem[0];
+    const float m_old = is_first_tile ? -1e30f : m_buf[row_idx];
+    const float l_old = is_first_tile ? 0.0f   : l_buf[row_idx];
+    const float m_new = fmaxf(m_old, tile_max);
+    const float alpha = is_first_tile ? 0.0f : __expf(m_old - m_new);
+
+    if (is_first_tile) {
+        for (int d = tid; d < Dh; d += blockDim.x) o_row[d] = 0.0f;
+    } else if (alpha != 1.0f) {
+        for (int d = tid; d < Dh; d += blockDim.x) o_row[d] *= alpha;
+    }
+
+    float local_sum = 0.0f;
+    for (int k = tid; k < kb; k += blockDim.x) {
+        float w = __expf(s_row[k] - m_new);
+        p_row[k] = __float2bfloat16(w);
+        local_sum += w;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        local_sum += __shfl_xor_sync(0xffffffff, local_sum, off);
+    }
+    if ((tid & 31) == 0) smem[tid >> 5] = local_sum;
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) sum += smem[w];
+        m_buf[row_idx] = m_new;
+        l_buf[row_idx] = l_old * alpha + sum;
+    }
+}
+
+// Unpack and normalize [H, qb, Dh] FP32 -> [patch_offset + q0 + qi, H, Dh] BF16
+__global__ void vis_unpack_attn_out_kernel(
+    const float* __restrict__ O_f32,
+    const float* __restrict__ l_buf,
+    __nv_bfloat16* __restrict__ out,
+    int patch_offset,
+    int q0,
+    int qb,
+    int H,
+    int Dh)
+{
+    const int total = qb * H * Dh;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int d = idx % Dh;
+    const int tmp = idx / Dh;
+    const int h = tmp % H;
+    const int qi = tmp / H;
+    const int row_idx = h * qb + qi;
+    const float inv_l = 1.0f / (l_buf[row_idx] + 1e-12f);
+    const int dst = ((patch_offset + q0 + qi) * H + h) * Dh + d;
+    out[dst] = __float2bfloat16(O_f32[static_cast<size_t>(row_idx) * Dh + d] * inv_l);
+}
+
 template <int TILE_KV = 32, int MAX_DH = 72>
 __global__ void vis_bidirectional_attn_kernel(
     const __nv_bfloat16* __restrict__ q,   // [N_p, H * Dh]
@@ -1457,6 +1575,22 @@ public:
             release();
             return false;
         }
+        // Warm up cuBLAS BF16/FP32 Tensor Core handle at startup to avoid ~5.8s first-vision JIT stall
+        {
+            __nv_bfloat16* d_wu = nullptr;
+            if (cudaMalloc(&d_wu, 3 * 16 * 16 * sizeof(__nv_bfloat16)) == cudaSuccess) {
+                const float alpha = 1.0f, beta = 0.0f;
+                (void)cublasGemmEx(
+                    cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
+                    16, 16, 16, &alpha,
+                    d_wu, CUDA_R_16BF, 16,
+                    d_wu + 256, CUDA_R_16BF, 16,
+                    &beta, d_wu + 512, CUDA_R_16BF, 16,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                (void)cudaDeviceSynchronize();
+                cudaFree(d_wu);
+            }
+        }
         loaded_ = true;
         return true;
     }
@@ -1594,10 +1728,84 @@ public:
             // Full bidirectional scaled dot-product attention per image (Gemma 4 QK-norm scaling=1.0)
             for (const auto& img : pkt.images) {
                 const int n_img = img.h_patches * img.w_patches;
-                dim3 grd(n_img, H);
-                vis_detail::vis_bidirectional_attn_kernel<32, 72><<<grd, 128, 0, stream>>>(
-                    d_q_, d_k_, d_v_, d_attn_out_,
-                    img.patch_offset, n_img, H, Dh, 1.0f);
+                constexpr int Q_BLK = 256;
+                constexpr int K_BLK = 256;
+                const size_t gate_bytes = static_cast<size_t>(N_p) * FF * sizeof(__nv_bfloat16);
+                const size_t up_bytes   = static_cast<size_t>(N_p) * FF * sizeof(__nv_bfloat16);
+                const size_t qkv_hm_bytes = static_cast<size_t>(3) * H * n_img * Dh * sizeof(__nv_bfloat16);
+                const size_t s_bytes = static_cast<size_t>(H) * Q_BLK * K_BLK * sizeof(float);
+                const size_t p_bytes = static_cast<size_t>(H) * Q_BLK * K_BLK * sizeof(__nv_bfloat16);
+                const size_t o_bytes = static_cast<size_t>(H) * Q_BLK * Dh * sizeof(float);
+                const size_t ml_bytes = static_cast<size_t>(2) * H * Q_BLK * sizeof(float);
+                const size_t need_up = s_bytes + p_bytes + o_bytes + ml_bytes + 1024;
+                if (n_img >= 256 && gate_bytes >= qkv_hm_bytes && up_bytes >= need_up) {
+                    // Alias idle d_mlp_gate_ (Q_hm, K_hm, V_hm) and d_mlp_up_ (S_f32, P_bf16, O_f32, m, l) — 0 extra VRAM
+                    const size_t per_hm = static_cast<size_t>(H) * n_img * Dh;
+                    __nv_bfloat16* q_hm = d_mlp_gate_;
+                    __nv_bfloat16* k_hm = d_mlp_gate_ + per_hm;
+                    __nv_bfloat16* v_hm = d_mlp_gate_ + 2 * per_hm;
+                    {
+                        const int total = n_img * H * Dh;
+                        vis_detail::vis_pack_qkv_hm_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+                            d_q_, d_k_, d_v_, q_hm, k_hm, v_hm, img.patch_offset, n_img, H, Dh);
+                    }
+                    auto* up_raw = reinterpret_cast<uint8_t*>(d_mlp_up_);
+                    float* s_f32 = reinterpret_cast<float*>(up_raw);
+                    __nv_bfloat16* p_bf16 = reinterpret_cast<__nv_bfloat16*>(up_raw + s_bytes);
+                    const size_t o_off = (s_bytes + p_bytes + 255) & ~static_cast<size_t>(255);
+                    float* o_f32 = reinterpret_cast<float*>(up_raw + o_off);
+                    float* m_buf = o_f32 + static_cast<size_t>(H) * Q_BLK * Dh;
+                    float* l_buf = m_buf + static_cast<size_t>(H) * Q_BLK;
+                    const float alpha = 1.0f;
+                    const float beta0 = 0.0f;
+                    const float beta1 = 1.0f;
+                    const long long stride_hm = static_cast<long long>(n_img) * Dh;
+                    for (int q0 = 0; q0 < n_img; q0 += Q_BLK) {
+                        const int qb = std::min(Q_BLK, n_img - q0);
+                        for (int k0 = 0; k0 < n_img; k0 += K_BLK) {
+                            const int kb = std::min(K_BLK, n_img - k0);
+                            if (!vis_detail::check_cublas(
+                                    cublasGemmStridedBatchedEx(
+                                        cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
+                                        kb, qb, Dh, &alpha,
+                                        k_hm + static_cast<size_t>(k0) * Dh, CUDA_R_16BF, Dh, stride_hm,
+                                        q_hm + static_cast<size_t>(q0) * Dh, CUDA_R_16BF, Dh, stride_hm,
+                                        &beta0,
+                                        s_f32, CUDA_R_32F, kb, static_cast<long long>(qb) * kb,
+                                        H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                    __FILE__, __LINE__, err_out)) {
+                                return false;
+                            }
+                            {
+                                dim3 grd(qb, H);
+                                vis_detail::vis_tiled_online_softmax_kernel<<<grd, 128, 0, stream>>>(
+                                    s_f32, p_bf16, o_f32, m_buf, l_buf, qb, kb, Dh, k0 == 0 ? 1 : 0);
+                            }
+                            if (!vis_detail::check_cublas(
+                                    cublasGemmStridedBatchedEx(
+                                        cublas_, CUBLAS_OP_N, CUBLAS_OP_N,
+                                        Dh, qb, kb, &alpha,
+                                        v_hm + static_cast<size_t>(k0) * Dh, CUDA_R_16BF, Dh, stride_hm,
+                                        p_bf16, CUDA_R_16BF, kb, static_cast<long long>(qb) * kb,
+                                        &beta1,
+                                        o_f32, CUDA_R_32F, Dh, static_cast<long long>(qb) * Dh,
+                                        H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                    __FILE__, __LINE__, err_out)) {
+                                return false;
+                            }
+                        }
+                        {
+                            const int total = qb * H * Dh;
+                            vis_detail::vis_unpack_attn_out_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+                                o_f32, l_buf, d_attn_out_, img.patch_offset, q0, qb, H, Dh);
+                        }
+                    }
+                } else {
+                    dim3 grd(n_img, H);
+                    vis_detail::vis_bidirectional_attn_kernel<32, 72><<<grd, 128, 0, stream>>>(
+                        d_q_, d_k_, d_v_, d_attn_out_,
+                        img.patch_offset, n_img, H, Dh, 1.0f);
+                }
             }
 
             if (!gemm_bf16(d_attn_out_, lw.o_proj, d_norm_, N_p, D, D, err_out)) return false;
