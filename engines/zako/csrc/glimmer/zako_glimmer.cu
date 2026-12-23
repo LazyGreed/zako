@@ -964,6 +964,170 @@ public:
         run_batched_body();
     }
 
+    struct SwaPrefixSnapshot {
+        std::vector<int32_t> tokens;
+        uint64_t last_used = 0;
+        // Indexed by layer l (0..num_layers-1); SWA layers store swa_k/v (BF16 ring),
+        // global layers store glob_k/v/ks/vs (NVFP4 [0..snap_len)).
+        std::vector<std::vector<uint16_t>> swa_k;
+        std::vector<std::vector<uint16_t>> swa_v;
+        std::vector<std::vector<uint8_t>>  glob_k;
+        std::vector<std::vector<uint8_t>>  glob_v;
+        std::vector<std::vector<uint8_t>>  glob_ks;
+        std::vector<std::vector<uint8_t>>  glob_vs;
+    };
+    static constexpr size_t kMaxSwaSnapshots = 4;
+    static constexpr int    kMaxSnapTokens   = 32768;
+    std::vector<SwaPrefixSnapshot> swa_snapshots;
+    uint64_t swa_snap_clock = 0;
+
+    int try_restore_swa_snapshot(int slot, const std::vector<int32_t>& prompt) {
+        if (kv_mode != KvMode::NVFP4_MIXED || swa_snapshots.empty()) return 0;
+        const int n = static_cast<int>(prompt.size());
+        int best_idx = -1;
+        int best_len = 0;
+        for (int i = 0; i < static_cast<int>(swa_snapshots.size()); ++i) {
+            const auto& e = swa_snapshots[i];
+            const int sl = static_cast<int>(e.tokens.size());
+            if (sl <= best_len || sl >= n) continue;
+            if (std::equal(e.tokens.begin(), e.tokens.end(), prompt.begin())) {
+                best_len = sl;
+                best_idx = i;
+            }
+        }
+        if (best_idx < 0) return 0;
+        auto& snap = swa_snapshots[best_idx];
+        snap.last_used = ++swa_snap_clock;
+        const size_t swa_elems = static_cast<size_t>(cfg.sliding_window) * cfg.num_kv_heads * cfg.head_dim;
+        const size_t glob_kv_bytes = static_cast<size_t>(best_len) * cfg.num_kv_heads * (cfg.head_dim / 2);
+        const size_t glob_sc_bytes = static_cast<size_t>(best_len) * cfg.num_kv_heads * (cfg.head_dim / 16);
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const bool sliding = ((l % 4) != 3);
+            if (sliding) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(slot_k_caches[slot][l], snap.swa_k[l].data(),
+                                                   swa_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(slot_v_caches[slot][l], snap.swa_v[l].data(),
+                                                   swa_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+            } else {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(slot_k_caches_fp4[slot][l], snap.glob_k[l].data(),
+                                                   glob_kv_bytes, cudaMemcpyHostToDevice, stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(slot_v_caches_fp4[slot][l], snap.glob_v[l].data(),
+                                                   glob_kv_bytes, cudaMemcpyHostToDevice, stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(slot_k_scales_fp4[slot][l], snap.glob_ks[l].data(),
+                                                   glob_sc_bytes, cudaMemcpyHostToDevice, stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(slot_v_scales_fp4[slot][l], snap.glob_vs[l].data(),
+                                                   glob_sc_bytes, cudaMemcpyHostToDevice, stream));
+            }
+        }
+        slot_cached_tokens[slot] = snap.tokens;
+        return best_len;
+    }
+
+    void save_swa_snapshot(int slot, const std::vector<int32_t>& prompt, int snap_len) {
+        if (kv_mode != KvMode::NVFP4_MIXED) return;
+        if (snap_len < cfg.sliding_window || snap_len > kMaxSnapTokens || snap_len >= static_cast<int>(prompt.size())) return;
+        // Skip if an identical snapshot already exists
+        for (auto& e : swa_snapshots) {
+            if (static_cast<int>(e.tokens.size()) == snap_len &&
+                std::equal(e.tokens.begin(), e.tokens.end(), prompt.begin())) {
+                e.last_used = ++swa_snap_clock;
+                return;
+            }
+        }
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+        SwaPrefixSnapshot* dst = nullptr;
+        if (swa_snapshots.size() < kMaxSwaSnapshots) {
+            swa_snapshots.emplace_back();
+            dst = &swa_snapshots.back();
+        } else {
+            size_t lru = 0;
+            for (size_t i = 1; i < swa_snapshots.size(); ++i) {
+                if (swa_snapshots[i].last_used < swa_snapshots[lru].last_used) lru = i;
+            }
+            dst = &swa_snapshots[lru];
+        }
+        dst->tokens.assign(prompt.begin(), prompt.begin() + snap_len);
+        dst->last_used = ++swa_snap_clock;
+        dst->swa_k.resize(cfg.num_layers);
+        dst->swa_v.resize(cfg.num_layers);
+        dst->glob_k.resize(cfg.num_layers);
+        dst->glob_v.resize(cfg.num_layers);
+        dst->glob_ks.resize(cfg.num_layers);
+        dst->glob_vs.resize(cfg.num_layers);
+        const size_t swa_elems = static_cast<size_t>(cfg.sliding_window) * cfg.num_kv_heads * cfg.head_dim;
+        const size_t glob_kv_bytes = static_cast<size_t>(snap_len) * cfg.num_kv_heads * (cfg.head_dim / 2);
+        const size_t glob_sc_bytes = static_cast<size_t>(snap_len) * cfg.num_kv_heads * (cfg.head_dim / 16);
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const bool sliding = ((l % 4) != 3);
+            if (sliding) {
+                dst->swa_k[l].resize(swa_elems);
+                dst->swa_v[l].resize(swa_elems);
+                GLIMMER_CUDA_CHECK(cudaMemcpy(dst->swa_k[l].data(), slot_k_caches[slot][l],
+                                              swa_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(dst->swa_v[l].data(), slot_v_caches[slot][l],
+                                              swa_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            } else {
+                dst->glob_k[l].resize(glob_kv_bytes);
+                dst->glob_v[l].resize(glob_kv_bytes);
+                dst->glob_ks[l].resize(glob_sc_bytes);
+                dst->glob_vs[l].resize(glob_sc_bytes);
+                GLIMMER_CUDA_CHECK(cudaMemcpy(dst->glob_k[l].data(), slot_k_caches_fp4[slot][l],
+                                              glob_kv_bytes, cudaMemcpyDeviceToHost));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(dst->glob_v[l].data(), slot_v_caches_fp4[slot][l],
+                                              glob_kv_bytes, cudaMemcpyDeviceToHost));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(dst->glob_ks[l].data(), slot_k_scales_fp4[slot][l],
+                                              glob_sc_bytes, cudaMemcpyDeviceToHost));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(dst->glob_vs[l].data(), slot_v_scales_fp4[slot][l],
+                                              glob_sc_bytes, cudaMemcpyDeviceToHost));
+            }
+        }
+    }
+
+    int prepare_slot_prefix(int slot, const std::vector<int32_t>& prompt, uint64_t& prefix_hit_ns,
+                            bool capture_dflash, const float* d_vis_all = nullptr, int total_vis = 0) {
+        auto t0 = std::chrono::steady_clock::now();
+        auto& hist = slot_cached_tokens[slot];
+        int n = static_cast<int>(prompt.size());
+        int match = 0;
+        if (!d_vis_all || total_vis == 0) {
+            int lim = std::min(n - 1, static_cast<int>(hist.size()));
+            while (match < lim && hist[match] == prompt[match]) ++match;
+            if (static_cast<int>(hist.size()) > cfg.sliding_window && match < static_cast<int>(hist.size())) match = 0;
+            // Try SWA-2048 host snapshot if it gives a longer match (especially for prompts > 2048)
+            int best_snap_len = 0;
+            for (const auto& e : swa_snapshots) {
+                int sl = static_cast<int>(e.tokens.size());
+                if (sl > match && sl > best_snap_len && sl < n &&
+                    std::equal(e.tokens.begin(), e.tokens.end(), prompt.begin())) {
+                    best_snap_len = sl;
+                }
+            }
+            if (best_snap_len > match) {
+                int restored = try_restore_swa_snapshot(slot, prompt);
+                if (restored > 0) match = restored;
+            }
+        }
+        if (match > 0) {
+            prefix_hit_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+        } else {
+            prefix_hit_ns = 0;
+        }
+        if (capture_dflash && assistant.loaded) {
+            if (match == 0 || assistant.ctx_frontier < match) {
+                if (match == 0) assistant.reset_context();
+                else {
+                    // Snapshot restored beyond DFlash-2 ring: keep prefix hit and reset DFlash context cleanly
+                    assistant.reset_context();
+                }
+            } else {
+                assistant.ctx_frontier = match;
+            }
+        }
+        return match;
+    }
+
     int prefill_slot_with_prefix(int slot, const std::vector<int32_t>& prompt, uint64_t& prefix_hit_ns, bool capture_dflash,
                                  const float* d_vis_all = nullptr, int total_vis = 0) {
         auto t0 = std::chrono::steady_clock::now();
@@ -1599,7 +1763,18 @@ public:
         });
 
         std::vector<bool> slot_used(max_slots, false);
+        struct PrefillingSlot {
+            ActiveSlot as;
+            std::vector<int32_t> prompt;
+            int prefill_pos = 0;
+            int cached = 0;
+            int snap_target = 0;
+            bool snap_saved = false;
+            bool dflash_capture = false;
+            std::chrono::steady_clock::time_point t_pf0;
+        };
         std::vector<ActiveSlot> active;
+        std::vector<PrefillingSlot> prefilling;
         std::vector<int> b_slots;
         std::vector<int32_t> b_toks;
         std::vector<int> b_pos;
@@ -1621,7 +1796,7 @@ public:
 
         while ((!g_stop_requested.load() && !reader_done.load()) || (!active.empty() && !reader_done.load())) {
             // 1. Wait if idle
-            if (active.empty()) {
+            if (active.empty() && prefilling.empty()) {
                 std::unique_lock<std::mutex> lk(q_mu);
                 q_cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
                     return !pending_adds.empty() || !pending_cancels.empty() || reader_done.load() || g_stop_requested.load();
@@ -1648,6 +1823,15 @@ public:
                 }
             }
             for (uint64_t cid : cancels) {
+                for (auto it = prefilling.begin(); it != prefilling.end(); ) {
+                    if (it->as.req_id == cid) {
+                        slot_cached_tokens[it->as.slot_id].clear();
+                        finish_slot(it->as, true);
+                        it = prefilling.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
                 for (auto it = active.begin(); it != active.end(); ) {
                     if (it->req_id == cid) {
                         finish_slot(*it, true);
@@ -1669,7 +1853,7 @@ public:
                     safe_send_err(pa.req_id, 503, "engine_shutting_down");
                 }
             }
-            while (!g_stop_requested.load() && static_cast<int>(active.size()) < max_slots) {
+            while (!g_stop_requested.load() && static_cast<int>(active.size() + prefilling.size()) < max_slots) {
                 PendingAdd pa;
                 bool more_pending = false;
                 {
@@ -1769,37 +1953,117 @@ public:
                     }
                 }
 
-                bool single_dflash = active.empty() && !more_pending && assistant.loaded && spec_cutoff.should_spec(1);
-                auto t_pf0 = std::chrono::steady_clock::now();
-                int cached = prefill_slot_with_prefix(sid, prompt, as.prefix_hit_ns, single_dflash, req_vis_ptr, req_vis_tokens);
-                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
-                double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
-                as.cached_tokens = static_cast<uint32_t>(cached);
-                as.prefill_tps   = static_cast<float>(static_cast<double>(prompt.size() - cached) / std::max(pf_s, 1e-6));
-                as.pos           = static_cast<int>(prompt.size());
-                as.t_dec0        = std::chrono::steady_clock::now();
-                as.dflash_primed = single_dflash;
+                if (req_vis_ptr && req_vis_tokens > 0) {
+                    bool single_dflash = active.empty() && prefilling.empty() && !more_pending && assistant.loaded && spec_cutoff.should_spec(1);
+                    auto t_pf0 = std::chrono::steady_clock::now();
+                    int cached = prefill_slot_with_prefix(sid, prompt, as.prefix_hit_ns, single_dflash, req_vis_ptr, req_vis_tokens);
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+                    double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+                    as.cached_tokens = static_cast<uint32_t>(cached);
+                    as.prefill_tps   = static_cast<float>(static_cast<double>(prompt.size() - cached) / std::max(pf_s, 1e-6));
+                    as.pos           = static_cast<int>(prompt.size());
+                    as.t_dec0        = std::chrono::steady_clock::now();
+                    as.dflash_primed = single_dflash;
 
-                // Emit first token immediately for lowest TTFT
-                int32_t tok0 = sample_from_row(0, as.sp, as.rng, as.counts);
-                apply_think_budget(as, tok0);
-                as.counts[tok0]++;
-                as.completion_tokens++;
-                as.last_tok = tok0;
+                    int32_t tok0 = sample_from_row(0, as.sp, as.rng, as.counts);
+                    apply_think_budget(as, tok0);
+                    as.counts[tok0]++;
+                    as.completion_tokens++;
+                    as.last_tok = tok0;
 
-                if (!safe_send_tok(as.req_id, tok0)) {
-                    finish_slot(as, true);
-                    continue;
+                    if (!safe_send_tok(as.req_id, tok0)) {
+                        finish_slot(as, true);
+                        continue;
+                    }
+                    if (is_stop_tok_sp(tok0, as.sp) ||
+                        static_cast<int>(as.completion_tokens) >= as.sp.max_new || as.pos >= max_seq) {
+                        finish_slot(as, false);
+                        continue;
+                    }
+                    if (!active.empty()) {
+                        for (auto& ex : active) ex.dflash_primed = false;
+                    }
+                    active.push_back(std::move(as));
+                } else {
+                    PrefillingSlot ps;
+                    ps.t_pf0 = std::chrono::steady_clock::now();
+                    ps.dflash_capture = active.empty() && prefilling.empty() && !more_pending && assistant.loaded && spec_cutoff.should_spec(1);
+                    int cached = prepare_slot_prefix(sid, prompt, as.prefix_hit_ns, ps.dflash_capture, nullptr, 0);
+                    ps.as = std::move(as);
+                    ps.prompt = std::move(prompt);
+                    ps.cached = cached;
+                    ps.prefill_pos = cached;
+                    int n_tok = static_cast<int>(ps.prompt.size());
+                    int snap_t = (n_tok - 1) & ~255;
+                    ps.snap_target = (kv_mode == KvMode::NVFP4_MIXED && snap_t >= cfg.sliding_window && snap_t <= kMaxSnapTokens && snap_t > cached) ? snap_t : 0;
+                    if (!active.empty() || !prefilling.empty()) {
+                        for (auto& ex : active) ex.dflash_primed = false;
+                        for (auto& px : prefilling) px.dflash_capture = false;
+                        ps.dflash_capture = false;
+                    }
+                    prefilling.push_back(std::move(ps));
                 }
-                if (is_stop_tok_sp(tok0, as.sp) ||
-                    static_cast<int>(as.completion_tokens) >= as.sp.max_new || as.pos >= max_seq) {
-                    finish_slot(as, false);
-                    continue;
+            }
+
+            // 3b. Chunked-prefill interleaving (SRPT): run 1 chunk (<= chunk_cap) of the shortest-remaining prefilling slot
+            if (!prefilling.empty()) {
+                size_t best_pf = 0;
+                int best_rem = static_cast<int>(prefilling[0].prompt.size()) - prefilling[0].prefill_pos;
+                for (size_t i = 1; i < prefilling.size(); ++i) {
+                    int rem = static_cast<int>(prefilling[i].prompt.size()) - prefilling[i].prefill_pos;
+                    if (rem < best_rem) {
+                        best_rem = rem;
+                        best_pf = i;
+                    }
                 }
-                if (!active.empty()) {
-                    for (auto& ex : active) ex.dflash_primed = false;
+                PrefillingSlot& ps = prefilling[best_pf];
+                int n_tok = static_cast<int>(ps.prompt.size());
+                int B = std::min(chunk_cap, n_tok - ps.prefill_pos);
+                if (ps.snap_target > 0 && !ps.snap_saved && ps.prefill_pos < ps.snap_target && ps.prefill_pos + B > ps.snap_target) {
+                    B = ps.snap_target - ps.prefill_pos;
                 }
-                active.push_back(std::move(as));
+                const bool is_last = (ps.prefill_pos + B == n_tok);
+                const bool use_df = ps.dflash_capture && assistant.loaded && active.empty() && prefilling.size() == 1;
+                forward_batch_slot(ps.as.slot_id, ps.prompt.data() + ps.prefill_pos, B, ps.prefill_pos, is_last ? 1 : 0,
+                                   use_df, nullptr, 0, nullptr);
+                if (use_df) {
+                    assistant.materialize_context(B, ps.prefill_pos, stream, &fp4_lt);
+                }
+                ps.prefill_pos += B;
+                if (ps.snap_target > 0 && !ps.snap_saved && ps.prefill_pos == ps.snap_target) {
+                    save_swa_snapshot(ps.as.slot_id, ps.prompt, ps.snap_target);
+                    ps.snap_saved = true;
+                }
+                if (is_last) {
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+                    slot_cached_tokens[ps.as.slot_id] = ps.prompt;
+                    double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ps.t_pf0).count();
+                    ActiveSlot as = std::move(ps.as);
+                    as.cached_tokens = static_cast<uint32_t>(ps.cached);
+                    as.prefill_tps   = static_cast<float>(static_cast<double>(n_tok - ps.cached) / std::max(pf_s, 1e-6));
+                    as.pos           = n_tok;
+                    as.t_dec0        = std::chrono::steady_clock::now();
+                    as.dflash_primed = use_df && (ps.cached == 0);
+                    prefilling.erase(prefilling.begin() + static_cast<std::ptrdiff_t>(best_pf));
+
+                    int32_t tok0 = sample_from_row(0, as.sp, as.rng, as.counts);
+                    apply_think_budget(as, tok0);
+                    as.counts[tok0]++;
+                    as.completion_tokens++;
+                    as.last_tok = tok0;
+
+                    if (!safe_send_tok(as.req_id, tok0)) {
+                        finish_slot(as, true);
+                    } else if (is_stop_tok_sp(tok0, as.sp) ||
+                               static_cast<int>(as.completion_tokens) >= as.sp.max_new || as.pos >= max_seq) {
+                        finish_slot(as, false);
+                    } else {
+                        if (!active.empty()) {
+                            for (auto& ex : active) ex.dflash_primed = false;
+                        }
+                        active.push_back(std::move(as));
+                    }
+                }
             }
 
             if (active.empty()) continue;
@@ -1812,7 +2076,7 @@ public:
             }
 
             // Re-prime DFlash-2 when concurrency drops back to 1 and dynamic cutoff allows spec decode
-            if (active.size() == 1 && !has_pending && assistant.loaded && !active[0].dflash_primed &&
+            if (active.size() == 1 && !has_pending && prefilling.empty() && assistant.loaded && !active[0].dflash_primed &&
                 spec_cutoff.should_spec(1) &&
                 active[0].pos + 1 < max_seq &&
                 static_cast<int>(active[0].completion_tokens) < active[0].sp.max_new)
@@ -1840,7 +2104,7 @@ public:
                 continue;
             }
 
-            if (active.size() == 1 && !has_pending && assistant.loaded && active[0].dflash_primed &&
+            if (active.size() == 1 && !has_pending && prefilling.empty() && assistant.loaded && active[0].dflash_primed &&
                 spec_cutoff.should_spec(1) &&
                 active[0].pos + DFlash2Assistant::kBlockSize <= max_seq &&
                 static_cast<int>(active[0].completion_tokens) < active[0].sp.max_new)

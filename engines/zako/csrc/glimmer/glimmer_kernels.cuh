@@ -1670,6 +1670,138 @@ __global__ void glimmer_attention_gated_nvfp4_kernel(
     }
 }
 
+__global__ void glimmer_attention_gated_nvfp4_tiled_kernel(
+    const float*   __restrict__ Q,
+    const float*   __restrict__ G,
+    const uint8_t* __restrict__ K_cache,
+    const uint8_t* __restrict__ V_cache,
+    const uint8_t* __restrict__ K_scale,
+    const uint8_t* __restrict__ V_scale,
+    float*         __restrict__ Out,
+    int B, int n_q_heads, int n_kv_heads, int head_dim,
+    int pos_start, float attn_scale)
+{
+    // 8 warps (256 threads): each warp owns 1 Q head x 4 query tokens (32 Q rows/CTA sharing 1 KV head).
+    // Loads Bc=32 KV tokens once per tile into shared memory -> 32x reduction in HBM KV traffic & NVFP4 dequant.
+    constexpr int kWarps = 8;
+    constexpr int kBr = 4;
+    constexpr int kBc = 32;
+    const int hkv = blockIdx.x >> 1;
+    const int hq_half = blockIdx.x & 1;
+    const int b_base = blockIdx.y * kBr;
+    if (b_base >= B || hkv >= n_kv_heads) return;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int grp = lane_id >> 2;
+    const int d0 = lane_id * 4;
+    const int half_d = head_dim >> 1;
+    const int n_blk16 = head_dim >> 4;
+    const int hq = hkv * 16 + hq_half * 8 + warp_id;
+
+    float qv[kBr][4];
+    float ov[kBr][4];
+    float mv[kBr];
+    float lv[kBr];
+    int pos_q[kBr];
+    int max_pos = -1;
+
+    #pragma unroll
+    for (int r = 0; r < kBr; ++r) {
+        const int b = b_base + r;
+        mv[r] = -1e30f;
+        lv[r] = 0.0f;
+        ov[r][0] = ov[r][1] = ov[r][2] = ov[r][3] = 0.0f;
+        if (b < B) {
+            pos_q[r] = pos_start + b;
+            if (pos_q[r] > max_pos) max_pos = pos_q[r];
+            const float* qp = Q + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
+            qv[r][0] = qp[0] * attn_scale;
+            qv[r][1] = qp[1] * attn_scale;
+            qv[r][2] = qp[2] * attn_scale;
+            qv[r][3] = qp[3] * attn_scale;
+        } else {
+            pos_q[r] = -1;
+            qv[r][0] = qv[r][1] = qv[r][2] = qv[r][3] = 0.0f;
+        }
+    }
+
+    __shared__ float s_K[kBc][128];
+    __shared__ float s_V[kBc][128];
+
+    const int t_limit = max_pos + 1;
+    for (int t0 = 0; t0 < t_limit; t0 += kBc) {
+        const int tile_cnt = min(kBc, t_limit - t0);
+        // Cooperatively load & dequantize Bc=32 KV tokens (each warp loads 4 tokens)
+        #pragma unroll
+        for (int tk = warp_id; tk < tile_cnt; tk += kWarps) {
+            const int t = t0 + tk;
+            const int64_t head_base = static_cast<int64_t>(t) * n_kv_heads + hkv;
+            const uchar2 k2 = *reinterpret_cast<const uchar2*>(K_cache + head_base * half_d + (lane_id << 1));
+            const float ks = gemma4::fp8_e4m3_to_f32(K_scale[head_base * n_blk16 + grp]);
+            s_K[tk][d0 + 0] = gemma4::e2m1_nibble_to_f32(k2.x & 0xfu) * ks;
+            s_K[tk][d0 + 1] = gemma4::e2m1_nibble_to_f32(k2.x >> 4)   * ks;
+            s_K[tk][d0 + 2] = gemma4::e2m1_nibble_to_f32(k2.y & 0xfu) * ks;
+            s_K[tk][d0 + 3] = gemma4::e2m1_nibble_to_f32(k2.y >> 4)   * ks;
+
+            const uchar2 v2 = *reinterpret_cast<const uchar2*>(V_cache + head_base * half_d + (lane_id << 1));
+            const float vs = gemma4::fp8_e4m3_to_f32(V_scale[head_base * n_blk16 + grp]);
+            s_V[tk][d0 + 0] = gemma4::e2m1_nibble_to_f32(v2.x & 0xfu) * vs;
+            s_V[tk][d0 + 1] = gemma4::e2m1_nibble_to_f32(v2.x >> 4)   * vs;
+            s_V[tk][d0 + 2] = gemma4::e2m1_nibble_to_f32(v2.y & 0xfu) * vs;
+            s_V[tk][d0 + 3] = gemma4::e2m1_nibble_to_f32(v2.y >> 4)   * vs;
+        }
+        __syncthreads();
+
+        for (int tk = 0; tk < tile_cnt; ++tk) {
+            const int t = t0 + tk;
+            const float k0 = s_K[tk][d0 + 0];
+            const float k1 = s_K[tk][d0 + 1];
+            const float k2f = s_K[tk][d0 + 2];
+            const float k3 = s_K[tk][d0 + 3];
+            const float v0 = s_V[tk][d0 + 0];
+            const float v1 = s_V[tk][d0 + 1];
+            const float v2f = s_V[tk][d0 + 2];
+            const float v3 = s_V[tk][d0 + 3];
+
+            #pragma unroll
+            for (int r = 0; r < kBr; ++r) {
+                if (t <= pos_q[r]) {
+                    float dot = qv[r][0] * k0 + qv[r][1] * k1 + qv[r][2] * k2f + qv[r][3] * k3;
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                    }
+                    const float m_new = fmaxf(mv[r], dot);
+                    const float exp_old = (lv[r] > 0.0f) ? __expf(mv[r] - m_new) : 0.0f;
+                    const float exp_cur = __expf(dot - m_new);
+                    ov[r][0] = ov[r][0] * exp_old + exp_cur * v0;
+                    ov[r][1] = ov[r][1] * exp_old + exp_cur * v1;
+                    ov[r][2] = ov[r][2] * exp_old + exp_cur * v2f;
+                    ov[r][3] = ov[r][3] * exp_old + exp_cur * v3;
+                    lv[r] = lv[r] * exp_old + exp_cur;
+                    mv[r] = m_new;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < kBr; ++r) {
+        const int b = b_base + r;
+        if (b < B) {
+            const float inv_l = (lv[r] > 0.0f) ? (1.0f / lv[r]) : 0.0f;
+            const float* g_ptr = G + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
+            float* o_ptr = Out + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
+            o_ptr[0] = (ov[r][0] * inv_l) / (1.0f + __expf(-g_ptr[0]));
+            o_ptr[1] = (ov[r][1] * inv_l) / (1.0f + __expf(-g_ptr[1]));
+            o_ptr[2] = (ov[r][2] * inv_l) / (1.0f + __expf(-g_ptr[2]));
+            o_ptr[3] = (ov[r][3] * inv_l) / (1.0f + __expf(-g_ptr[3]));
+        }
+    }
+}
+
 inline void launch_glimmer_attention_gated_nvfp4(
     const float* Q, const float* G,
     const uint8_t* K_cache, const uint8_t* V_cache,
@@ -1678,6 +1810,14 @@ inline void launch_glimmer_attention_gated_nvfp4(
     int pos_start, float attn_scale,
     cudaStream_t stream, const int* d_pos_start = nullptr)
 {
+    if (B >= 8 && head_dim == 128 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16 && d_pos_start == nullptr) {
+        dim3 grid(n_kv_heads * 2, (B + 3) / 4);
+        dim3 block(256);
+        glimmer_attention_gated_nvfp4_tiled_kernel<<<grid, block, 0, stream>>>(
+            Q, G, K_cache, V_cache, K_scale, V_scale, Out,
+            B, n_q_heads, n_kv_heads, head_dim, pos_start, attn_scale);
+        return;
+    }
     dim3 grid(n_q_heads, B);
     dim3 block(128);
     glimmer_attention_gated_nvfp4_kernel<<<grid, block, 0, stream>>>(
