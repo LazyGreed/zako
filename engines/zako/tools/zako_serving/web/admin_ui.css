@@ -3675,21 +3675,24 @@ pre, code, .log-output, .telemetry, .mono {
   gap: 10px;
 }
 .req-select-sm { width: auto; height: 28px; font-size: 12px; padding: 0 8px; }
+.req-hint-desktop { white-space: nowrap; }
 .req-table-wrap { max-height: 68vh; overflow: auto; }
-.req-table { table-layout: fixed; width: 100%; }
+.req-table { table-layout: fixed; width: 100%; min-width: 960px; }
 .req-table thead th {
   position: sticky;
   top: 0;
   z-index: 2;
   background: var(--paper-alt);
   border-bottom: 1px solid var(--rules);
+  white-space: nowrap;
 }
-.req-col-time { width: 112px; }
+.req-table td { vertical-align: middle; }
+.req-col-time { width: 108px; }
 .req-col-caller { width: 104px; }
-.req-col-key { width: 150px; }
-.req-col-model { width: 175px; }
+.req-col-key { width: 152px; }
+.req-col-model { width: 176px; }
 .req-col-status { width: 92px; }
-.req-col-metrics { width: 118px; }
+.req-col-metrics { width: 126px; }
 .req-col-contents { width: auto; }
 .req-row { cursor: pointer; transition: background 0.1s ease; }
 .req-row:hover { background: var(--paper-alt); }
@@ -3700,7 +3703,7 @@ pre, code, .log-output, .telemetry, .mono {
 .req-row.is-live { background: color-mix(in srgb, var(--ok) 7%, transparent); }
 .req-cell-stack { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .req-primary { font-weight: 500; color: var(--ink); font-size: 13px; }
-.req-mono-time { font-family: var(--font-mono); font-size: 12px; }
+.req-mono-time { font-family: var(--font-mono); font-size: 12px; white-space: nowrap; }
 .req-muted { font-size: 11.5px; color: var(--graphite); }
 .req-trunc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .req-mono-sub, .req-model-code {

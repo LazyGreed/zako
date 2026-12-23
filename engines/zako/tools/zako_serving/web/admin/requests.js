@@ -64,8 +64,13 @@
 
   function fmtRelative(ts) {
     if (!ts) return "—";
-    if (typeof fmtTimeAgo === "function") return fmtTimeAgo(ts);
-    return fmtExactTime(ts);
+    const ms = Number(ts) > 1e12 ? Number(ts) : Number(ts) * 1000;
+    const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (diffSec < 5) return "just now";
+    if (diffSec < 60) return diffSec + "s ago";
+    if (diffSec < 3600) return Math.floor(diffSec / 60) + "m ago";
+    if (diffSec < 86400) return Math.floor(diffSec / 3600) + "h ago";
+    return Math.floor(diffSec / 86400) + "d ago";
   }
 
   function fmtLatency(row) {
