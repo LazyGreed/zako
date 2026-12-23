@@ -216,6 +216,9 @@ public:
     float*         d_mlp_gu    = nullptr;
     float*         d_mlp_gate  = nullptr;
     float*         d_mlp_up    = nullptr;
+    float*         d_tc_part_o = nullptr; // [512, num_q_heads, head_dim] Split-KV scratch
+    float*         d_tc_part_m = nullptr; // [512, num_q_heads]
+    float*         d_tc_part_l = nullptr; // [512, num_q_heads]
     float*         d_logits    = nullptr; // [16, V]
 
     __nv_bfloat16* d_x_bf16    = nullptr;
@@ -676,6 +679,9 @@ public:
         d_proj_out = gpu_alloc<float>(static_cast<size_t>(chunk_cap) * D);
         d_mlp_gate = gpu_alloc<float>(static_cast<size_t>(chunk_cap) * I);
         d_mlp_up   = gpu_alloc<float>(static_cast<size_t>(chunk_cap) * I);
+        d_tc_part_o = gpu_alloc<float>(static_cast<size_t>(512) * Qdim);
+        d_tc_part_m = gpu_alloc<float>(static_cast<size_t>(512) * cfg.num_q_heads);
+        d_tc_part_l = gpu_alloc<float>(static_cast<size_t>(512) * cfg.num_q_heads);
         d_logits   = gpu_alloc<float>(static_cast<size_t>(max_logit_rows) * cfg.vocab_size);
 
         d_x_bf16   = gpu_alloc<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * I);
@@ -896,20 +902,36 @@ public:
                     B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
                     pos_start, cfg.rms_norm_eps, stream, dev_pos_ptr);
 
-                launch_glimmer_attention_gated_nvfp4(
-                    d_q, d_agate, sk4[l], sv4[l], sks4[l], svs4[l], d_attn_out,
-                    B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
-                    pos_start, attn_scale, stream, dev_pos_ptr);
+                if (cfg.head_dim == 128 && cfg.num_q_heads == cfg.num_kv_heads * 16) {
+                    launch_glimmer_tc_attention_nvfp4(
+                        d_q, d_agate, sk4[l], sv4[l], sks4[l], svs4[l],
+                        d_attn_out, d_tc_part_o, d_tc_part_m, d_tc_part_l,
+                        B, cfg.num_q_heads, cfg.num_kv_heads,
+                        pos_start, attn_scale, stream, dev_pos_ptr);
+                } else {
+                    launch_glimmer_attention_gated_nvfp4(
+                        d_q, d_agate, sk4[l], sv4[l], sks4[l], svs4[l], d_attn_out,
+                        B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
+                        pos_start, attn_scale, stream, dev_pos_ptr);
+                }
             } else {
                 launch_glimmer_qk_norm_rope_kv_write(
                     d_q, d_k, d_v, sk[l], sv[l],
                     B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
                     pos_start, kv_cap, sliding, cfg.rope_theta, cfg.rms_norm_eps, stream, dev_pos_ptr);
 
-                launch_glimmer_attention_gated(
-                    d_q, d_agate, sk[l], sv[l], d_attn_out,
-                    B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
-                    pos_start, kv_cap, sliding, cfg.sliding_window, attn_scale, stream, dev_pos_ptr);
+                if (cfg.head_dim == 128 && cfg.num_q_heads == cfg.num_kv_heads * 16) {
+                    launch_glimmer_tc_attention_bf16(
+                        d_q, d_agate, sk[l], sv[l],
+                        d_attn_out, d_tc_part_o, d_tc_part_m, d_tc_part_l,
+                        B, cfg.num_q_heads, cfg.num_kv_heads, kv_cap,
+                        pos_start, sliding, cfg.sliding_window, attn_scale, stream, dev_pos_ptr);
+                } else {
+                    launch_glimmer_attention_gated(
+                        d_q, d_agate, sk[l], sv[l], d_attn_out,
+                        B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
+                        pos_start, kv_cap, sliding, cfg.sliding_window, attn_scale, stream, dev_pos_ptr);
+                }
             }
 
             linear_nvfp4(d_attn_out, lw.o_proj, d_proj_out, B);
@@ -1127,9 +1149,16 @@ public:
                     d_q, d_k, d_v, k_ptrs, v_ptrs, ks_ptrs, vs_ptrs, d_batch_positions,
                     B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim, cfg.rms_norm_eps, stream);
 
-                launch_glimmer_batched_attention_gated_nvfp4(
-                    d_q, d_agate, k_ptrs, v_ptrs, ks_ptrs, vs_ptrs, d_batch_positions, d_attn_out,
-                    B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim, attn_scale, stream);
+                if (cfg.head_dim == 128 && cfg.num_q_heads == cfg.num_kv_heads * 16) {
+                    launch_glimmer_tc_batched_attention_nvfp4(
+                        d_q, d_agate, k_ptrs, v_ptrs, ks_ptrs, vs_ptrs, d_batch_positions,
+                        d_attn_out, d_tc_part_o, d_tc_part_m, d_tc_part_l,
+                        B, cfg.num_q_heads, cfg.num_kv_heads, attn_scale, stream);
+                } else {
+                    launch_glimmer_batched_attention_gated_nvfp4(
+                        d_q, d_agate, k_ptrs, v_ptrs, ks_ptrs, vs_ptrs, d_batch_positions, d_attn_out,
+                        B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim, attn_scale, stream);
+                }
             } else {
                 __nv_bfloat16* const* k_ptrs = d_batch_k_ptrs_all + static_cast<size_t>(l) * stride;
                 __nv_bfloat16* const* v_ptrs = d_batch_v_ptrs_all + static_cast<size_t>(l) * stride;
@@ -1138,10 +1167,18 @@ public:
                     B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
                     kv_cap, sliding, cfg.rope_theta, cfg.rms_norm_eps, stream);
 
-                launch_glimmer_batched_attention_gated(
-                    d_q, d_agate, k_ptrs, v_ptrs, d_batch_positions, d_attn_out,
-                    B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
-                    kv_cap, sliding, cfg.sliding_window, attn_scale, stream);
+                if (cfg.head_dim == 128 && cfg.num_q_heads == cfg.num_kv_heads * 16) {
+                    launch_glimmer_tc_batched_attention_bf16(
+                        d_q, d_agate, k_ptrs, v_ptrs, d_batch_positions,
+                        d_attn_out, d_tc_part_o, d_tc_part_m, d_tc_part_l,
+                        B, cfg.num_q_heads, cfg.num_kv_heads, kv_cap,
+                        sliding, cfg.sliding_window, attn_scale, stream);
+                } else {
+                    launch_glimmer_batched_attention_gated(
+                        d_q, d_agate, k_ptrs, v_ptrs, d_batch_positions, d_attn_out,
+                        B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
+                        kv_cap, sliding, cfg.sliding_window, attn_scale, stream);
+                }
             }
 
             linear_nvfp4(d_attn_out, lw.o_proj, d_proj_out, B);
@@ -1314,20 +1351,36 @@ public:
                     d_q, d_k, d_v, d_batch_k_fp4_ptrs_all + loff, d_batch_v_fp4_ptrs_all + loff,
                     d_batch_ks_fp4_ptrs_all + loff, d_batch_vs_fp4_ptrs_all + loff, d_batch_positions,
                     B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim, cfg.rms_norm_eps, stream);
-                launch_glimmer_batched_attention_gated_nvfp4(
-                    d_q, d_agate, d_batch_k_fp4_ptrs_all + loff, d_batch_v_fp4_ptrs_all + loff,
-                    d_batch_ks_fp4_ptrs_all + loff, d_batch_vs_fp4_ptrs_all + loff, d_batch_positions, d_attn_out,
-                    B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim, attn_scale, stream);
+                if (cfg.head_dim == 128 && cfg.num_q_heads == cfg.num_kv_heads * 16) {
+                    launch_glimmer_tc_batched_attention_nvfp4(
+                        d_q, d_agate, d_batch_k_fp4_ptrs_all + loff, d_batch_v_fp4_ptrs_all + loff,
+                        d_batch_ks_fp4_ptrs_all + loff, d_batch_vs_fp4_ptrs_all + loff, d_batch_positions,
+                        d_attn_out, d_tc_part_o, d_tc_part_m, d_tc_part_l,
+                        B, cfg.num_q_heads, cfg.num_kv_heads, attn_scale, stream);
+                } else {
+                    launch_glimmer_batched_attention_gated_nvfp4(
+                        d_q, d_agate, d_batch_k_fp4_ptrs_all + loff, d_batch_v_fp4_ptrs_all + loff,
+                        d_batch_ks_fp4_ptrs_all + loff, d_batch_vs_fp4_ptrs_all + loff, d_batch_positions, d_attn_out,
+                        B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim, attn_scale, stream);
+                }
             } else {
                 size_t loff = static_cast<size_t>(l) * stride;
                 launch_glimmer_batched_qk_norm_rope_kv_write(
                     d_q, d_k, d_v, d_batch_k_ptrs_all + loff, d_batch_v_ptrs_all + loff, d_batch_positions,
                     B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
                     kv_cap, sliding, cfg.rope_theta, cfg.rms_norm_eps, stream);
-                launch_glimmer_batched_attention_gated(
-                    d_q, d_agate, d_batch_k_ptrs_all + loff, d_batch_v_ptrs_all + loff, d_batch_positions, d_attn_out,
-                    B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
-                    kv_cap, sliding, cfg.sliding_window, attn_scale, stream);
+                if (cfg.head_dim == 128 && cfg.num_q_heads == cfg.num_kv_heads * 16) {
+                    launch_glimmer_tc_batched_attention_bf16(
+                        d_q, d_agate, d_batch_k_ptrs_all + loff, d_batch_v_ptrs_all + loff, d_batch_positions,
+                        d_attn_out, d_tc_part_o, d_tc_part_m, d_tc_part_l,
+                        B, cfg.num_q_heads, cfg.num_kv_heads, kv_cap,
+                        sliding, cfg.sliding_window, attn_scale, stream);
+                } else {
+                    launch_glimmer_batched_attention_gated(
+                        d_q, d_agate, d_batch_k_ptrs_all + loff, d_batch_v_ptrs_all + loff, d_batch_positions, d_attn_out,
+                        B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
+                        kv_cap, sliding, cfg.sliding_window, attn_scale, stream);
+                }
             }
 
             linear_nvfp4(d_attn_out, lw.o_proj, d_proj_out, B);
@@ -1523,7 +1576,7 @@ public:
             assistant.ensure_slot(slot);
             if (match == 0) {
                 assistant.reset_context_slot(slot);
-            } else if (assistant.slot_ctx_frontier[slot] >= match && assistant.slot_ctx_valid_start[slot] == 0) {
+            } else if (assistant.slot_ctx_frontier[slot] >= match && match >= assistant.slot_ctx_valid_start[slot]) {
                 assistant.slot_ctx_frontier[slot] = match;
             } else if (match <= 256) {
                 match = 0;
@@ -1556,7 +1609,7 @@ public:
         }
         if (capture_dflash && assistant.loaded) {
             assistant.ensure_slot(slot);
-            if (match == 0 || assistant.slot_ctx_frontier[slot] < match || assistant.slot_ctx_valid_start[slot] != 0) {
+            if (match == 0 || assistant.slot_ctx_frontier[slot] < match || match < assistant.slot_ctx_valid_start[slot]) {
                 match = 0;
                 assistant.reset_context_slot(slot);
             } else {
@@ -1568,10 +1621,12 @@ public:
         while (pos < n) {
             int B = std::min(chunk_cap, n - pos);
             int compute_logits = (pos + B == n) ? 1 : 0;
+            bool in_df_window = capture_dflash && assistant.loaded &&
+                                (pos + B > n - DFlash2Assistant::kRingCap);
             forward_batch_slot(slot, prompt.data() + pos, B, pos, compute_logits,
-                               capture_dflash && assistant.loaded,
+                               in_df_window,
                                d_vis_all, total_vis, &vis_cursor);
-            if (capture_dflash && assistant.loaded) {
+            if (in_df_window) {
                 assistant.materialize_context_slot(slot, B, pos, stream, &fp4_lt);
             }
             pos += B;
@@ -2424,7 +2479,7 @@ public:
                     ps.dflash_capture = !as.want_logprobs && assistant.loaded;
                     int cached = prepare_slot_prefix(sid, prompt, as.prefix_hit_ns, ps.dflash_capture, nullptr, 0);
                     if (ps.dflash_capture && cached > 0 &&
-                        (assistant.slot_ctx_frontier[sid] < cached || assistant.slot_ctx_valid_start[sid] != 0)) {
+                        (assistant.slot_ctx_frontier[sid] < cached || cached < assistant.slot_ctx_valid_start[sid])) {
                         ps.dflash_capture = false;
                     }
                     ps.as = std::move(as);
@@ -2473,7 +2528,8 @@ public:
                     pc.chunk_len = B;
                     pc.row_off   = chunk_cap - budget;
                     pc.is_last   = (ps.prefill_pos + B == n_tok);
-                    pc.use_df    = ps.dflash_capture && assistant.loaded;
+                    pc.use_df    = ps.dflash_capture && assistant.loaded &&
+                                   (ps.prefill_pos + B > n_tok - DFlash2Assistant::kRingCap);
                     pc.logit_row = -1;
                     pieces.push_back(pc);
                     budget -= B;

@@ -376,6 +376,130 @@ __global__ void glimmer_attention_gated_kernel(
     }
 }
 
+__global__ void glimmer_attention_gated_tiled_kernel(
+    const float*         __restrict__ Q,
+    const float*         __restrict__ G,
+    const __nv_bfloat16* __restrict__ K_cache,
+    const __nv_bfloat16* __restrict__ V_cache,
+    float*               __restrict__ Out,
+    int B, int n_q_heads, int n_kv_heads, int head_dim,
+    int pos_start, int kv_cap, bool is_sliding, int sliding_window, float attn_scale,
+    const int* d_pos_start = nullptr)
+{
+    // 8 warps (256 threads): each warp owns 1 Q head x 4 query tokens (32 Q rows/CTA sharing 1 KV head).
+    // Loads Bc=32 BF16 KV tokens once into 16 KiB shared memory -> 32x reduction in KV memory traffic.
+    constexpr int kWarps = 8;
+    constexpr int kBr = 4;
+    constexpr int kBc = 32;
+    const int hkv = blockIdx.x >> 1;
+    const int hq_half = blockIdx.x & 1;
+    const int b_base = blockIdx.y * kBr;
+    if (b_base >= B || hkv >= n_kv_heads) return;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int d0 = lane_id * 4;
+    const int hq = hkv * 16 + hq_half * 8 + warp_id;
+    const int base_pos = d_pos_start ? d_pos_start[0] : pos_start;
+
+    float qv[kBr][4];
+    float ov[kBr][4];
+    float mv[kBr];
+    float lv[kBr];
+    int pos_q[kBr];
+    int t_start_q[kBr];
+    int min_t_start = 0x7fffffff;
+    int max_pos = -1;
+
+    #pragma unroll
+    for (int r = 0; r < kBr; ++r) {
+        const int b = b_base + r;
+        mv[r] = -1e30f;
+        lv[r] = 0.0f;
+        ov[r][0] = ov[r][1] = ov[r][2] = ov[r][3] = 0.0f;
+        if (b < B) {
+            int p = base_pos + b;
+            int ts = is_sliding ? max(0, p + 1 - sliding_window) : 0;
+            pos_q[r] = p;
+            t_start_q[r] = ts;
+            if (ts < min_t_start) min_t_start = ts;
+            if (p > max_pos) max_pos = p;
+            const float* qp = Q + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
+            qv[r][0] = qp[0] * attn_scale;
+            qv[r][1] = qp[1] * attn_scale;
+            qv[r][2] = qp[2] * attn_scale;
+            qv[r][3] = qp[3] * attn_scale;
+        } else {
+            pos_q[r] = -1;
+            t_start_q[r] = 0x7fffffff;
+            qv[r][0] = qv[r][1] = qv[r][2] = qv[r][3] = 0.0f;
+        }
+    }
+    if (max_pos < 0) return;
+
+    __shared__ __nv_bfloat16 s_K[kBc][128];
+    __shared__ __nv_bfloat16 s_V[kBc][128];
+
+    const int t_limit = max_pos + 1;
+    for (int t0 = min_t_start; t0 < t_limit; t0 += kBc) {
+        const int tile_cnt = min(kBc, t_limit - t0);
+        #pragma unroll
+        for (int tk = warp_id; tk < tile_cnt; tk += kWarps) {
+            const int t = t0 + tk;
+            const int slot = is_sliding ? (t % kv_cap) : t;
+            const int64_t off = (static_cast<int64_t>(slot) * n_kv_heads + hkv) * head_dim + d0;
+            *reinterpret_cast<uint2*>(&s_K[tk][d0]) = *reinterpret_cast<const uint2*>(K_cache + off);
+            *reinterpret_cast<uint2*>(&s_V[tk][d0]) = *reinterpret_cast<const uint2*>(V_cache + off);
+        }
+        __syncthreads();
+
+        for (int tk = 0; tk < tile_cnt; ++tk) {
+            const int t = t0 + tk;
+            const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&s_K[tk][d0]);
+            const float2 ka = __bfloat1622float2(k2[0]);
+            const float2 kb = __bfloat1622float2(k2[1]);
+            const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&s_V[tk][d0]);
+            const float2 va = __bfloat1622float2(v2[0]);
+            const float2 vb = __bfloat1622float2(v2[1]);
+
+            #pragma unroll
+            for (int r = 0; r < kBr; ++r) {
+                if (t >= t_start_q[r] && t <= pos_q[r]) {
+                    float dot = qv[r][0] * ka.x + qv[r][1] * ka.y + qv[r][2] * kb.x + qv[r][3] * kb.y;
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                    }
+                    const float m_new = fmaxf(mv[r], dot);
+                    const float exp_old = (lv[r] > 0.0f) ? __expf(mv[r] - m_new) : 0.0f;
+                    const float exp_cur = __expf(dot - m_new);
+                    ov[r][0] = ov[r][0] * exp_old + exp_cur * va.x;
+                    ov[r][1] = ov[r][1] * exp_old + exp_cur * va.y;
+                    ov[r][2] = ov[r][2] * exp_old + exp_cur * vb.x;
+                    ov[r][3] = ov[r][3] * exp_old + exp_cur * vb.y;
+                    lv[r] = lv[r] * exp_old + exp_cur;
+                    mv[r] = m_new;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < kBr; ++r) {
+        const int b = b_base + r;
+        if (b < B) {
+            const float inv_l = (lv[r] > 0.0f) ? (1.0f / lv[r]) : 0.0f;
+            const float* g_ptr = G + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
+            float* o_ptr = Out + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
+            o_ptr[0] = (ov[r][0] * inv_l) / (1.0f + __expf(-g_ptr[0]));
+            o_ptr[1] = (ov[r][1] * inv_l) / (1.0f + __expf(-g_ptr[1]));
+            o_ptr[2] = (ov[r][2] * inv_l) / (1.0f + __expf(-g_ptr[2]));
+            o_ptr[3] = (ov[r][3] * inv_l) / (1.0f + __expf(-g_ptr[3]));
+        }
+    }
+}
+
 inline void launch_glimmer_attention_gated(
     const float* Q, const float* G,
     const __nv_bfloat16* K_cache, const __nv_bfloat16* V_cache,
@@ -383,6 +507,14 @@ inline void launch_glimmer_attention_gated(
     int pos_start, int kv_cap, bool is_sliding, int sliding_window, float attn_scale,
     cudaStream_t stream, const int* d_pos_start = nullptr)
 {
+    if (B >= 4 && head_dim == 128 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16) {
+        dim3 grid(n_kv_heads * 2, (B + 3) / 4);
+        dim3 block(256);
+        glimmer_attention_gated_tiled_kernel<<<grid, block, 0, stream>>>(
+            Q, G, K_cache, V_cache, Out, B, n_q_heads, n_kv_heads, head_dim,
+            pos_start, kv_cap, is_sliding, sliding_window, attn_scale, d_pos_start);
+        return;
+    }
     dim3 grid(n_q_heads, B);
     dim3 block(128);
     glimmer_attention_gated_kernel<<<grid, block, 0, stream>>>(
@@ -978,6 +1110,95 @@ __global__ void glimmer_batched_attention_gated_kernel(
     }
 }
 
+__global__ void glimmer_batched_attention_gated_gqa8_kernel(
+    const float*                __restrict__ Q,
+    const float*                __restrict__ G,
+    const __nv_bfloat16* const* __restrict__ K_cache_ptrs,
+    const __nv_bfloat16* const* __restrict__ V_cache_ptrs,
+    const int*                  __restrict__ d_positions,
+    float*                      __restrict__ Out,
+    int B, int n_q_heads, int n_kv_heads, int head_dim,
+    int kv_cap, bool is_sliding, int sliding_window, float attn_scale)
+{
+    // 8 warps (256 threads): 8 Q heads share 1 KV head per CTA -> 8x less KV reads
+    constexpr int kWarps = 8;
+    constexpr int kBc = 32;
+    const int hkv = blockIdx.x >> 1;
+    const int hq_half = blockIdx.x & 1;
+    const int b = blockIdx.y;
+    if (b >= B || hkv >= n_kv_heads) return;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int d0 = lane_id * 4;
+    const int hq = hkv * 16 + hq_half * 8 + warp_id;
+
+    const __nv_bfloat16* K_cache = K_cache_ptrs[b];
+    const __nv_bfloat16* V_cache = V_cache_ptrs[b];
+    const int pos = d_positions[b];
+    const int t_start = is_sliding ? max(0, pos + 1 - sliding_window) : 0;
+    const int t_end = pos + 1;
+
+    const float* q_ptr = Q + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
+    const float q0 = q_ptr[0] * attn_scale;
+    const float q1 = q_ptr[1] * attn_scale;
+    const float q2 = q_ptr[2] * attn_scale;
+    const float q3 = q_ptr[3] * attn_scale;
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    __shared__ __nv_bfloat16 s_K[kBc][128];
+    __shared__ __nv_bfloat16 s_V[kBc][128];
+
+    for (int t0 = t_start; t0 < t_end; t0 += kBc) {
+        const int tile_cnt = min(kBc, t_end - t0);
+        #pragma unroll
+        for (int tk = warp_id; tk < tile_cnt; tk += kWarps) {
+            const int t = t0 + tk;
+            const int slot = is_sliding ? (t % kv_cap) : t;
+            const int64_t off = (static_cast<int64_t>(slot) * n_kv_heads + hkv) * head_dim + d0;
+            *reinterpret_cast<uint2*>(&s_K[tk][d0]) = *reinterpret_cast<const uint2*>(K_cache + off);
+            *reinterpret_cast<uint2*>(&s_V[tk][d0]) = *reinterpret_cast<const uint2*>(V_cache + off);
+        }
+        __syncthreads();
+
+        for (int tk = 0; tk < tile_cnt; ++tk) {
+            const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&s_K[tk][d0]);
+            const float2 ka = __bfloat1622float2(k2[0]);
+            const float2 kb = __bfloat1622float2(k2[1]);
+            const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&s_V[tk][d0]);
+            const float2 va = __bfloat1622float2(v2[0]);
+            const float2 vb = __bfloat1622float2(v2[1]);
+
+            float dot = q0 * ka.x + q1 * ka.y + q2 * kb.x + q3 * kb.y;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            }
+            const float m_new = fmaxf(m_w, dot);
+            const float exp_old = (l_w > 0.0f) ? __expf(m_w - m_new) : 0.0f;
+            const float exp_cur = __expf(dot - m_new);
+            o0 = o0 * exp_old + exp_cur * va.x;
+            o1 = o1 * exp_old + exp_cur * va.y;
+            o2 = o2 * exp_old + exp_cur * vb.x;
+            o3 = o3 * exp_old + exp_cur * vb.y;
+            l_w = l_w * exp_old + exp_cur;
+            m_w = m_new;
+        }
+        __syncthreads();
+    }
+
+    const float inv_l = (l_w > 0.0f) ? (1.0f / l_w) : 0.0f;
+    const float* g_ptr = G + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
+    float* o_ptr = Out + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
+    o_ptr[0] = (o0 * inv_l) / (1.0f + __expf(-g_ptr[0]));
+    o_ptr[1] = (o1 * inv_l) / (1.0f + __expf(-g_ptr[1]));
+    o_ptr[2] = (o2 * inv_l) / (1.0f + __expf(-g_ptr[2]));
+    o_ptr[3] = (o3 * inv_l) / (1.0f + __expf(-g_ptr[3]));
+}
+
 inline void launch_glimmer_batched_attention_gated(
     const float* Q, const float* G,
     const __nv_bfloat16* const* K_cache_ptrs, const __nv_bfloat16* const* V_cache_ptrs,
@@ -987,6 +1208,14 @@ inline void launch_glimmer_batched_attention_gated(
     int kv_cap, bool is_sliding, int sliding_window, float attn_scale,
     cudaStream_t stream)
 {
+    if (head_dim == 128 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16) {
+        dim3 grid(n_kv_heads * 2, B);
+        dim3 block(256);
+        glimmer_batched_attention_gated_gqa8_kernel<<<grid, block, 0, stream>>>(
+            Q, G, K_cache_ptrs, V_cache_ptrs, d_positions, Out,
+            B, n_q_heads, n_kv_heads, head_dim, kv_cap, is_sliding, sliding_window, attn_scale);
+        return;
+    }
     dim3 grid(n_q_heads, B);
     dim3 block(128);
     glimmer_batched_attention_gated_kernel<<<grid, block, 0, stream>>>(
@@ -1740,7 +1969,7 @@ __global__ void glimmer_attention_gated_nvfp4_tiled_kernel(
     const uint8_t* __restrict__ V_scale,
     float*         __restrict__ Out,
     int B, int n_q_heads, int n_kv_heads, int head_dim,
-    int pos_start, float attn_scale)
+    int pos_start, float attn_scale, const int* d_pos_start = nullptr)
 {
     // 8 warps (256 threads): each warp owns 1 Q head x 4 query tokens (32 Q rows/CTA sharing 1 KV head).
     // Loads Bc=32 KV tokens once per tile into shared memory -> 32x reduction in HBM KV traffic & NVFP4 dequant.
@@ -1759,6 +1988,7 @@ __global__ void glimmer_attention_gated_nvfp4_tiled_kernel(
     const int half_d = head_dim >> 1;
     const int n_blk16 = head_dim >> 4;
     const int hq = hkv * 16 + hq_half * 8 + warp_id;
+    const int base_pos = d_pos_start ? d_pos_start[0] : pos_start;
 
     float qv[kBr][4];
     float ov[kBr][4];
@@ -1774,7 +2004,7 @@ __global__ void glimmer_attention_gated_nvfp4_tiled_kernel(
         lv[r] = 0.0f;
         ov[r][0] = ov[r][1] = ov[r][2] = ov[r][3] = 0.0f;
         if (b < B) {
-            pos_q[r] = pos_start + b;
+            pos_q[r] = base_pos + b;
             if (pos_q[r] > max_pos) max_pos = pos_q[r];
             const float* qp = Q + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
             qv[r][0] = qp[0] * attn_scale;
@@ -1871,12 +2101,12 @@ inline void launch_glimmer_attention_gated_nvfp4(
     int pos_start, float attn_scale,
     cudaStream_t stream, const int* d_pos_start = nullptr)
 {
-    if (B >= 8 && head_dim == 128 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16 && d_pos_start == nullptr) {
+    if (B >= 4 && head_dim == 128 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16) {
         dim3 grid(n_kv_heads * 2, (B + 3) / 4);
         dim3 block(256);
         glimmer_attention_gated_nvfp4_tiled_kernel<<<grid, block, 0, stream>>>(
             Q, G, K_cache, V_cache, K_scale, V_scale, Out,
-            B, n_q_heads, n_kv_heads, head_dim, pos_start, attn_scale);
+            B, n_q_heads, n_kv_heads, head_dim, pos_start, attn_scale, d_pos_start);
         return;
     }
     dim3 grid(n_q_heads, B);
@@ -2099,6 +2329,102 @@ __global__ void glimmer_batched_attention_gated_nvfp4_kernel(
     }
 }
 
+__global__ void glimmer_batched_attention_gated_nvfp4_gqa8_kernel(
+    const float*          __restrict__ Q,
+    const float*          __restrict__ G,
+    const uint8_t* const* __restrict__ K_cache_ptrs,
+    const uint8_t* const* __restrict__ V_cache_ptrs,
+    const uint8_t* const* __restrict__ K_scale_ptrs,
+    const uint8_t* const* __restrict__ V_scale_ptrs,
+    const int*            __restrict__ d_positions,
+    float*                __restrict__ Out,
+    int B, int n_q_heads, int n_kv_heads, int head_dim, float attn_scale)
+{
+    // 8 warps (256 threads): 8 Q heads share 1 KV head per CTA -> 8x less NVFP4 KV reads & dequant
+    constexpr int kWarps = 8;
+    constexpr int kBc = 32;
+    const int hkv = blockIdx.x >> 1;
+    const int hq_half = blockIdx.x & 1;
+    const int b = blockIdx.y;
+    if (b >= B || hkv >= n_kv_heads) return;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int grp = lane_id >> 2;
+    const int d0 = lane_id * 4;
+    const int half_d = head_dim >> 1;
+    const int n_blk16 = head_dim >> 4;
+    const int hq = hkv * 16 + hq_half * 8 + warp_id;
+
+    const uint8_t* K_cache = K_cache_ptrs[b];
+    const uint8_t* V_cache = V_cache_ptrs[b];
+    const uint8_t* K_scale = K_scale_ptrs[b];
+    const uint8_t* V_scale = V_scale_ptrs[b];
+    const int t_end = d_positions[b] + 1;
+
+    const float* q_ptr = Q + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
+    const float q0 = q_ptr[0] * attn_scale;
+    const float q1 = q_ptr[1] * attn_scale;
+    const float q2 = q_ptr[2] * attn_scale;
+    const float q3 = q_ptr[3] * attn_scale;
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    __shared__ float s_K[kBc][128];
+    __shared__ float s_V[kBc][128];
+
+    for (int t0 = 0; t0 < t_end; t0 += kBc) {
+        const int tile_cnt = min(kBc, t_end - t0);
+        #pragma unroll
+        for (int tk = warp_id; tk < tile_cnt; tk += kWarps) {
+            const int t = t0 + tk;
+            const int64_t head_base = static_cast<int64_t>(t) * n_kv_heads + hkv;
+            const uchar2 k2 = *reinterpret_cast<const uchar2*>(K_cache + head_base * half_d + (lane_id << 1));
+            const float ks = gemma4::fp8_e4m3_to_f32(K_scale[head_base * n_blk16 + grp]);
+            s_K[tk][d0 + 0] = gemma4::e2m1_nibble_to_f32(k2.x & 0xfu) * ks;
+            s_K[tk][d0 + 1] = gemma4::e2m1_nibble_to_f32(k2.x >> 4)   * ks;
+            s_K[tk][d0 + 2] = gemma4::e2m1_nibble_to_f32(k2.y & 0xfu) * ks;
+            s_K[tk][d0 + 3] = gemma4::e2m1_nibble_to_f32(k2.y >> 4)   * ks;
+
+            const uchar2 v2 = *reinterpret_cast<const uchar2*>(V_cache + head_base * half_d + (lane_id << 1));
+            const float vs = gemma4::fp8_e4m3_to_f32(V_scale[head_base * n_blk16 + grp]);
+            s_V[tk][d0 + 0] = gemma4::e2m1_nibble_to_f32(v2.x & 0xfu) * vs;
+            s_V[tk][d0 + 1] = gemma4::e2m1_nibble_to_f32(v2.x >> 4)   * vs;
+            s_V[tk][d0 + 2] = gemma4::e2m1_nibble_to_f32(v2.y & 0xfu) * vs;
+            s_V[tk][d0 + 3] = gemma4::e2m1_nibble_to_f32(v2.y >> 4)   * vs;
+        }
+        __syncthreads();
+
+        for (int tk = 0; tk < tile_cnt; ++tk) {
+            float dot = q0 * s_K[tk][d0 + 0] + q1 * s_K[tk][d0 + 1] + q2 * s_K[tk][d0 + 2] + q3 * s_K[tk][d0 + 3];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            }
+            const float m_new = fmaxf(m_w, dot);
+            const float exp_old = (l_w > 0.0f) ? __expf(m_w - m_new) : 0.0f;
+            const float exp_cur = __expf(dot - m_new);
+            o0 = o0 * exp_old + exp_cur * s_V[tk][d0 + 0];
+            o1 = o1 * exp_old + exp_cur * s_V[tk][d0 + 1];
+            o2 = o2 * exp_old + exp_cur * s_V[tk][d0 + 2];
+            o3 = o3 * exp_old + exp_cur * s_V[tk][d0 + 3];
+            l_w = l_w * exp_old + exp_cur;
+            m_w = m_new;
+        }
+        __syncthreads();
+    }
+
+    const float inv_l = (l_w > 0.0f) ? (1.0f / l_w) : 0.0f;
+    const float* g_ptr = G + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
+    float* o_ptr = Out + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
+    o_ptr[0] = (o0 * inv_l) / (1.0f + __expf(-g_ptr[0]));
+    o_ptr[1] = (o1 * inv_l) / (1.0f + __expf(-g_ptr[1]));
+    o_ptr[2] = (o2 * inv_l) / (1.0f + __expf(-g_ptr[2]));
+    o_ptr[3] = (o3 * inv_l) / (1.0f + __expf(-g_ptr[3]));
+}
+
 inline void launch_glimmer_batched_attention_gated_nvfp4(
     const float* Q, const float* G,
     const uint8_t* const* K_cache_ptrs, const uint8_t* const* V_cache_ptrs,
@@ -2107,11 +2433,672 @@ inline void launch_glimmer_batched_attention_gated_nvfp4(
     float* Out, int B, int n_q_heads, int n_kv_heads, int head_dim, float attn_scale,
     cudaStream_t stream)
 {
+    if (head_dim == 128 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16) {
+        dim3 grid(n_kv_heads * 2, B);
+        dim3 block(256);
+        glimmer_batched_attention_gated_nvfp4_gqa8_kernel<<<grid, block, 0, stream>>>(
+            Q, G, K_cache_ptrs, V_cache_ptrs, K_scale_ptrs, V_scale_ptrs, d_positions, Out,
+            B, n_q_heads, n_kv_heads, head_dim, attn_scale);
+        return;
+    }
     dim3 grid(n_q_heads, B);
     dim3 block(128);
     glimmer_batched_attention_gated_nvfp4_kernel<<<grid, block, 0, stream>>>(
         Q, G, K_cache_ptrs, V_cache_ptrs, K_scale_ptrs, V_scale_ptrs, d_positions, Out,
         B, n_q_heads, n_kv_heads, head_dim, attn_scale);
+}
+
+
+// ============================================================================
+// 10. Blackwell BF16 Tensor-Core FlashAttention + Split-KV FlashDecoding
+//     Uses mma.sync.aligned.m16n8k16 (16:1 GQA -> exact M=16 tile per token!)
+//     for both BF16 SWA (39L) and NVFP4 Global (13L), single-slot & batched.
+// ============================================================================
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#define GLIMMER_HAVE_BF16_MMA 1
+#else
+#define GLIMMER_HAVE_BF16_MMA 0
+#endif
+
+__device__ __forceinline__ void glimmer_mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    float c0, float c1, float c2, float c3)
+{
+#if GLIMMER_HAVE_BF16_MMA
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+#else
+    d0 = c0; d1 = c1; d2 = c2; d3 = c3;
+#endif
+}
+
+__device__ __forceinline__ uint32_t glimmer_pack_bf16x2(float a, float b) {
+    __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+// Single-slot TC FlashAttention: 4 warps/CTA = 4 query tokens x 16 Q heads = 64 Q rows sharing Bc=32 KV tokens
+template<bool kIsNvfp4, bool kSplitKv>
+__global__ void glimmer_tc_flash_attn_kernel(
+    const float*         __restrict__ Q,
+    const float*         __restrict__ G,
+    const __nv_bfloat16* __restrict__ K_bf16,
+    const __nv_bfloat16* __restrict__ V_bf16,
+    const uint8_t*       __restrict__ K_fp4,
+    const uint8_t*       __restrict__ V_fp4,
+    const uint8_t*       __restrict__ Ks_fp4,
+    const uint8_t*       __restrict__ Vs_fp4,
+    float*               __restrict__ Out,
+    float*               __restrict__ PartO,
+    float*               __restrict__ PartM,
+    float*               __restrict__ PartL,
+    int B, int n_q_heads, int n_kv_heads, int kv_cap,
+    int pos_start, bool is_sliding, int sliding_window, float attn_scale,
+    const int* d_pos_start, int num_splits)
+{
+    constexpr int kWarps = 4;
+    constexpr int kBc = 32;
+    const int hkv = blockIdx.x;
+    const int b_base = blockIdx.y * kWarps;
+    const int split_id = kSplitKv ? blockIdx.z : 0;
+    if (hkv >= n_kv_heads || b_base >= B) return;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+
+    const int base_pos = d_pos_start ? d_pos_start[0] : pos_start;
+    const int b = b_base + warp_id;
+    const int my_pos = (b < B) ? (base_pos + b) : -1;
+    const int my_t_start = (b < B) ? (is_sliding ? max(0, my_pos + 1 - sliding_window) : 0) : 0x7fffffff;
+
+    const int b_last = min(B - 1, b_base + kWarps - 1);
+    const int cta_t_start = is_sliding ? max(0, base_pos + b_base + 1 - sliding_window) : 0;
+    const int cta_t_end   = base_pos + b_last + 1;
+
+    int range_start = cta_t_start;
+    int range_end   = cta_t_end;
+    if constexpr (kSplitKv) {
+        const int total_t = cta_t_end - cta_t_start;
+        const int per_split = ((total_t + num_splits - 1) / num_splits + kBc - 1) & ~(kBc - 1);
+        range_start = cta_t_start + split_id * per_split;
+        range_end   = min(cta_t_end, range_start + per_split);
+    }
+
+    uint32_t q_frag[8][4];
+    if (b < B) {
+        const float* q_r0 = Q + (static_cast<int64_t>(b) * n_q_heads + (hkv * 16 + g))     * 128;
+        const float* q_r1 = Q + (static_cast<int64_t>(b) * n_q_heads + (hkv * 16 + g + 8)) * 128;
+        #pragma unroll
+        for (int kc = 0; kc < 8; ++kc) {
+            int c0 = kc * 16 + t4 * 2;
+            int c1 = c0 + 8;
+            q_frag[kc][0] = glimmer_pack_bf16x2(q_r0[c0] * attn_scale, q_r0[c0 + 1] * attn_scale);
+            q_frag[kc][1] = glimmer_pack_bf16x2(q_r1[c0] * attn_scale, q_r1[c0 + 1] * attn_scale);
+            q_frag[kc][2] = glimmer_pack_bf16x2(q_r0[c1] * attn_scale, q_r0[c1 + 1] * attn_scale);
+            q_frag[kc][3] = glimmer_pack_bf16x2(q_r1[c1] * attn_scale, q_r1[c1 + 1] * attn_scale);
+        }
+    } else {
+        #pragma unroll
+        for (int kc = 0; kc < 8; ++kc) q_frag[kc][0] = q_frag[kc][1] = q_frag[kc][2] = q_frag[kc][3] = 0u;
+    }
+
+    float o_acc[16][4];
+    #pragma unroll
+    for (int nc = 0; nc < 16; ++nc) o_acc[nc][0] = o_acc[nc][1] = o_acc[nc][2] = o_acc[nc][3] = 0.0f;
+
+    float m0 = -1e30f, m1 = -1e30f;
+    float l0 = 0.0f,   l1 = 0.0f;
+
+    __shared__ __nv_bfloat16 s_K[kBc][136];
+    __shared__ __nv_bfloat16 s_V[kBc][136];
+
+    for (int t0 = range_start; t0 < range_end; t0 += kBc) {
+        const int tile_cnt = min(kBc, range_end - t0);
+        const int d0 = lane * 4;
+        #pragma unroll
+        for (int tk = warp_id; tk < kBc; tk += kWarps) {
+            if (tk < tile_cnt) {
+                const int t = t0 + tk;
+                if constexpr (!kIsNvfp4) {
+                    const int slot = is_sliding ? (t % kv_cap) : t;
+                    const int64_t off = (static_cast<int64_t>(slot) * n_kv_heads + hkv) * 128 + d0;
+                    *reinterpret_cast<uint2*>(&s_K[tk][d0]) = *reinterpret_cast<const uint2*>(K_bf16 + off);
+                    *reinterpret_cast<uint2*>(&s_V[tk][d0]) = *reinterpret_cast<const uint2*>(V_bf16 + off);
+                } else {
+                    const int64_t hb = static_cast<int64_t>(t) * n_kv_heads + hkv;
+                    const int grp = lane >> 2;
+                    const uchar2 k2 = *reinterpret_cast<const uchar2*>(K_fp4 + hb * 64 + (lane << 1));
+                    const float ks = gemma4::fp8_e4m3_to_f32(Ks_fp4[hb * 8 + grp]);
+                    s_K[tk][d0 + 0] = __float2bfloat16(gemma4::e2m1_nibble_to_f32(k2.x & 0xfu) * ks);
+                    s_K[tk][d0 + 1] = __float2bfloat16(gemma4::e2m1_nibble_to_f32(k2.x >> 4)   * ks);
+                    s_K[tk][d0 + 2] = __float2bfloat16(gemma4::e2m1_nibble_to_f32(k2.y & 0xfu) * ks);
+                    s_K[tk][d0 + 3] = __float2bfloat16(gemma4::e2m1_nibble_to_f32(k2.y >> 4)   * ks);
+
+                    const uchar2 v2 = *reinterpret_cast<const uchar2*>(V_fp4 + hb * 64 + (lane << 1));
+                    const float vs = gemma4::fp8_e4m3_to_f32(Vs_fp4[hb * 8 + grp]);
+                    s_V[tk][d0 + 0] = __float2bfloat16(gemma4::e2m1_nibble_to_f32(v2.x & 0xfu) * vs);
+                    s_V[tk][d0 + 1] = __float2bfloat16(gemma4::e2m1_nibble_to_f32(v2.x >> 4)   * vs);
+                    s_V[tk][d0 + 2] = __float2bfloat16(gemma4::e2m1_nibble_to_f32(v2.y & 0xfu) * vs);
+                    s_V[tk][d0 + 3] = __float2bfloat16(gemma4::e2m1_nibble_to_f32(v2.y >> 4)   * vs);
+                }
+            } else {
+                *reinterpret_cast<uint2*>(&s_K[tk][d0]) = make_uint2(0u, 0u);
+                *reinterpret_cast<uint2*>(&s_V[tk][d0]) = make_uint2(0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        if (b < B) {
+            float s_tile[4][4];
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                s_tile[nt][0] = s_tile[nt][1] = s_tile[nt][2] = s_tile[nt][3] = 0.0f;
+                const int k_row = nt * 8 + g;
+                #pragma unroll
+                for (int kc = 0; kc < 8; ++kc) {
+                    const int c0 = kc * 16 + t4 * 2;
+                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_K[k_row][c0]);
+                    uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_K[k_row][c0 + 8]);
+                    glimmer_mma_m16n8k16_bf16(
+                        s_tile[nt][0], s_tile[nt][1], s_tile[nt][2], s_tile[nt][3],
+                        q_frag[kc][0], q_frag[kc][1], q_frag[kc][2], q_frag[kc][3],
+                        b0, b1,
+                        s_tile[nt][0], s_tile[nt][1], s_tile[nt][2], s_tile[nt][3]);
+                }
+            }
+
+            float rm0 = -1e30f, rm1 = -1e30f;
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int col0 = t0 + nt * 8 + t4 * 2;
+                const int col1 = col0 + 1;
+                const bool v0 = (nt * 8 + t4 * 2 < tile_cnt) && (col0 >= my_t_start) && (col0 <= my_pos);
+                const bool v1 = (nt * 8 + t4 * 2 + 1 < tile_cnt) && (col1 >= my_t_start) && (col1 <= my_pos);
+                if (!v0) { s_tile[nt][0] = -1e30f; s_tile[nt][2] = -1e30f; }
+                if (!v1) { s_tile[nt][1] = -1e30f; s_tile[nt][3] = -1e30f; }
+                rm0 = fmaxf(rm0, fmaxf(s_tile[nt][0], s_tile[nt][1]));
+                rm1 = fmaxf(rm1, fmaxf(s_tile[nt][2], s_tile[nt][3]));
+            }
+            rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+            rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+            rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+            rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+
+            const float m0_new = fmaxf(m0, rm0);
+            const float m1_new = fmaxf(m1, rm1);
+            const float a0_scale = (l0 > 0.0f) ? __expf(m0 - m0_new) : 0.0f;
+            const float a1_scale = (l1 > 0.0f) ? __expf(m1 - m1_new) : 0.0f;
+
+            #pragma unroll
+            for (int nc = 0; nc < 16; ++nc) {
+                o_acc[nc][0] *= a0_scale;
+                o_acc[nc][1] *= a0_scale;
+                o_acc[nc][2] *= a1_scale;
+                o_acc[nc][3] *= a1_scale;
+            }
+
+            uint32_t p_frag[2][4];
+            float rl0 = 0.0f, rl1 = 0.0f;
+            #pragma unroll
+            for (int pk = 0; pk < 2; ++pk) {
+                const int nt0 = pk * 2;
+                const int nt1 = pk * 2 + 1;
+                float p00 = (s_tile[nt0][0] > -1e29f) ? __expf(s_tile[nt0][0] - m0_new) : 0.0f;
+                float p01 = (s_tile[nt0][1] > -1e29f) ? __expf(s_tile[nt0][1] - m0_new) : 0.0f;
+                float p10 = (s_tile[nt0][2] > -1e29f) ? __expf(s_tile[nt0][2] - m1_new) : 0.0f;
+                float p11 = (s_tile[nt0][3] > -1e29f) ? __expf(s_tile[nt0][3] - m1_new) : 0.0f;
+                float q00 = (s_tile[nt1][0] > -1e29f) ? __expf(s_tile[nt1][0] - m0_new) : 0.0f;
+                float q01 = (s_tile[nt1][1] > -1e29f) ? __expf(s_tile[nt1][1] - m0_new) : 0.0f;
+                float q10 = (s_tile[nt1][2] > -1e29f) ? __expf(s_tile[nt1][2] - m1_new) : 0.0f;
+                float q11 = (s_tile[nt1][3] > -1e29f) ? __expf(s_tile[nt1][3] - m1_new) : 0.0f;
+                rl0 += p00 + p01 + q00 + q01;
+                rl1 += p10 + p11 + q10 + q11;
+                p_frag[pk][0] = glimmer_pack_bf16x2(p00, p01);
+                p_frag[pk][1] = glimmer_pack_bf16x2(p10, p11);
+                p_frag[pk][2] = glimmer_pack_bf16x2(q00, q01);
+                p_frag[pk][3] = glimmer_pack_bf16x2(q10, q11);
+            }
+            rl0 += __shfl_xor_sync(0xffffffffu, rl0, 1);
+            rl0 += __shfl_xor_sync(0xffffffffu, rl0, 2);
+            rl1 += __shfl_xor_sync(0xffffffffu, rl1, 1);
+            rl1 += __shfl_xor_sync(0xffffffffu, rl1, 2);
+            l0 = l0 * a0_scale + rl0;
+            l1 = l1 * a1_scale + rl1;
+            m0 = m0_new;
+            m1 = m1_new;
+
+            #pragma unroll
+            for (int pk = 0; pk < 2; ++pk) {
+                const int vr0 = pk * 16 + t4 * 2;
+                const int vr1 = vr0 + 8;
+                #pragma unroll
+                for (int nc = 0; nc < 16; ++nc) {
+                    const int vc = nc * 8 + g;
+                    __nv_bfloat162 bv0 = __halves2bfloat162(s_V[vr0][vc], s_V[vr0 + 1][vc]);
+                    __nv_bfloat162 bv1 = __halves2bfloat162(s_V[vr1][vc], s_V[vr1 + 1][vc]);
+                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(&bv0);
+                    uint32_t b1 = *reinterpret_cast<const uint32_t*>(&bv1);
+                    glimmer_mma_m16n8k16_bf16(
+                        o_acc[nc][0], o_acc[nc][1], o_acc[nc][2], o_acc[nc][3],
+                        p_frag[pk][0], p_frag[pk][1], p_frag[pk][2], p_frag[pk][3],
+                        b0, b1,
+                        o_acc[nc][0], o_acc[nc][1], o_acc[nc][2], o_acc[nc][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (b >= B) return;
+    if constexpr (!kSplitKv) {
+        const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+        const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+        const int64_t r0_off = (static_cast<int64_t>(b) * n_q_heads + (hkv * 16 + g))     * 128;
+        const int64_t r1_off = (static_cast<int64_t>(b) * n_q_heads + (hkv * 16 + g + 8)) * 128;
+        #pragma unroll
+        for (int nc = 0; nc < 16; ++nc) {
+            int c = nc * 8 + t4 * 2;
+            Out[r0_off + c]     = (o_acc[nc][0] * inv0) / (1.0f + __expf(-G[r0_off + c]));
+            Out[r0_off + c + 1] = (o_acc[nc][1] * inv0) / (1.0f + __expf(-G[r0_off + c + 1]));
+            Out[r1_off + c]     = (o_acc[nc][2] * inv1) / (1.0f + __expf(-G[r1_off + c]));
+            Out[r1_off + c + 1] = (o_acc[nc][3] * inv1) / (1.0f + __expf(-G[r1_off + c + 1]));
+        }
+    } else {
+        const int64_t s_base = (static_cast<int64_t>(split_id) * B + b) * n_q_heads;
+        if (t4 == 0) {
+            PartM[s_base + hkv * 16 + g]     = m0;
+            PartL[s_base + hkv * 16 + g]     = l0;
+            PartM[s_base + hkv * 16 + g + 8] = m1;
+            PartL[s_base + hkv * 16 + g + 8] = l1;
+        }
+        const int64_t r0_off = (s_base + hkv * 16 + g)     * 128;
+        const int64_t r1_off = (s_base + hkv * 16 + g + 8) * 128;
+        #pragma unroll
+        for (int nc = 0; nc < 16; ++nc) {
+            int c = nc * 8 + t4 * 2;
+            PartO[r0_off + c]     = o_acc[nc][0];
+            PartO[r0_off + c + 1] = o_acc[nc][1];
+            PartO[r1_off + c]     = o_acc[nc][2];
+            PartO[r1_off + c + 1] = o_acc[nc][3];
+        }
+    }
+}
+
+// Multi-slot batched TC FlashAttention: 1 warp/CTA = 1 token b x 16 Q heads sharing Bc=16 KV tokens (8.7 KiB smem)
+template<bool kIsNvfp4, bool kSplitKv>
+__global__ void glimmer_tc_batched_flash_attn_kernel(
+    const float*                __restrict__ Q,
+    const float*                __restrict__ G,
+    const __nv_bfloat16* const* __restrict__ K_bf16_ptrs,
+    const __nv_bfloat16* const* __restrict__ V_bf16_ptrs,
+    const uint8_t* const*       __restrict__ K_fp4_ptrs,
+    const uint8_t* const*       __restrict__ V_fp4_ptrs,
+    const uint8_t* const*       __restrict__ Ks_fp4_ptrs,
+    const uint8_t* const*       __restrict__ Vs_fp4_ptrs,
+    const int*                  __restrict__ d_positions,
+    float*                      __restrict__ Out,
+    float*                      __restrict__ PartO,
+    float*                      __restrict__ PartM,
+    float*                      __restrict__ PartL,
+    int B, int n_q_heads, int n_kv_heads, int kv_cap,
+    bool is_sliding, int sliding_window, float attn_scale, int num_splits)
+{
+    constexpr int kBc = 16;
+    const int hkv = blockIdx.x;
+    const int b = blockIdx.y;
+    const int split_id = kSplitKv ? blockIdx.z : 0;
+    if (hkv >= n_kv_heads || b >= B) return;
+
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+    const int d0 = lane * 4;
+
+    const int my_pos = d_positions[b];
+    const int my_t_start = is_sliding ? max(0, my_pos + 1 - sliding_window) : 0;
+    const int my_t_end   = my_pos + 1;
+
+    int range_start = my_t_start;
+    int range_end   = my_t_end;
+    if constexpr (kSplitKv) {
+        const int total_t = my_t_end - my_t_start;
+        const int per_split = ((total_t + num_splits - 1) / num_splits + kBc - 1) & ~(kBc - 1);
+        range_start = my_t_start + split_id * per_split;
+        range_end   = min(my_t_end, range_start + per_split);
+    }
+
+    uint32_t q_frag[8][4];
+    const float* q_r0 = Q + (static_cast<int64_t>(b) * n_q_heads + (hkv * 16 + g))     * 128;
+    const float* q_r1 = Q + (static_cast<int64_t>(b) * n_q_heads + (hkv * 16 + g + 8)) * 128;
+    #pragma unroll
+    for (int kc = 0; kc < 8; ++kc) {
+        int c0 = kc * 16 + t4 * 2;
+        int c1 = c0 + 8;
+        q_frag[kc][0] = glimmer_pack_bf16x2(q_r0[c0] * attn_scale, q_r0[c0 + 1] * attn_scale);
+        q_frag[kc][1] = glimmer_pack_bf16x2(q_r1[c0] * attn_scale, q_r1[c0 + 1] * attn_scale);
+        q_frag[kc][2] = glimmer_pack_bf16x2(q_r0[c1] * attn_scale, q_r0[c1 + 1] * attn_scale);
+        q_frag[kc][3] = glimmer_pack_bf16x2(q_r1[c1] * attn_scale, q_r1[c1 + 1] * attn_scale);
+    }
+
+    float o_acc[16][4];
+    #pragma unroll
+    for (int nc = 0; nc < 16; ++nc) o_acc[nc][0] = o_acc[nc][1] = o_acc[nc][2] = o_acc[nc][3] = 0.0f;
+
+    float m0 = -1e30f, m1 = -1e30f;
+    float l0 = 0.0f,   l1 = 0.0f;
+
+    __shared__ __nv_bfloat16 s_K[kBc][136];
+    __shared__ __nv_bfloat16 s_V[kBc][136];
+
+    const __nv_bfloat16* K_bf16 = (!kIsNvfp4) ? K_bf16_ptrs[b] : nullptr;
+    const __nv_bfloat16* V_bf16 = (!kIsNvfp4) ? V_bf16_ptrs[b] : nullptr;
+    const uint8_t* K_fp4  = kIsNvfp4 ? K_fp4_ptrs[b]  : nullptr;
+    const uint8_t* V_fp4  = kIsNvfp4 ? V_fp4_ptrs[b]  : nullptr;
+    const uint8_t* Ks_fp4 = kIsNvfp4 ? Ks_fp4_ptrs[b] : nullptr;
+    const uint8_t* Vs_fp4 = kIsNvfp4 ? Vs_fp4_ptrs[b] : nullptr;
+
+    for (int t0 = range_start; t0 < range_end; t0 += kBc) {
+        const int tile_cnt = min(kBc, range_end - t0);
+        #pragma unroll
+        for (int tk = 0; tk < kBc; ++tk) {
+            if (tk < tile_cnt) {
+                const int t = t0 + tk;
+                if constexpr (!kIsNvfp4) {
+                    const int slot = is_sliding ? (t % kv_cap) : t;
+                    const int64_t off = (static_cast<int64_t>(slot) * n_kv_heads + hkv) * 128 + d0;
+                    *reinterpret_cast<uint2*>(&s_K[tk][d0]) = *reinterpret_cast<const uint2*>(K_bf16 + off);
+                    *reinterpret_cast<uint2*>(&s_V[tk][d0]) = *reinterpret_cast<const uint2*>(V_bf16 + off);
+                } else {
+                    const int64_t hb = static_cast<int64_t>(t) * n_kv_heads + hkv;
+                    const int grp = lane >> 2;
+                    const uchar2 k2 = *reinterpret_cast<const uchar2*>(K_fp4 + hb * 64 + (lane << 1));
+                    const float ks = gemma4::fp8_e4m3_to_f32(Ks_fp4[hb * 8 + grp]);
+                    s_K[tk][d0 + 0] = __float2bfloat16(gemma4::e2m1_nibble_to_f32(k2.x & 0xfu) * ks);
+                    s_K[tk][d0 + 1] = __float2bfloat16(gemma4::e2m1_nibble_to_f32(k2.x >> 4)   * ks);
+                    s_K[tk][d0 + 2] = __float2bfloat16(gemma4::e2m1_nibble_to_f32(k2.y & 0xfu) * ks);
+                    s_K[tk][d0 + 3] = __float2bfloat16(gemma4::e2m1_nibble_to_f32(k2.y >> 4)   * ks);
+
+                    const uchar2 v2 = *reinterpret_cast<const uchar2*>(V_fp4 + hb * 64 + (lane << 1));
+                    const float vs = gemma4::fp8_e4m3_to_f32(Vs_fp4[hb * 8 + grp]);
+                    s_V[tk][d0 + 0] = __float2bfloat16(gemma4::e2m1_nibble_to_f32(v2.x & 0xfu) * vs);
+                    s_V[tk][d0 + 1] = __float2bfloat16(gemma4::e2m1_nibble_to_f32(v2.x >> 4)   * vs);
+                    s_V[tk][d0 + 2] = __float2bfloat16(gemma4::e2m1_nibble_to_f32(v2.y & 0xfu) * vs);
+                    s_V[tk][d0 + 3] = __float2bfloat16(gemma4::e2m1_nibble_to_f32(v2.y >> 4)   * vs);
+                }
+            } else {
+                *reinterpret_cast<uint2*>(&s_K[tk][d0]) = make_uint2(0u, 0u);
+                *reinterpret_cast<uint2*>(&s_V[tk][d0]) = make_uint2(0u, 0u);
+            }
+        }
+        __syncwarp();
+
+        float s_tile[2][4];
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            s_tile[nt][0] = s_tile[nt][1] = s_tile[nt][2] = s_tile[nt][3] = 0.0f;
+            const int k_row = nt * 8 + g;
+            #pragma unroll
+            for (int kc = 0; kc < 8; ++kc) {
+                const int c0 = kc * 16 + t4 * 2;
+                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_K[k_row][c0]);
+                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_K[k_row][c0 + 8]);
+                glimmer_mma_m16n8k16_bf16(
+                    s_tile[nt][0], s_tile[nt][1], s_tile[nt][2], s_tile[nt][3],
+                    q_frag[kc][0], q_frag[kc][1], q_frag[kc][2], q_frag[kc][3],
+                    b0, b1,
+                    s_tile[nt][0], s_tile[nt][1], s_tile[nt][2], s_tile[nt][3]);
+            }
+        }
+
+        float rm0 = -1e30f, rm1 = -1e30f;
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const bool v0 = (nt * 8 + t4 * 2 < tile_cnt);
+            const bool v1 = (nt * 8 + t4 * 2 + 1 < tile_cnt);
+            if (!v0) { s_tile[nt][0] = -1e30f; s_tile[nt][2] = -1e30f; }
+            if (!v1) { s_tile[nt][1] = -1e30f; s_tile[nt][3] = -1e30f; }
+            rm0 = fmaxf(rm0, fmaxf(s_tile[nt][0], s_tile[nt][1]));
+            rm1 = fmaxf(rm1, fmaxf(s_tile[nt][2], s_tile[nt][3]));
+        }
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+
+        const float m0_new = fmaxf(m0, rm0);
+        const float m1_new = fmaxf(m1, rm1);
+        const float a0_scale = (l0 > 0.0f) ? __expf(m0 - m0_new) : 0.0f;
+        const float a1_scale = (l1 > 0.0f) ? __expf(m1 - m1_new) : 0.0f;
+
+        #pragma unroll
+        for (int nc = 0; nc < 16; ++nc) {
+            o_acc[nc][0] *= a0_scale;
+            o_acc[nc][1] *= a0_scale;
+            o_acc[nc][2] *= a1_scale;
+            o_acc[nc][3] *= a1_scale;
+        }
+
+        float p00 = (s_tile[0][0] > -1e29f) ? __expf(s_tile[0][0] - m0_new) : 0.0f;
+        float p01 = (s_tile[0][1] > -1e29f) ? __expf(s_tile[0][1] - m0_new) : 0.0f;
+        float p10 = (s_tile[0][2] > -1e29f) ? __expf(s_tile[0][2] - m1_new) : 0.0f;
+        float p11 = (s_tile[0][3] > -1e29f) ? __expf(s_tile[0][3] - m1_new) : 0.0f;
+        float q00 = (s_tile[1][0] > -1e29f) ? __expf(s_tile[1][0] - m0_new) : 0.0f;
+        float q01 = (s_tile[1][1] > -1e29f) ? __expf(s_tile[1][1] - m0_new) : 0.0f;
+        float q10 = (s_tile[1][2] > -1e29f) ? __expf(s_tile[1][2] - m1_new) : 0.0f;
+        float q11 = (s_tile[1][3] > -1e29f) ? __expf(s_tile[1][3] - m1_new) : 0.0f;
+        float rl0 = p00 + p01 + q00 + q01;
+        float rl1 = p10 + p11 + q10 + q11;
+        rl0 += __shfl_xor_sync(0xffffffffu, rl0, 1);
+        rl0 += __shfl_xor_sync(0xffffffffu, rl0, 2);
+        rl1 += __shfl_xor_sync(0xffffffffu, rl1, 1);
+        rl1 += __shfl_xor_sync(0xffffffffu, rl1, 2);
+        l0 = l0 * a0_scale + rl0;
+        l1 = l1 * a1_scale + rl1;
+        m0 = m0_new;
+        m1 = m1_new;
+
+        uint32_t pa0 = glimmer_pack_bf16x2(p00, p01);
+        uint32_t pa1 = glimmer_pack_bf16x2(p10, p11);
+        uint32_t pa2 = glimmer_pack_bf16x2(q00, q01);
+        uint32_t pa3 = glimmer_pack_bf16x2(q10, q11);
+
+        const int vr0 = t4 * 2;
+        const int vr1 = vr0 + 8;
+        #pragma unroll
+        for (int nc = 0; nc < 16; ++nc) {
+            const int vc = nc * 8 + g;
+            __nv_bfloat162 bv0 = __halves2bfloat162(s_V[vr0][vc], s_V[vr0 + 1][vc]);
+            __nv_bfloat162 bv1 = __halves2bfloat162(s_V[vr1][vc], s_V[vr1 + 1][vc]);
+            uint32_t b0 = *reinterpret_cast<const uint32_t*>(&bv0);
+            uint32_t b1 = *reinterpret_cast<const uint32_t*>(&bv1);
+            glimmer_mma_m16n8k16_bf16(
+                o_acc[nc][0], o_acc[nc][1], o_acc[nc][2], o_acc[nc][3],
+                pa0, pa1, pa2, pa3,
+                b0, b1,
+                o_acc[nc][0], o_acc[nc][1], o_acc[nc][2], o_acc[nc][3]);
+        }
+        __syncwarp();
+    }
+
+    if constexpr (!kSplitKv) {
+        const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+        const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+        const int64_t r0_off = (static_cast<int64_t>(b) * n_q_heads + (hkv * 16 + g))     * 128;
+        const int64_t r1_off = (static_cast<int64_t>(b) * n_q_heads + (hkv * 16 + g + 8)) * 128;
+        #pragma unroll
+        for (int nc = 0; nc < 16; ++nc) {
+            int c = nc * 8 + t4 * 2;
+            Out[r0_off + c]     = (o_acc[nc][0] * inv0) / (1.0f + __expf(-G[r0_off + c]));
+            Out[r0_off + c + 1] = (o_acc[nc][1] * inv0) / (1.0f + __expf(-G[r0_off + c + 1]));
+            Out[r1_off + c]     = (o_acc[nc][2] * inv1) / (1.0f + __expf(-G[r1_off + c]));
+            Out[r1_off + c + 1] = (o_acc[nc][3] * inv1) / (1.0f + __expf(-G[r1_off + c + 1]));
+        }
+    } else {
+        const int64_t s_base = (static_cast<int64_t>(split_id) * B + b) * n_q_heads;
+        if (t4 == 0) {
+            PartM[s_base + hkv * 16 + g]     = m0;
+            PartL[s_base + hkv * 16 + g]     = l0;
+            PartM[s_base + hkv * 16 + g + 8] = m1;
+            PartL[s_base + hkv * 16 + g + 8] = l1;
+        }
+        const int64_t r0_off = (s_base + hkv * 16 + g)     * 128;
+        const int64_t r1_off = (s_base + hkv * 16 + g + 8) * 128;
+        #pragma unroll
+        for (int nc = 0; nc < 16; ++nc) {
+            int c = nc * 8 + t4 * 2;
+            PartO[r0_off + c]     = o_acc[nc][0];
+            PartO[r0_off + c + 1] = o_acc[nc][1];
+            PartO[r1_off + c]     = o_acc[nc][2];
+            PartO[r1_off + c + 1] = o_acc[nc][3];
+        }
+    }
+}
+
+__global__ void glimmer_tc_splitkv_reduce_kernel(
+    const float* __restrict__ PartO,
+    const float* __restrict__ PartM,
+    const float* __restrict__ PartL,
+    const float* __restrict__ G,
+    float*       __restrict__ Out,
+    int B, int n_q_heads, int num_splits)
+{
+    int hq = blockIdx.x;
+    int b  = blockIdx.y;
+    int d  = threadIdx.x;
+    if (b >= B || hq >= n_q_heads) return;
+
+    float m_max = -1e30f;
+    for (int s = 0; s < num_splits; ++s) {
+        float m = PartM[(static_cast<int64_t>(s) * B + b) * n_q_heads + hq];
+        if (m > m_max) m_max = m;
+    }
+    float l_sum = 0.0f;
+    float o_val = 0.0f;
+    for (int s = 0; s < num_splits; ++s) {
+        int64_t idx = (static_cast<int64_t>(s) * B + b) * n_q_heads + hq;
+        float l = PartL[idx];
+        if (l > 0.0f) {
+            float w = __expf(PartM[idx] - m_max);
+            l_sum += l * w;
+            o_val += PartO[idx * 128 + d] * w;
+        }
+    }
+    int64_t o_idx = (static_cast<int64_t>(b) * n_q_heads + hq) * 128 + d;
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    Out[o_idx] = (o_val * inv_l) / (1.0f + __expf(-G[o_idx]));
+}
+
+inline void launch_glimmer_tc_attention_bf16(
+    const float* Q, const float* G,
+    const __nv_bfloat16* K_cache, const __nv_bfloat16* V_cache,
+    float* Out, float* PartO, float* PartM, float* PartL,
+    int B, int n_q_heads, int n_kv_heads, int kv_cap,
+    int pos_start, bool is_sliding, int sliding_window, float attn_scale,
+    cudaStream_t stream, const int* d_pos_start = nullptr)
+{
+    if (B <= 32 && PartO != nullptr) {
+        int splits = (B <= 4) ? 16 : 8;
+        dim3 grid(n_kv_heads, (B + 3) / 4, splits);
+        glimmer_tc_flash_attn_kernel<false, true><<<grid, 128, 0, stream>>>(
+            Q, G, K_cache, V_cache, nullptr, nullptr, nullptr, nullptr,
+            Out, PartO, PartM, PartL, B, n_q_heads, n_kv_heads, kv_cap,
+            pos_start, is_sliding, sliding_window, attn_scale, d_pos_start, splits);
+        glimmer_tc_splitkv_reduce_kernel<<<dim3(n_q_heads, B), 128, 0, stream>>>(
+            PartO, PartM, PartL, G, Out, B, n_q_heads, splits);
+    } else {
+        dim3 grid(n_kv_heads, (B + 3) / 4);
+        glimmer_tc_flash_attn_kernel<false, false><<<grid, 128, 0, stream>>>(
+            Q, G, K_cache, V_cache, nullptr, nullptr, nullptr, nullptr,
+            Out, nullptr, nullptr, nullptr, B, n_q_heads, n_kv_heads, kv_cap,
+            pos_start, is_sliding, sliding_window, attn_scale, d_pos_start, 1);
+    }
+}
+
+inline void launch_glimmer_tc_attention_nvfp4(
+    const float* Q, const float* G,
+    const uint8_t* K_cache, const uint8_t* V_cache,
+    const uint8_t* K_scale, const uint8_t* V_scale,
+    float* Out, float* PartO, float* PartM, float* PartL,
+    int B, int n_q_heads, int n_kv_heads, int pos_start, float attn_scale,
+    cudaStream_t stream, const int* d_pos_start = nullptr)
+{
+    if (B <= 32 && PartO != nullptr) {
+        int splits = 16;
+        dim3 grid(n_kv_heads, (B + 3) / 4, splits);
+        glimmer_tc_flash_attn_kernel<true, true><<<grid, 128, 0, stream>>>(
+            Q, G, nullptr, nullptr, K_cache, V_cache, K_scale, V_scale,
+            Out, PartO, PartM, PartL, B, n_q_heads, n_kv_heads, 0,
+            pos_start, false, 0, attn_scale, d_pos_start, splits);
+        glimmer_tc_splitkv_reduce_kernel<<<dim3(n_q_heads, B), 128, 0, stream>>>(
+            PartO, PartM, PartL, G, Out, B, n_q_heads, splits);
+    } else {
+        dim3 grid(n_kv_heads, (B + 3) / 4);
+        glimmer_tc_flash_attn_kernel<true, false><<<grid, 128, 0, stream>>>(
+            Q, G, nullptr, nullptr, K_cache, V_cache, K_scale, V_scale,
+            Out, nullptr, nullptr, nullptr, B, n_q_heads, n_kv_heads, 0,
+            pos_start, false, 0, attn_scale, d_pos_start, 1);
+    }
+}
+
+inline void launch_glimmer_tc_batched_attention_bf16(
+    const float* Q, const float* G,
+    const __nv_bfloat16* const* K_ptrs, const __nv_bfloat16* const* V_ptrs,
+    const int* d_positions,
+    float* Out, float* PartO, float* PartM, float* PartL,
+    int B, int n_q_heads, int n_kv_heads, int kv_cap,
+    bool is_sliding, int sliding_window, float attn_scale, cudaStream_t stream)
+{
+    if (B <= 64 && PartO != nullptr) {
+        int splits = (B <= 16) ? 8 : 4;
+        dim3 grid(n_kv_heads, B, splits);
+        glimmer_tc_batched_flash_attn_kernel<false, true><<<grid, 32, 0, stream>>>(
+            Q, G, K_ptrs, V_ptrs, nullptr, nullptr, nullptr, nullptr,
+            d_positions, Out, PartO, PartM, PartL, B, n_q_heads, n_kv_heads, kv_cap,
+            is_sliding, sliding_window, attn_scale, splits);
+        glimmer_tc_splitkv_reduce_kernel<<<dim3(n_q_heads, B), 128, 0, stream>>>(
+            PartO, PartM, PartL, G, Out, B, n_q_heads, splits);
+    } else {
+        dim3 grid(n_kv_heads, B);
+        glimmer_tc_batched_flash_attn_kernel<false, false><<<grid, 32, 0, stream>>>(
+            Q, G, K_ptrs, V_ptrs, nullptr, nullptr, nullptr, nullptr,
+            d_positions, Out, nullptr, nullptr, nullptr, B, n_q_heads, n_kv_heads, kv_cap,
+            is_sliding, sliding_window, attn_scale, 1);
+    }
+}
+
+inline void launch_glimmer_tc_batched_attention_nvfp4(
+    const float* Q, const float* G,
+    const uint8_t* const* K_ptrs, const uint8_t* const* V_ptrs,
+    const uint8_t* const* Ks_ptrs, const uint8_t* const* Vs_ptrs,
+    const int* d_positions,
+    float* Out, float* PartO, float* PartM, float* PartL,
+    int B, int n_q_heads, int n_kv_heads, float attn_scale, cudaStream_t stream)
+{
+    if (B <= 64 && PartO != nullptr) {
+        int splits = (B <= 32) ? 16 : 8;
+        dim3 grid(n_kv_heads, B, splits);
+        glimmer_tc_batched_flash_attn_kernel<true, true><<<grid, 32, 0, stream>>>(
+            Q, G, nullptr, nullptr, K_ptrs, V_ptrs, Ks_ptrs, Vs_ptrs,
+            d_positions, Out, PartO, PartM, PartL, B, n_q_heads, n_kv_heads, 0,
+            false, 0, attn_scale, splits);
+        glimmer_tc_splitkv_reduce_kernel<<<dim3(n_q_heads, B), 128, 0, stream>>>(
+            PartO, PartM, PartL, G, Out, B, n_q_heads, splits);
+    } else {
+        dim3 grid(n_kv_heads, B);
+        glimmer_tc_batched_flash_attn_kernel<true, false><<<grid, 32, 0, stream>>>(
+            Q, G, nullptr, nullptr, K_ptrs, V_ptrs, Ks_ptrs, Vs_ptrs,
+            d_positions, Out, nullptr, nullptr, nullptr, B, n_q_heads, n_kv_heads, 0,
+            false, 0, attn_scale, 1);
+    }
 }
 
 } // namespace glimmer

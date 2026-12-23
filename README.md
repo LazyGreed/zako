@@ -4,13 +4,13 @@
 
 > **Native C++/CUDA inference engine and distributed Rust serving stack for Qwen 4 and Gemma 4.**
 
-[![Version](https://img.shields.io/badge/version-0.2.13-17191B?style=flat-square)](https://github.com/LazyGreed/zako/releases) [![CUDA](https://img.shields.io/badge/CUDA-sm__86%20%7C%20sm__120a%20%7C%20sm__121a-485BFF?style=flat-square)](docs/01-architecture.md) [![License](https://img.shields.io/badge/license-GPL--3.0-656A67?style=flat-square)](LICENSE)
+[![Version](https://img.shields.io/badge/version-0.2.14-17191B?style=flat-square)](https://github.com/LazyGreed/zako/releases) [![CUDA](https://img.shields.io/badge/CUDA-sm__86%20%7C%20sm__120a%20%7C%20sm__121a-485BFF?style=flat-square)](docs/01-architecture.md) [![License](https://img.shields.io/badge/license-GPL--3.0-656A67?style=flat-square)](LICENSE)
 
 [Website](https://github.com/LazyGreed/zako) · [Documentation](https://github.com/LazyGreed/zako/docs) · [Benchmarks](docs/04-benchmarks.md) · [API Reference](docs/08-api-reference.md)
 
 ## Highlights
 
-- **Native C++/CUDA backends** (`zako-core`, `zako-lamq14`, `zako-gemma4`, `zako-glimmer`) with zero PyTorch or Python runtime overhead on the hot path, stream-explicit reset hygiene, and `zako-glimmer` dynamic grow-on-demand KV (`--kv-budget-gib`), DFlash2 prefix priming, and premature-EOS guards.
+- **Native C++/CUDA backends** (`zako-core`, `zako-lamq14`, `zako-gemma4`, `zako-glimmer`) with zero PyTorch or Python runtime overhead on the hot path, stream-explicit reset hygiene, and `zako-glimmer` dynamic grow-on-demand KV (`--kv-budget-gib`), Tensor Core FlashAttention + Split-KV FlashDecoding (16:1 GQA BF16 SWA & NVFP4 Global), DFlash2 ring-window prefill skipping, and premature-EOS guards.
 - **Paged INT8/FP8/INT4 KV cache + GD-Size radix prefix cache** — up to `19.26×` Turn-2 prefill speedup and `128K` context @ `B=32` (`32/32 PASS`) on unified-memory Blackwell.
 - **Hybrid VRAM/RAM expert streaming (`zako-lamq14`)** — runs 35B MoE (`qwen4-35b-a3b`) inside `<= 10 GiB` VRAM on consumer GPUs (RTX 5070 Ti / RTX 3050 6 GB) with `0` cross-slot stutters.
 - **DFlash2 + adaptive speculative decoding** with sync-free pinned host staging and CUDA Graph batch decode caches (`B <= 16`–`32`).
