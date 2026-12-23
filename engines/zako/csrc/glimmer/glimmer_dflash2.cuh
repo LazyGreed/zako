@@ -505,6 +505,272 @@ inline void launch_dflash2_block_attention_batch(
         S, block_size, n_q_heads, n_kv_heads, head_dim, ring_cap, attn_scale);
 }
 
+
+// Tensor Core FlashAttention for DFlash-2 (block_size=16, head_dim=128, GQA-4)
+// Grid: (n_kv_heads=8, S, num_splits), Block: 128 threads (4 warps = 4 Q heads per KV head).
+// Each warp owns all 16 block tokens for its Q head (exact M=16 BF16 MMA tile),
+// sharing one cooperative load of K[16, 128] & V[16, 128] in shared memory (64x less HBM traffic).
+template <bool kSplitKv>
+__global__ void dflash2_tc_block_attention_kernel(
+    const float*                 __restrict__ Q_blk,
+    const float*                 __restrict__ K_blk,
+    const float*                 __restrict__ V_blk,
+    const __nv_bfloat16* const*  __restrict__ K_caches,
+    const __nv_bfloat16* const*  __restrict__ V_caches,
+    const int*                   __restrict__ d_ctx_starts,
+    const int*                   __restrict__ d_ctx_ends,
+    float*                       __restrict__ Out,
+    float*                       __restrict__ PartO,
+    float*                       __restrict__ PartM,
+    float*                       __restrict__ PartL,
+    int S, int n_q_heads, int n_kv_heads, int ring_cap, float attn_scale, int num_splits)
+{
+    const int hkv = blockIdx.x;
+    const int s   = blockIdx.y;
+    const int split_id = blockIdx.z;
+    if (s >= S || hkv >= n_kv_heads) return;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int g       = lane >> 2;
+    const int t4      = lane & 3;
+    const int hq      = hkv * 4 + warp_id;
+
+    const __nv_bfloat16* K_cache = K_caches[s];
+    const __nv_bfloat16* V_cache = V_caches[s];
+    const int ctx_start = d_ctx_starts[s];
+    const int ctx_end   = d_ctx_ends[s];
+    const int n_ctx     = max(0, ctx_end - ctx_start);
+    const int total_kv  = n_ctx + 16;
+    const int blk_base  = s * 16;
+
+    const int num_tiles = (total_kv + 15) >> 4;
+    const int tiles_per_split = (num_tiles + num_splits - 1) / num_splits;
+    const int tile_start = split_id * tiles_per_split;
+    const int tile_end   = min(num_tiles, tile_start + tiles_per_split);
+
+    uint32_t q_frag[8][4];
+    const int64_t r0_b = blk_base + g;
+    const int64_t r1_b = blk_base + g + 8;
+    const float* q0_ptr = Q_blk + (r0_b * n_q_heads + hq) * 128;
+    const float* q1_ptr = Q_blk + (r1_b * n_q_heads + hq) * 128;
+    #pragma unroll
+    for (int kc = 0; kc < 8; ++kc) {
+        int c0 = kc * 16 + t4 * 2;
+        q_frag[kc][0] = glimmer_pack_bf16x2(q0_ptr[c0] * attn_scale,     q0_ptr[c0 + 1] * attn_scale);
+        q_frag[kc][1] = glimmer_pack_bf16x2(q1_ptr[c0] * attn_scale,     q1_ptr[c0 + 1] * attn_scale);
+        q_frag[kc][2] = glimmer_pack_bf16x2(q0_ptr[c0 + 8] * attn_scale, q0_ptr[c0 + 9] * attn_scale);
+        q_frag[kc][3] = glimmer_pack_bf16x2(q1_ptr[c0 + 8] * attn_scale, q1_ptr[c0 + 9] * attn_scale);
+    }
+
+    float o_acc[16][4];
+    #pragma unroll
+    for (int nc = 0; nc < 16; ++nc) o_acc[nc][0] = o_acc[nc][1] = o_acc[nc][2] = o_acc[nc][3] = 0.0f;
+    float m0 = -1e30f, m1 = -1e30f;
+    float l0 = 0.0f,   l1 = 0.0f;
+
+    __shared__ __nv_bfloat16 s_K[16][136];
+    __shared__ __nv_bfloat16 s_V[16][136];
+
+    for (int tile = tile_start; tile < tile_end; ++tile) {
+        const int kv_base = tile << 4;
+        const int tile_cnt = min(16, total_kv - kv_base);
+
+        const int r = threadIdx.x >> 3;
+        const int c = (threadIdx.x & 7) << 4;
+        if (r < tile_cnt) {
+            const int idx = kv_base + r;
+            if (idx < n_ctx) {
+                const int slot = (ctx_start + idx) % ring_cap;
+                const int64_t off = (static_cast<int64_t>(slot) * n_kv_heads + hkv) * 128 + c;
+                *reinterpret_cast<uint4*>(&s_K[r][c])     = *reinterpret_cast<const uint4*>(K_cache + off);
+                *reinterpret_cast<uint4*>(&s_K[r][c + 8]) = *reinterpret_cast<const uint4*>(K_cache + off + 8);
+                *reinterpret_cast<uint4*>(&s_V[r][c])     = *reinterpret_cast<const uint4*>(V_cache + off);
+                *reinterpret_cast<uint4*>(&s_V[r][c + 8]) = *reinterpret_cast<const uint4*>(V_cache + off + 8);
+            } else {
+                const int kb = blk_base + (idx - n_ctx);
+                const int64_t off = (static_cast<int64_t>(kb) * n_kv_heads + hkv) * 128 + c;
+                #pragma unroll
+                for (int j = 0; j < 16; j += 2) {
+                    *reinterpret_cast<__nv_bfloat162*>(&s_K[r][c + j]) = __floats2bfloat162_rn(K_blk[off + j], K_blk[off + j + 1]);
+                    *reinterpret_cast<__nv_bfloat162*>(&s_V[r][c + j]) = __floats2bfloat162_rn(V_blk[off + j], V_blk[off + j + 1]);
+                }
+            }
+        }
+        __syncthreads();
+
+        float s_tile[2][4];
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            s_tile[nt][0] = s_tile[nt][1] = s_tile[nt][2] = s_tile[nt][3] = 0.0f;
+            const int k_row = nt * 8 + g;
+            #pragma unroll
+            for (int kc = 0; kc < 8; ++kc) {
+                const int c0 = kc * 16 + t4 * 2;
+                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_K[k_row][c0]);
+                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_K[k_row][c0 + 8]);
+                glimmer_mma_m16n8k16_bf16(
+                    s_tile[nt][0], s_tile[nt][1], s_tile[nt][2], s_tile[nt][3],
+                    q_frag[kc][0], q_frag[kc][1], q_frag[kc][2], q_frag[kc][3],
+                    b0, b1,
+                    s_tile[nt][0], s_tile[nt][1], s_tile[nt][2], s_tile[nt][3]);
+            }
+        }
+
+        float rm0 = -1e30f, rm1 = -1e30f;
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const bool v0 = (nt * 8 + t4 * 2 < tile_cnt);
+            const bool v1 = (nt * 8 + t4 * 2 + 1 < tile_cnt);
+            if (!v0) { s_tile[nt][0] = -1e30f; s_tile[nt][2] = -1e30f; }
+            if (!v1) { s_tile[nt][1] = -1e30f; s_tile[nt][3] = -1e30f; }
+            rm0 = fmaxf(rm0, fmaxf(s_tile[nt][0], s_tile[nt][1]));
+            rm1 = fmaxf(rm1, fmaxf(s_tile[nt][2], s_tile[nt][3]));
+        }
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+
+        const float m0_new = fmaxf(m0, rm0);
+        const float m1_new = fmaxf(m1, rm1);
+        const float a0_sc = (l0 > 0.0f) ? __expf(m0 - m0_new) : 0.0f;
+        const float a1_sc = (l1 > 0.0f) ? __expf(m1 - m1_new) : 0.0f;
+
+        #pragma unroll
+        for (int nc = 0; nc < 16; ++nc) {
+            o_acc[nc][0] *= a0_sc; o_acc[nc][1] *= a0_sc;
+            o_acc[nc][2] *= a1_sc; o_acc[nc][3] *= a1_sc;
+        }
+
+        float p00 = (s_tile[0][0] > -1e29f) ? __expf(s_tile[0][0] - m0_new) : 0.0f;
+        float p01 = (s_tile[0][1] > -1e29f) ? __expf(s_tile[0][1] - m0_new) : 0.0f;
+        float p10 = (s_tile[0][2] > -1e29f) ? __expf(s_tile[0][2] - m1_new) : 0.0f;
+        float p11 = (s_tile[0][3] > -1e29f) ? __expf(s_tile[0][3] - m1_new) : 0.0f;
+        float q00 = (s_tile[1][0] > -1e29f) ? __expf(s_tile[1][0] - m0_new) : 0.0f;
+        float q01 = (s_tile[1][1] > -1e29f) ? __expf(s_tile[1][1] - m0_new) : 0.0f;
+        float q10 = (s_tile[1][2] > -1e29f) ? __expf(s_tile[1][2] - m1_new) : 0.0f;
+        float q11 = (s_tile[1][3] > -1e29f) ? __expf(s_tile[1][3] - m1_new) : 0.0f;
+        float rl0 = p00 + p01 + q00 + q01;
+        float rl1 = p10 + p11 + q10 + q11;
+        rl0 += __shfl_xor_sync(0xffffffffu, rl0, 1);
+        rl0 += __shfl_xor_sync(0xffffffffu, rl0, 2);
+        rl1 += __shfl_xor_sync(0xffffffffu, rl1, 1);
+        rl1 += __shfl_xor_sync(0xffffffffu, rl1, 2);
+        l0 = l0 * a0_sc + rl0;
+        l1 = l1 * a1_sc + rl1;
+        m0 = m0_new;
+        m1 = m1_new;
+
+        uint32_t pa0 = glimmer_pack_bf16x2(p00, p01);
+        uint32_t pa1 = glimmer_pack_bf16x2(p10, p11);
+        uint32_t pa2 = glimmer_pack_bf16x2(q00, q01);
+        uint32_t pa3 = glimmer_pack_bf16x2(q10, q11);
+
+        const int vr0 = t4 * 2;
+        const int vr1 = vr0 + 8;
+        #pragma unroll
+        for (int nc = 0; nc < 16; ++nc) {
+            const int vc = nc * 8 + g;
+            __nv_bfloat162 bv0 = __halves2bfloat162(s_V[vr0][vc], s_V[vr0 + 1][vc]);
+            __nv_bfloat162 bv1 = __halves2bfloat162(s_V[vr1][vc], s_V[vr1 + 1][vc]);
+            uint32_t b0 = *reinterpret_cast<const uint32_t*>(&bv0);
+            uint32_t b1 = *reinterpret_cast<const uint32_t*>(&bv1);
+            glimmer_mma_m16n8k16_bf16(
+                o_acc[nc][0], o_acc[nc][1], o_acc[nc][2], o_acc[nc][3],
+                pa0, pa1, pa2, pa3,
+                b0, b1,
+                o_acc[nc][0], o_acc[nc][1], o_acc[nc][2], o_acc[nc][3]);
+        }
+        __syncthreads();
+    }
+
+    if constexpr (!kSplitKv) {
+        const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+        const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+        const int64_t r0_off = (r0_b * n_q_heads + hq) * 128;
+        const int64_t r1_off = (r1_b * n_q_heads + hq) * 128;
+        #pragma unroll
+        for (int nc = 0; nc < 16; ++nc) {
+            int c = nc * 8 + t4 * 2;
+            Out[r0_off + c]     = o_acc[nc][0] * inv0;
+            Out[r0_off + c + 1] = o_acc[nc][1] * inv0;
+            Out[r1_off + c]     = o_acc[nc][2] * inv1;
+            Out[r1_off + c + 1] = o_acc[nc][3] * inv1;
+        }
+    } else {
+        const int64_t base0 = ((static_cast<int64_t>(split_id) * S + s) * 16 + g)     * n_q_heads + hq;
+        const int64_t base1 = ((static_cast<int64_t>(split_id) * S + s) * 16 + g + 8) * n_q_heads + hq;
+        if (t4 == 0) {
+            PartM[base0] = m0; PartL[base0] = l0;
+            PartM[base1] = m1; PartL[base1] = l1;
+        }
+        const int64_t r0_off = base0 * 128;
+        const int64_t r1_off = base1 * 128;
+        #pragma unroll
+        for (int nc = 0; nc < 16; ++nc) {
+            int c = nc * 8 + t4 * 2;
+            PartO[r0_off + c]     = o_acc[nc][0];
+            PartO[r0_off + c + 1] = o_acc[nc][1];
+            PartO[r1_off + c]     = o_acc[nc][2];
+            PartO[r1_off + c + 1] = o_acc[nc][3];
+        }
+    }
+}
+
+__global__ void dflash2_tc_splitkv_reduce_kernel(
+    const float* __restrict__ PartO,
+    const float* __restrict__ PartM,
+    const float* __restrict__ PartL,
+    float*       __restrict__ Out,
+    int total_B, int n_q_heads, int num_splits)
+{
+    int hq = blockIdx.x;
+    int b  = blockIdx.y;
+    int d  = threadIdx.x;
+    if (b >= total_B || hq >= n_q_heads) return;
+    float m_max = -1e30f;
+    for (int s = 0; s < num_splits; ++s) {
+        float m = PartM[(static_cast<int64_t>(s) * total_B + b) * n_q_heads + hq];
+        if (m > m_max) m_max = m;
+    }
+    float l_sum = 0.0f, o_val = 0.0f;
+    for (int s = 0; s < num_splits; ++s) {
+        int64_t idx = (static_cast<int64_t>(s) * total_B + b) * n_q_heads + hq;
+        float l = PartL[idx];
+        if (l > 0.0f) {
+            float w = __expf(PartM[idx] - m_max);
+            l_sum += l * w;
+            o_val += PartO[idx * 128 + d] * w;
+        }
+    }
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    Out[(static_cast<int64_t>(b) * n_q_heads + hq) * 128 + d] = o_val * inv_l;
+}
+
+inline void launch_dflash2_tc_block_attention_batch(
+    const float* Q_blk, const float* K_blk, const float* V_blk,
+    const __nv_bfloat16* const* K_caches, const __nv_bfloat16* const* V_caches,
+    const int* d_ctx_starts, const int* d_ctx_ends,
+    float* Out, float* PartO, float* PartM, float* PartL,
+    int S, int n_q_heads, int n_kv_heads, int ring_cap, float attn_scale, cudaStream_t stream)
+{
+    int splits = (S <= 4) ? 8 : 4;
+    if (PartO != nullptr && S <= 8) {
+        dim3 grid(n_kv_heads, S, splits);
+        dflash2_tc_block_attention_kernel<true><<<grid, 128, 0, stream>>>(
+            Q_blk, K_blk, V_blk, K_caches, V_caches, d_ctx_starts, d_ctx_ends,
+            Out, PartO, PartM, PartL, S, n_q_heads, n_kv_heads, ring_cap, attn_scale, splits);
+        dflash2_tc_splitkv_reduce_kernel<<<dim3(n_q_heads, S * 16), 128, 0, stream>>>(
+            PartO, PartM, PartL, Out, S * 16, n_q_heads, splits);
+    } else {
+        dim3 grid(n_kv_heads, S, 1);
+        dflash2_tc_block_attention_kernel<false><<<grid, 128, 0, stream>>>(
+            Q_blk, K_blk, V_blk, K_caches, V_caches, d_ctx_starts, d_ctx_ends,
+            Out, nullptr, nullptr, nullptr, S, n_q_heads, n_kv_heads, ring_cap, attn_scale, 1);
+    }
+}
+
 // Residual add: a[i] += b[i]
 __global__ void dflash2_add_inplace_kernel(float* __restrict__ a, const float* __restrict__ b, int64_t N) {
     int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1098,6 +1364,9 @@ struct DFlash2Assistant {
     float*         d_k            = nullptr; // [16, 1024]
     float*         d_v            = nullptr; // [16, 1024]
     float*         d_attn_out     = nullptr; // [16, 4096]
+    float*         d_tc_part_o    = nullptr; // [512, kQDim] Split-KV scratch
+    float*         d_tc_part_m    = nullptr; // [512, kQHeads]
+    float*         d_tc_part_l    = nullptr; // [512, kQHeads]
     float*         d_sub_out      = nullptr; // [16, 6656]
     float*         d_sub_fin      = nullptr; // [16, 6656]
     float*         d_mlp_gate     = nullptr; // [kMaxDraftTokens, 19968]
@@ -1293,6 +1562,9 @@ struct DFlash2Assistant {
         d_k            = gpu_alloc<float>(static_cast<size_t>(kMaxDraftTokens) * kKVDim);
         d_v            = gpu_alloc<float>(static_cast<size_t>(kMaxDraftTokens) * kKVDim);
         d_attn_out     = gpu_alloc<float>(static_cast<size_t>(kMaxDraftTokens) * kQDim);
+        d_tc_part_o    = gpu_alloc<float>(static_cast<size_t>(512) * kQDim);
+        d_tc_part_m    = gpu_alloc<float>(static_cast<size_t>(512) * kQHeads);
+        d_tc_part_l    = gpu_alloc<float>(static_cast<size_t>(512) * kQHeads);
         d_sub_out      = gpu_alloc<float>(static_cast<size_t>(kMaxDraftTokens) * kD);
         d_sub_fin      = gpu_alloc<float>(static_cast<size_t>(kMaxDraftTokens) * kD);
         d_mlp_gate     = gpu_alloc<float>(static_cast<size_t>(kMaxDraftTokens) * kI);
@@ -1719,10 +1991,10 @@ struct DFlash2Assistant {
                 launch_dflash2_head_rmsnorm_rope_batch(d_q, lw.q_norm, d_pos_Fs, total_B, kBlockSize, kQHeads,  kHeadDim, 500000.0f, 1e-5f, stream);
                 launch_dflash2_head_rmsnorm_rope_batch(d_k, lw.k_norm, d_pos_Fs, total_B, kBlockSize, kKVHeads, kHeadDim, 500000.0f, 1e-5f, stream);
 
-                launch_dflash2_block_attention_batch(
+                launch_dflash2_tc_block_attention_batch(
                     d_q, d_k, d_v, d_k_cache_ptrs + l * S, d_v_cache_ptrs + l * S,
-                    d_ctx_starts, d_ctx_ends, d_attn_out,
-                    S, kBlockSize, kQHeads, kKVHeads, kHeadDim, kRingCap, attn_scale, stream);
+                    d_ctx_starts, d_ctx_ends, d_attn_out, d_tc_part_o, d_tc_part_m, d_tc_part_l,
+                    S, kQHeads, kKVHeads, kRingCap, attn_scale, stream);
 
                 draft_lin(d_attn_out, lw.o_proj, d_sub_out, total_B);
                 launch_dflash2_grouped_dynamic_conv(
