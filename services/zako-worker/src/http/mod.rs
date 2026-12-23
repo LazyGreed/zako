@@ -2139,6 +2139,7 @@ async fn handle_chat_completions(
         shm_guards.push(Box::new(a));
     }
     let t_ipc = Instant::now();
+    lease.arm_cancel_tracking();
     let (_, mut rx) = match handle
         .generate_stream_with_flags_and_guards(add_req, extra_flags, shm_guards)
         .await
@@ -3114,6 +3115,7 @@ async fn handle_completions(
         top_logprobs: 0,
     };
 
+    lease.arm_cancel_tracking();
     let (_, mut rx) = match handle.generate_stream(add_req).await {
         Ok(r) => r,
         Err(e) => {
