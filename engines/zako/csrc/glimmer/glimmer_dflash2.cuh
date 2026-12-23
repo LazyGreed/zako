@@ -844,6 +844,115 @@ inline void launch_dflash2_write_ctx_kv_batch(
         K, V, K_dst_ptrs, V_dst_ptrs, d_pos, total_C, kv_dim, ring_cap);
 }
 
+
+// Guarded gather for CUDA-graphed materialize_context_batch (zeros padded rows >= *d_count)
+__global__ void dflash2_gather_feats_guarded_kernel(
+    const float* __restrict__ src,
+    float*       __restrict__ dst,
+    const int*   __restrict__ src_rows,
+    const int*   __restrict__ d_count,
+    int m_pad, int feat_dim)
+{
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= m_pad || col >= feat_dim) return;
+    int cnt = *d_count;
+    if (row < cnt) {
+        int srow = src_rows[row];
+        dst[static_cast<int64_t>(row) * feat_dim + col] = src[static_cast<int64_t>(srow) * feat_dim + col];
+    } else {
+        dst[static_cast<int64_t>(row) * feat_dim + col] = 0.0f;
+    }
+}
+
+inline void launch_dflash2_gather_feats_guarded(
+    const float* src, float* dst, const int* src_rows, const int* d_count, int m_pad, int feat_dim, cudaStream_t stream)
+{
+    dim3 block(256);
+    dim3 grid((feat_dim + 255) / 256, m_pad);
+    dflash2_gather_feats_guarded_kernel<<<grid, block, 0, stream>>>(src, dst, src_rows, d_count, m_pad, feat_dim);
+}
+
+__global__ void dflash2_head_rmsnorm_rope_per_tok_guarded_kernel(
+    float*               __restrict__ X,
+    const __nv_bfloat16* __restrict__ w,
+    const int*           __restrict__ d_pos,
+    const int*           __restrict__ d_count,
+    int m_pad, int n_heads, int head_dim, float rope_theta, float eps)
+{
+    int h = blockIdx.x;
+    int b = blockIdx.y;
+    if (b >= m_pad || b >= *d_count || h >= n_heads) return;
+
+    int half_d = head_dim >> 1;
+    int tid = threadIdx.x;
+    if (tid >= half_d) return;
+
+    float* xh = X + (static_cast<int64_t>(b) * n_heads + h) * head_dim;
+    float x0 = xh[tid];
+    float x1 = xh[tid + half_d];
+
+    float sq = x0 * x0 + x1 * x1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+    __shared__ float s_w[2];
+    if ((tid & 31) == 0) s_w[tid >> 5] = sq;
+    __syncthreads();
+    float total_sq = s_w[0] + (half_d > 32 ? s_w[1] : 0.0f);
+    float inv = rsqrtf(total_sq / static_cast<float>(head_dim) + eps);
+
+    float n0 = x0 * inv * __bfloat162float(w[tid]);
+    float n1 = x1 * inv * __bfloat162float(w[tid + half_d]);
+
+    int pos = d_pos[b];
+    float freq = powf(rope_theta, -2.0f * static_cast<float>(tid) / static_cast<float>(head_dim));
+    float ang = static_cast<float>(pos) * freq;
+    float c, s;
+    __sincosf(ang, &s, &c);
+    xh[tid]          = n0 * c - n1 * s;
+    xh[tid + half_d] = n1 * c + n0 * s;
+}
+
+inline void launch_dflash2_head_rmsnorm_rope_per_tok_guarded(
+    float* X, const __nv_bfloat16* w, const int* d_pos, const int* d_count,
+    int m_pad, int n_heads, int head_dim, float rope_theta, float eps, cudaStream_t stream)
+{
+    dim3 grid(n_heads, m_pad);
+    dim3 block(head_dim >> 1);
+    dflash2_head_rmsnorm_rope_per_tok_guarded_kernel<<<grid, block, 0, stream>>>(
+        X, w, d_pos, d_count, m_pad, n_heads, head_dim, rope_theta, eps);
+}
+
+__global__ void dflash2_write_ctx_kv_batch_guarded_kernel(
+    const float*           __restrict__ K,
+    const float*           __restrict__ V,
+    __nv_bfloat16* const*  __restrict__ K_dst_ptrs,
+    __nv_bfloat16* const*  __restrict__ V_dst_ptrs,
+    const int*             __restrict__ d_pos,
+    const int*             __restrict__ d_count,
+    int m_pad, int kv_dim, int ring_cap)
+{
+    int b = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= m_pad || b >= *d_count || col >= kv_dim) return;
+    int ring_pos = d_pos[b] % ring_cap;
+    int64_t src_idx = static_cast<int64_t>(b) * kv_dim + col;
+    int64_t dst_idx = static_cast<int64_t>(ring_pos) * kv_dim + col;
+    K_dst_ptrs[b][dst_idx] = __float2bfloat16(K[src_idx]);
+    V_dst_ptrs[b][dst_idx] = __float2bfloat16(V[src_idx]);
+}
+
+inline void launch_dflash2_write_ctx_kv_batch_guarded(
+    const float* K, const float* V,
+    __nv_bfloat16* const* K_dst_ptrs, __nv_bfloat16* const* V_dst_ptrs,
+    const int* d_pos, const int* d_count, int m_pad, int kv_dim, int ring_cap, cudaStream_t stream)
+{
+    dim3 block(256);
+    dim3 grid((kv_dim + 255) / 256, m_pad);
+    dflash2_write_ctx_kv_batch_guarded_kernel<<<grid, block, 0, stream>>>(
+        K, V, K_dst_ptrs, V_dst_ptrs, d_pos, d_count, m_pad, kv_dim, ring_cap);
+}
+
 struct DFlash2Assistant {
     static constexpr int kNumLayers      = 5;
     static constexpr int kBlockSize      = 16;
@@ -886,7 +995,10 @@ struct DFlash2Assistant {
     int*            d_mat_src_rows = nullptr; // [kMaxDraftTokens]
     int*            d_mat_pos      = nullptr; // [kMaxDraftTokens]
     __nv_bfloat16** d_mat_k_ptrs   = nullptr; // [kNumLayers * kMaxDraftTokens]
-    __nv_bfloat16** d_mat_v_ptrs   = nullptr; // [kNumLayers * kMaxDraftTokens]
+    __nv_bfloat16** d_mat_v_ptrs   = nullptr; // [kNumLayers * max_ctx_chunk]
+    int*            d_mat_count    = nullptr; // [1]
+    std::unordered_map<int, cudaGraphExec_t> mat_graphs;
+    std::unordered_map<int, int>             mat_graph_state;
     std::unordered_map<int, cudaGraphExec_t> propose_graphs;
 
     DFlash2Nvfp4   fc;             // [6656, 33280]
@@ -931,6 +1043,8 @@ struct DFlash2Assistant {
     ~DFlash2Assistant() {
         for (auto& kv : propose_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
         propose_graphs.clear();
+        for (auto& kv : mat_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
+        mat_graphs.clear();
         for (size_t s = 0; s < slot_k_caches.size(); ++s) {
             for (int l = 0; l < kNumLayers; ++l) {
                 if (slot_k_caches[s][l]) cudaFree(slot_k_caches[s][l]);
@@ -1128,6 +1242,7 @@ struct DFlash2Assistant {
         d_mat_pos      = gpu_alloc<int>(mat_cap);
         d_mat_k_ptrs   = gpu_alloc<__nv_bfloat16*>(kNumLayers * mat_cap);
         d_mat_v_ptrs   = gpu_alloc<__nv_bfloat16*>(kNumLayers * mat_cap);
+        d_mat_count    = gpu_alloc<int>(1);
 
         if (fp4_lt && fp4_lt->ready) {
             auto swiz = [&](DFlash2Nvfp4& w) {
@@ -1252,6 +1367,86 @@ struct DFlash2Assistant {
                 ctx_valid_start = slot_ctx_valid_start[0];
             }
         }
+        // CUDA-graphed bucketed fast path for decode-sized batches (total_C <= 64, m_pad in {16, 32, 48, 64})
+        if (total_C <= 64 && fp4_lt && fp4_lt->ready) {
+            const int m_pad = (total_C + 15) & ~15;
+            std::vector<__nv_bfloat16*> h_kp_pad(static_cast<size_t>(kNumLayers) * m_pad, nullptr);
+            std::vector<__nv_bfloat16*> h_vp_pad(static_cast<size_t>(kNumLayers) * m_pad, nullptr);
+            for (int l = 0; l < kNumLayers; ++l) {
+                int idx = 0;
+                for (int s = 0; s < S; ++s) {
+                    int sid = h_slots[s];
+                    int cnt = h_counts[s];
+                    for (int j = 0; j < cnt; ++j) {
+                        h_kp_pad[l * m_pad + idx] = slot_k_caches[sid][l];
+                        h_vp_pad[l * m_pad + idx] = slot_v_caches[sid][l];
+                        idx++;
+                    }
+                }
+            }
+            DFLASH2_CUDA_CHECK(cudaMemcpyAsync(d_mat_count, &total_C, sizeof(int), cudaMemcpyHostToDevice, stream));
+            DFLASH2_CUDA_CHECK(cudaMemcpyAsync(d_mat_src_rows, h_src_rows.data(), total_C * sizeof(int), cudaMemcpyHostToDevice, stream));
+            DFLASH2_CUDA_CHECK(cudaMemcpyAsync(d_mat_pos, h_pos.data(), total_C * sizeof(int), cudaMemcpyHostToDevice, stream));
+            DFLASH2_CUDA_CHECK(cudaMemcpyAsync(d_mat_k_ptrs, h_kp_pad.data(), kNumLayers * m_pad * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
+            DFLASH2_CUDA_CHECK(cudaMemcpyAsync(d_mat_v_ptrs, h_vp_pad.data(), kNumLayers * m_pad * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
+
+            auto mgit = mat_graphs.find(m_pad);
+            if (mgit != mat_graphs.end()) {
+                DFLASH2_CUDA_CHECK(cudaGraphLaunch(mgit->second, stream));
+                return;
+            }
+
+            auto run_mat_body = [&]() {
+                launch_dflash2_gather_feats_guarded(d_target_feats, d_feat_pack, d_mat_src_rows, d_mat_count, m_pad, 5 * kD, stream);
+                auto ctx_lin_pad = [&](const float* X, const DFlash2Nvfp4& w, float* Y, bool reuse_x = false) {
+                    if (fp4_lt->gemm(X, w.w_packed, w.w_scale, w.swizzled, Y, m_pad, m_pad, w.N, w.K, w.scale2, stream, reuse_x)) return;
+                    gemma4::launch_gemm_nvfp4(X, w.w_packed, w.w_scale, Y, m_pad, w.N, w.K, w.scale2, 1.0f, false, stream, w.swizzled);
+                };
+                ctx_lin_pad(d_feat_pack, fc, d_ctx, false);
+                launch_dflash2_rmsnorm(d_ctx, hidden_norm, d_ctx, m_pad, kD, 1e-5f, stream);
+                for (int l = 0; l < kNumLayers; ++l) {
+                    const auto& lw = layers[l];
+                    ctx_lin_pad(d_ctx, lw.k_proj, d_ctx_k, false);
+                    ctx_lin_pad(d_ctx, lw.v_proj, d_ctx_v, true);
+                    launch_dflash2_head_rmsnorm_rope_per_tok_guarded(
+                        d_ctx_k, lw.k_norm, d_mat_pos, d_mat_count, m_pad, kKVHeads, kHeadDim, 500000.0f, 1e-5f, stream);
+                    launch_dflash2_write_ctx_kv_batch_guarded(
+                        d_ctx_k, d_ctx_v, d_mat_k_ptrs + l * m_pad, d_mat_v_ptrs + l * m_pad,
+                        d_mat_pos, d_mat_count, m_pad, kKVDim, kRingCap, stream);
+                }
+            };
+
+            int& mst = mat_graph_state[m_pad];
+            if (mst == 0) {
+                run_mat_body();
+                mst = 1;
+                return;
+            }
+            if (mst == 1) {
+                DFLASH2_CUDA_CHECK(cudaStreamSynchronize(stream));
+                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+                    run_mat_body();
+                    cudaGraph_t graph = nullptr;
+                    cudaError_t ce = cudaStreamEndCapture(stream, &graph);
+                    if (ce == cudaSuccess && graph != nullptr) {
+                        cudaGraphExec_t exec = nullptr;
+                        if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
+                            mat_graphs.emplace(m_pad, exec);
+                            mst = 2;
+                            cudaGraphDestroy(graph);
+                            DFLASH2_CUDA_CHECK(cudaGraphLaunch(exec, stream));
+                            return;
+                        }
+                        cudaGraphDestroy(graph);
+                    }
+                }
+                mst = -1;
+                cudaGetLastError();
+            }
+            run_mat_body();
+            return;
+        }
+
         for (int l = 0; l < kNumLayers; ++l) {
             int idx = 0;
             for (int s = 0; s < S; ++s) {

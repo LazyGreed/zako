@@ -100,6 +100,8 @@ struct GlimmerLayerWeights {
 
     Nvfp4Linear q_proj, k_proj, v_proj, gate_proj, o_proj;
     Nvfp4Linear mlp_gate, mlp_up, mlp_down;
+    Nvfp4Linear qkvg_fused;
+    Nvfp4Linear mlp_gu_fused;
 };
 
 struct SamplingParams {
@@ -210,6 +212,8 @@ public:
     float*         d_agate     = nullptr;
     float*         d_attn_out  = nullptr;
     float*         d_proj_out  = nullptr;
+    float*         d_qkvg      = nullptr;
+    float*         d_mlp_gu    = nullptr;
     float*         d_mlp_gate  = nullptr;
     float*         d_mlp_up    = nullptr;
     float*         d_logits    = nullptr; // [16, V]
@@ -685,8 +689,46 @@ public:
 
         fp4_lt.init(chunk_cap, cfg.vocab_size, std::max(cfg.intermediate_size, 5 * cfg.hidden_size));
         if (fp4_lt.ready) {
+            size_t free_vram = 0, total_vram = 0;
+            bool enable_fuse = (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess &&
+                                free_vram > (14ULL << 30) &&
+                                BlackwellFp4Lt::can_swizzle_inplace(2 * Qdim + 2 * KVdim, D) &&
+                                BlackwellFp4Lt::can_swizzle_inplace(2 * I, D));
+            if (const char* ef = std::getenv("ZAKO_GLIMMER_FUSE_PROJ"); ef && ef[0] == '0') {
+                enable_fuse = false;
+            }
+            if (enable_fuse) {
+                d_qkvg   = gpu_alloc<float>(static_cast<size_t>(chunk_cap) * (2 * Qdim + 2 * KVdim));
+                d_mlp_gu = gpu_alloc<float>(static_cast<size_t>(chunk_cap) * (2 * I));
+                auto concat_nvfp4 = [&](const std::vector<const Nvfp4Linear*>& parts) -> Nvfp4Linear {
+                    Nvfp4Linear out{};
+                    out.K = parts[0]->K;
+                    out.scale2 = 1.0f;
+                    for (const auto* p : parts) out.N += p->N;
+                    size_t w_bytes = static_cast<size_t>(out.N) * (out.K >> 1);
+                    size_t s_bytes = static_cast<size_t>(out.N) * (out.K >> 4);
+                    out.w_packed = gpu_alloc<uint8_t>(w_bytes);
+                    out.w_scale  = gpu_alloc<uint8_t>(s_bytes);
+                    size_t w_off = 0, s_off = 0;
+                    for (const auto* p : parts) {
+                        size_t pw = static_cast<size_t>(p->N) * (p->K >> 1);
+                        size_t ps = static_cast<size_t>(p->N) * (p->K >> 4);
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(out.w_packed + w_off, p->w_packed, pw, cudaMemcpyDeviceToDevice, stream));
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(out.w_scale  + s_off, p->w_scale,  ps, cudaMemcpyDeviceToDevice, stream));
+                        w_off += pw;
+                        s_off += ps;
+                    }
+                    return out;
+                };
+                for (int l = 0; l < cfg.num_layers; ++l) {
+                    auto& lw = layers[l];
+                    lw.qkvg_fused   = concat_nvfp4({&lw.q_proj, &lw.k_proj, &lw.v_proj, &lw.gate_proj});
+                    lw.mlp_gu_fused = concat_nvfp4({&lw.mlp_gate, &lw.mlp_up});
+                }
+            }
+
             auto swiz = [&](Nvfp4Linear& w) {
-                if (BlackwellFp4Lt::can_swizzle_inplace(w.N, w.K)) {
+                if (w.w_packed && BlackwellFp4Lt::can_swizzle_inplace(w.N, w.K)) {
                     fp4_lt.swizzle_inplace(w.w_scale, w.N, w.K, stream);
                     w.swizzled = true;
                 }
@@ -695,6 +737,7 @@ public:
                 swiz(layers[l].q_proj); swiz(layers[l].k_proj); swiz(layers[l].v_proj);
                 swiz(layers[l].gate_proj); swiz(layers[l].o_proj);
                 swiz(layers[l].mlp_gate); swiz(layers[l].mlp_up); swiz(layers[l].mlp_down);
+                swiz(layers[l].qkvg_fused); swiz(layers[l].mlp_gu_fused);
             }
             if (((lm_head.K >> 4) & 3) == 0) {
                 size_t n_pad = static_cast<size_t>((lm_head.N + 127) & ~127);
@@ -824,10 +867,18 @@ public:
 
             launch_glimmer_centered_rmsnorm(d_hidden, lw.input_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
 
-            linear_nvfp4(d_normed, lw.q_proj,    d_q,     B, false);
-            linear_nvfp4(d_normed, lw.k_proj,    d_k,     B, true);
-            linear_nvfp4(d_normed, lw.v_proj,    d_v,     B, true);
-            linear_nvfp4(d_normed, lw.gate_proj, d_agate, B, true);
+            if (B >= 2 && lw.qkvg_fused.w_packed != nullptr) {
+                linear_nvfp4(d_normed, lw.qkvg_fused, d_qkvg, B, false);
+                launch_glimmer_split_qkvg(
+                    d_qkvg, d_q, d_k, d_v, d_agate, B,
+                    cfg.num_q_heads * cfg.head_dim, cfg.num_kv_heads * cfg.head_dim,
+                    lw.q_proj.scale2, lw.k_proj.scale2, lw.v_proj.scale2, lw.gate_proj.scale2, stream);
+            } else {
+                linear_nvfp4(d_normed, lw.q_proj,    d_q,     B, false);
+                linear_nvfp4(d_normed, lw.k_proj,    d_k,     B, true);
+                linear_nvfp4(d_normed, lw.v_proj,    d_v,     B, true);
+                linear_nvfp4(d_normed, lw.gate_proj, d_agate, B, true);
+            }
 
             if (kv_mode == KvMode::FP8) {
                 launch_glimmer_qk_norm_rope_kv_write_fp8(
@@ -866,9 +917,14 @@ public:
                 d_proj_out, lw.post_attn_ln, d_hidden, B, D, cfg.post_norm_eps, stream);
 
             launch_glimmer_centered_rmsnorm(d_hidden, lw.pre_ff_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
-            linear_nvfp4(d_normed, lw.mlp_gate, d_mlp_gate, B, false);
-            linear_nvfp4(d_normed, lw.mlp_up,   d_mlp_up,   B, true);
-            launch_glimmer_swiglu(d_mlp_gate, d_mlp_up, d_mlp_gate, static_cast<int64_t>(B) * I, stream);
+            if (B >= 2 && lw.mlp_gu_fused.w_packed != nullptr) {
+                linear_nvfp4(d_normed, lw.mlp_gu_fused, d_mlp_gu, B, false);
+                launch_glimmer_swiglu_fused(d_mlp_gu, d_mlp_gate, B, I, lw.mlp_gate.scale2, lw.mlp_up.scale2, stream);
+            } else {
+                linear_nvfp4(d_normed, lw.mlp_gate, d_mlp_gate, B, false);
+                linear_nvfp4(d_normed, lw.mlp_up,   d_mlp_up,   B, true);
+                launch_glimmer_swiglu(d_mlp_gate, d_mlp_up, d_mlp_gate, static_cast<int64_t>(B) * I, stream);
+            }
             linear_nvfp4(d_mlp_gate, lw.mlp_down, d_proj_out, B);
 
             launch_glimmer_centered_rmsnorm_residual_add(
@@ -1033,10 +1089,18 @@ public:
             int kv_cap = sliding ? cfg.sliding_window : max_seq;
             launch_glimmer_centered_rmsnorm(d_hidden, lw.input_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
 
-            linear_nvfp4(d_normed, lw.q_proj,    d_q,     B, false);
-            linear_nvfp4(d_normed, lw.k_proj,    d_k,     B, true);
-            linear_nvfp4(d_normed, lw.v_proj,    d_v,     B, true);
-            linear_nvfp4(d_normed, lw.gate_proj, d_agate, B, true);
+            if (B >= 2 && lw.qkvg_fused.w_packed != nullptr) {
+                linear_nvfp4(d_normed, lw.qkvg_fused, d_qkvg, B, false);
+                launch_glimmer_split_qkvg(
+                    d_qkvg, d_q, d_k, d_v, d_agate, B,
+                    cfg.num_q_heads * cfg.head_dim, cfg.num_kv_heads * cfg.head_dim,
+                    lw.q_proj.scale2, lw.k_proj.scale2, lw.v_proj.scale2, lw.gate_proj.scale2, stream);
+            } else {
+                linear_nvfp4(d_normed, lw.q_proj,    d_q,     B, false);
+                linear_nvfp4(d_normed, lw.k_proj,    d_k,     B, true);
+                linear_nvfp4(d_normed, lw.v_proj,    d_v,     B, true);
+                linear_nvfp4(d_normed, lw.gate_proj, d_agate, B, true);
+            }
 
             if (kv_mode == KvMode::FP8) {
                 size_t loff = static_cast<size_t>(l) * stride;
@@ -1085,9 +1149,14 @@ public:
                 d_proj_out, lw.post_attn_ln, d_hidden, B, D, cfg.post_norm_eps, stream);
 
             launch_glimmer_centered_rmsnorm(d_hidden, lw.pre_ff_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
-            linear_nvfp4(d_normed, lw.mlp_gate, d_mlp_gate, B, false);
-            linear_nvfp4(d_normed, lw.mlp_up,   d_mlp_up,   B, true);
-            launch_glimmer_swiglu(d_mlp_gate, d_mlp_up, d_mlp_gate, static_cast<int64_t>(B) * I, stream);
+            if (B >= 2 && lw.mlp_gu_fused.w_packed != nullptr) {
+                linear_nvfp4(d_normed, lw.mlp_gu_fused, d_mlp_gu, B, false);
+                launch_glimmer_swiglu_fused(d_mlp_gu, d_mlp_gate, B, I, lw.mlp_gate.scale2, lw.mlp_up.scale2, stream);
+            } else {
+                linear_nvfp4(d_normed, lw.mlp_gate, d_mlp_gate, B, false);
+                linear_nvfp4(d_normed, lw.mlp_up,   d_mlp_up,   B, true);
+                launch_glimmer_swiglu(d_mlp_gate, d_mlp_up, d_mlp_gate, static_cast<int64_t>(B) * I, stream);
+            }
             linear_nvfp4(d_mlp_gate, lw.mlp_down, d_proj_out, B);
 
             launch_glimmer_centered_rmsnorm_residual_add(
@@ -1214,10 +1283,18 @@ public:
             int kv_cap = sliding ? cfg.sliding_window : max_seq;
             launch_glimmer_centered_rmsnorm(d_hidden, lw.input_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
 
-            linear_nvfp4(d_normed, lw.q_proj,    d_q,     B, false);
-            linear_nvfp4(d_normed, lw.k_proj,    d_k,     B, true);
-            linear_nvfp4(d_normed, lw.v_proj,    d_v,     B, true);
-            linear_nvfp4(d_normed, lw.gate_proj, d_agate, B, true);
+            if (B >= 2 && lw.qkvg_fused.w_packed != nullptr) {
+                linear_nvfp4(d_normed, lw.qkvg_fused, d_qkvg, B, false);
+                launch_glimmer_split_qkvg(
+                    d_qkvg, d_q, d_k, d_v, d_agate, B,
+                    cfg.num_q_heads * cfg.head_dim, cfg.num_kv_heads * cfg.head_dim,
+                    lw.q_proj.scale2, lw.k_proj.scale2, lw.v_proj.scale2, lw.gate_proj.scale2, stream);
+            } else {
+                linear_nvfp4(d_normed, lw.q_proj,    d_q,     B, false);
+                linear_nvfp4(d_normed, lw.k_proj,    d_k,     B, true);
+                linear_nvfp4(d_normed, lw.v_proj,    d_v,     B, true);
+                linear_nvfp4(d_normed, lw.gate_proj, d_agate, B, true);
+            }
 
             if (kv_mode == KvMode::FP8) {
                 size_t loff = static_cast<size_t>(l) * stride;
@@ -1257,9 +1334,14 @@ public:
             launch_glimmer_centered_rmsnorm_residual_add(d_proj_out, lw.post_attn_ln, d_hidden, B, D, cfg.post_norm_eps, stream);
 
             launch_glimmer_centered_rmsnorm(d_hidden, lw.pre_ff_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
-            linear_nvfp4(d_normed, lw.mlp_gate, d_mlp_gate, B, false);
-            linear_nvfp4(d_normed, lw.mlp_up,   d_mlp_up,   B, true);
-            launch_glimmer_swiglu(d_mlp_gate, d_mlp_up, d_mlp_gate, static_cast<int64_t>(B) * I, stream);
+            if (B >= 2 && lw.mlp_gu_fused.w_packed != nullptr) {
+                linear_nvfp4(d_normed, lw.mlp_gu_fused, d_mlp_gu, B, false);
+                launch_glimmer_swiglu_fused(d_mlp_gu, d_mlp_gate, B, I, lw.mlp_gate.scale2, lw.mlp_up.scale2, stream);
+            } else {
+                linear_nvfp4(d_normed, lw.mlp_gate, d_mlp_gate, B, false);
+                linear_nvfp4(d_normed, lw.mlp_up,   d_mlp_up,   B, true);
+                launch_glimmer_swiglu(d_mlp_gate, d_mlp_up, d_mlp_gate, static_cast<int64_t>(B) * I, stream);
+            }
             linear_nvfp4(d_mlp_gate, lw.mlp_down, d_proj_out, B);
 
             launch_glimmer_centered_rmsnorm_residual_add(d_proj_out, lw.post_ff_ln, d_hidden, B, D, cfg.post_norm_eps, stream);
@@ -1729,10 +1811,7 @@ public:
 
     // Batch GPU argmax for M rows (M <= 16)
     void argmax_rows(int M, int32_t* h_out) {
-        for (int m = 0; m < M; ++m) {
-            const float* rp = d_logits + static_cast<int64_t>(m) * cfg.vocab_size;
-            launch_glimmer_argmax(rp, d_am_val, d_am_idx, d_am_out + m, cfg.vocab_size, stream);
-        }
+        launch_glimmer_argmax_batch(d_logits, d_am_out, M, cfg.vocab_size, stream);
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out, d_am_out, M * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
     }

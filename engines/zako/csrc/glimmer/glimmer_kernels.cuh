@@ -700,9 +700,10 @@ struct BlackwellFp4Lt {
             cublasLtMatmulPreferenceCreate(&pref);
             size_t ws = kWsBytes;
             cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
-            cublasLtMatmulHeuristicResult_t heur{};
+            constexpr int kMaxHeur = 12;
+            cublasLtMatmulHeuristicResult_t heurs[kMaxHeur]{};
             int ret = 0;
-            bool ok_h = (cublasLtMatmulAlgoGetHeuristic(handle, op_desc, entry.aDesc, entry.bDesc, entry.cDesc, entry.cDesc, pref, 1, &heur, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0);
+            bool ok_h = (cublasLtMatmulAlgoGetHeuristic(handle, op_desc, entry.aDesc, entry.bDesc, entry.cDesc, entry.cDesc, pref, kMaxHeur, heurs, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0);
             cublasLtMatmulPreferenceDestroy(pref);
             if (!ok_h) {
                 cublasLtMatrixLayoutDestroy(entry.aDesc);
@@ -710,7 +711,49 @@ struct BlackwellFp4Lt {
                 cublasLtMatrixLayoutDestroy(entry.cDesc);
                 return false;
             }
-            entry.algo = heur.algo;
+            int best_idx = 0;
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (ret > 1 && M_pad <= 128 &&
+                cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                cap_st == cudaStreamCaptureStatusNone) {
+                float alpha_t = scale2, beta_t = 0.0f;
+                cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+                if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
+                    float best_ms = 1e30f;
+                    for (int hi = 0; hi < ret; ++hi) {
+                        if (cublasLtMatmul(handle, op_desc, &alpha_t,
+                                W_packed, entry.aDesc, d_x_fp4, entry.bDesc, &beta_t,
+                                Y, entry.cDesc, Y, entry.cDesc,
+                                &heurs[hi].algo, d_ws, kWsBytes, stream) != CUBLAS_STATUS_SUCCESS) {
+                            continue;
+                        }
+                        cudaEventRecord(ev0, stream);
+                        bool ok_run = true;
+                        for (int r = 0; r < 3; ++r) {
+                            if (cublasLtMatmul(handle, op_desc, &alpha_t,
+                                    W_packed, entry.aDesc, d_x_fp4, entry.bDesc, &beta_t,
+                                    Y, entry.cDesc, Y, entry.cDesc,
+                                    &heurs[hi].algo, d_ws, kWsBytes, stream) != CUBLAS_STATUS_SUCCESS) {
+                                ok_run = false;
+                                break;
+                            }
+                        }
+                        cudaEventRecord(ev1, stream);
+                        if (!ok_run) continue;
+                        if (cudaEventSynchronize(ev1) == cudaSuccess) {
+                            float ms = 0.0f;
+                            cudaEventElapsedTime(&ms, ev0, ev1);
+                            if (ms < best_ms) {
+                                best_ms = ms;
+                                best_idx = hi;
+                            }
+                        }
+                    }
+                    cudaEventDestroy(ev0);
+                    cudaEventDestroy(ev1);
+                }
+            }
+            entry.algo = heurs[best_idx].algo;
             it = algo_cache.emplace(key, entry).first;
         }
 
@@ -2072,3 +2115,113 @@ inline void launch_glimmer_batched_attention_gated_nvfp4(
 }
 
 } // namespace glimmer
+
+
+// Split fused [B, 2*Qdim + 2*KVdim] QKV+Gate output into separate Q, K, V, Gate buffers with exact per-tensor scale2
+__global__ void glimmer_split_qkvg_kernel(
+    const float* __restrict__ qkvg,
+    float*       __restrict__ q_out,
+    float*       __restrict__ k_out,
+    float*       __restrict__ v_out,
+    float*       __restrict__ g_out,
+    int B, int Qdim, int KVdim,
+    float s2_q, float s2_k, float s2_v, float s2_g)
+{
+    int total_cols = 2 * Qdim + 2 * KVdim;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    int b   = blockIdx.y;
+    if (b >= B || col >= total_cols) return;
+    float val = qkvg[static_cast<int64_t>(b) * total_cols + col];
+    if (col < Qdim) {
+        q_out[static_cast<int64_t>(b) * Qdim + col] = val * s2_q;
+    } else if (col < Qdim + KVdim) {
+        k_out[static_cast<int64_t>(b) * KVdim + (col - Qdim)] = val * s2_k;
+    } else if (col < Qdim + 2 * KVdim) {
+        v_out[static_cast<int64_t>(b) * KVdim + (col - Qdim - KVdim)] = val * s2_v;
+    } else {
+        g_out[static_cast<int64_t>(b) * Qdim + (col - Qdim - 2 * KVdim)] = val * s2_g;
+    }
+}
+
+inline void launch_glimmer_split_qkvg(
+    const float* qkvg, float* q_out, float* k_out, float* v_out, float* g_out,
+    int B, int Qdim, int KVdim,
+    float s2_q, float s2_k, float s2_v, float s2_g, cudaStream_t stream)
+{
+    int total_cols = 2 * Qdim + 2 * KVdim;
+    dim3 block(256);
+    dim3 grid((total_cols + 255) / 256, B);
+    glimmer_split_qkvg_kernel<<<grid, block, 0, stream>>>(
+        qkvg, q_out, k_out, v_out, g_out, B, Qdim, KVdim, s2_q, s2_k, s2_v, s2_g);
+}
+
+// Fused SwiGLU directly from packed [B, 2*I] Gate+Up output with exact per-tensor scale2
+__global__ void glimmer_swiglu_fused_kernel(
+    const float* __restrict__ gu,
+    float*       __restrict__ out,
+    int B, int I, float s2_gate, float s2_up)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (b >= B || i >= I) return;
+    const float* row = gu + static_cast<int64_t>(b) * (2 * I);
+    float g = row[i] * s2_gate;
+    float u = row[I + i] * s2_up;
+    float silu = g / (1.0f + expf(-g));
+    out[static_cast<int64_t>(b) * I + i] = silu * u;
+}
+
+inline void launch_glimmer_swiglu_fused(
+    const float* gu, float* out, int B, int I, float s2_gate, float s2_up, cudaStream_t stream)
+{
+    dim3 block(256);
+    dim3 grid((I + 255) / 256, B);
+    glimmer_swiglu_fused_kernel<<<grid, block, 0, stream>>>(gu, out, B, I, s2_gate, s2_up);
+}
+
+// Single-launch batched argmax across M rows of [M, V] logits -> out_idx[M]
+__global__ void glimmer_argmax_batch_kernel(
+    const float* __restrict__ logits,
+    int32_t*     __restrict__ out_idx,
+    int M, int V)
+{
+    int row = blockIdx.x;
+    if (row >= M) return;
+    const float* lr = logits + static_cast<int64_t>(row) * V;
+    int tid = threadIdx.x;
+    float best_v = -1e38f;
+    int32_t best_i = 0;
+    for (int i = tid; i < V; i += blockDim.x) {
+        float v = lr[i];
+        if (v > best_v) { best_v = v; best_i = i; }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    if (lane == 0) { s_v[warp] = best_v; s_i[warp] = best_i; }
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? s_v[lane] : -1e38f;
+        int32_t idx = (lane < 8) ? s_i[lane] : 0;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, v, off);
+            int32_t oi = __shfl_xor_sync(0xffffffffu, idx, off);
+            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+        }
+        if (lane == 0) out_idx[row] = idx;
+    }
+}
+
+inline void launch_glimmer_argmax_batch(
+    const float* logits, int32_t* out_idx, int M, int V, cudaStream_t stream)
+{
+    glimmer_argmax_batch_kernel<<<M, 256, 0, stream>>>(logits, out_idx, M, V);
+}
