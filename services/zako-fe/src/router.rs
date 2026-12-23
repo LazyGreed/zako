@@ -174,24 +174,39 @@ pub fn estimate_prompt_tokens_from_json(body: &[u8]) -> usize {
     estimate_prompt_tokens_from_value(&val, body.len())
 }
 
+#[inline]
+fn estimate_text_tokens(s: &str) -> usize {
+    let mut ascii_bytes = 0usize;
+    let mut non_ascii_bytes = 0usize;
+    for b in s.bytes() {
+        if b.is_ascii() {
+            ascii_bytes += 1;
+        } else {
+            non_ascii_bytes += 1;
+        }
+    }
+    // ~4 bytes/token for ASCII, ~1.5 bytes/token for non-ASCII UTF-8 (Khmer/Thai/CJK).
+    ascii_bytes / 4 + (non_ascii_bytes * 2) / 3
+}
+
 /// Same heuristic as [`estimate_prompt_tokens_from_json`] operating on an already-parsed JSON value.
 pub fn estimate_prompt_tokens_from_value(val: &serde_json::Value, raw_len: usize) -> usize {
-    let mut chars = 0usize;
+    let mut tokens = 0usize;
     if let Some(messages) = val.get("messages").and_then(|m| m.as_array()) {
         for msg in messages {
             if let Some(content) = msg.get("content") {
                 if let Some(s) = content.as_str() {
-                    chars += s.len();
+                    tokens += estimate_text_tokens(s);
                 } else if let Some(parts) = content.as_array() {
                     for p in parts {
                         if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
-                            chars += t.len();
+                            tokens += estimate_text_tokens(t);
                         } else if matches!(
                             p.get("type").and_then(|v| v.as_str()),
                             Some("image_url" | "input_image" | "image")
                         ) {
-                            // Flat per-image token reserve (1024 tok * 4 chars) without counting base64 bytes.
-                            chars += 4096;
+                            // Flat per-image token reserve without counting base64 bytes.
+                            tokens += 1024;
                         }
                     }
                 }
@@ -201,48 +216,48 @@ pub fn estimate_prompt_tokens_from_value(val: &serde_json::Value, raw_len: usize
                 .or_else(|| msg.get("reasoning"))
                 .and_then(|v| v.as_str())
             {
-                chars += rc.len();
+                tokens += estimate_text_tokens(rc);
             }
             if let Some(tc) = msg.get("tool_calls") {
                 if let Ok(s) = serde_json::to_string(tc) {
-                    chars += s.len();
+                    tokens += estimate_text_tokens(&s);
                 }
             }
         }
         if let Some(tools) = val.get("tools") {
             if let Ok(s) = serde_json::to_string(tools) {
-                chars += s.len();
+                tokens += estimate_text_tokens(&s);
             }
         }
     } else if let Some(prompt) = val.get("prompt").and_then(|p| p.as_str()) {
-        chars += prompt.len();
+        tokens += estimate_text_tokens(prompt);
     } else if let Some(input) = val.get("input") {
         if let Some(s) = input.as_str() {
-            chars += s.len();
+            tokens += estimate_text_tokens(s);
         } else if let Some(arr) = input.as_array() {
             for item in arr {
                 if let Some(s) = item.as_str() {
-                    chars += s.len();
+                    tokens += estimate_text_tokens(s);
                 }
             }
         } else {
-            chars = raw_len;
+            tokens = raw_len / 4;
         }
     } else if let Some(query) = val.get("query").and_then(|q| q.as_str()) {
-        chars += query.len();
+        tokens += estimate_text_tokens(query);
         if let Some(docs) = val.get("documents").and_then(|d| d.as_array()) {
             for doc in docs {
                 if let Some(s) = doc.as_str() {
-                    chars += s.len();
+                    tokens += estimate_text_tokens(s);
                 } else if let Some(s) = doc.get("text").and_then(|t| t.as_str()) {
-                    chars += s.len();
+                    tokens += estimate_text_tokens(s);
                 }
             }
         }
     } else {
-        chars = raw_len;
+        tokens = raw_len / 4;
     }
-    chars / 4
+    tokens
 }
 
 /// Return true when an OpenAI-normalized request body contains any image content part.
@@ -353,5 +368,26 @@ mod reserve_tests {
         }))
         .unwrap();
         assert_eq!(estimate_output_reserve_tokens_from_json(&completion_cap), 12288);
+    }
+
+    #[test]
+    fn multilingual_prompt_tokens_estimated_conservatively() {
+        let khmer = "សួស្តីពិភពលោក".repeat(100);
+        let body = serde_json::to_vec(&json!({
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": khmer}]
+        }))
+        .unwrap();
+        let est = estimate_prompt_tokens_from_json(&body);
+        assert!(est > khmer.len() / 2, "expected conservative estimate for Khmer, got {est} vs {} bytes", khmer.len());
+
+        let cjk = "你好世界".repeat(100);
+        let cjk_body = serde_json::to_vec(&json!({
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": cjk}]
+        }))
+        .unwrap();
+        let cjk_est = estimate_prompt_tokens_from_json(&cjk_body);
+        assert_eq!(cjk_est, (cjk.len() * 2) / 3);
     }
 }

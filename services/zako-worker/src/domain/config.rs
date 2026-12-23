@@ -511,18 +511,22 @@ impl ModelPoolEntry {
                 kv_pool_utilization: self.kv_pool_utilization,
             }
         } else if self.is_gemma4() {
+            // Gemma 4 26B-A4B 5:1 hybrid: 5 global layers (2 KV heads, dim 512) scale with max_seq;
+            // 25 SWA layers (8 KV heads, dim 256) are capped at 1536 tokens/slot (0.1465 GiB/slot at FP8).
+            let swa_per_slot_gib =
+                (25.0 * 2.0 * 1536.0 * 8.0 * 256.0 * self.kv.bytes_per_element()) / GIB;
             ModelResourceConfig {
                 weights_gib: self.weights_gib.unwrap_or(15.2),
-                num_layers: 32,
-                num_kv_heads: 4,
-                head_dim: 128,
+                num_layers: 5,
+                num_kv_heads: 2,
+                head_dim: 512,
                 max_ctx: self.max_seq,
                 max_slots: self.max_slots.max(1),
                 kv_mode: self.kv,
                 dflash_gib: self.dflash_gib.unwrap_or(0.8),
                 runtime_overhead_gib: self.runtime_overhead_gib.or(Some(1.7)),
                 base_overhead_gib: self.base_overhead_gib.unwrap_or(0.5),
-                kv_fixed_per_slot_gib: 0.0,
+                kv_fixed_per_slot_gib: swa_per_slot_gib,
                 kv_pool_gib: self.kv_pool_gib,
                 kv_pool_utilization: self.kv_pool_utilization,
             }
@@ -1003,5 +1007,42 @@ mod tests {
         let cfg = entry.resource_config(Some(16));
         let res = calculate_model_resources(&cfg, None);
         assert!((res.kv_total_gib - 30.4688).abs() < 1e-4);
+    }
+
+    #[test]
+    fn gemma4_26b_a4b_resource_fallback_matches_hybrid_geometry() {
+        let entry: ModelPoolEntry = serde_json::from_str(
+            r#"{
+                "model_id": "gemma-4-26b-a4b-it",
+                "family": "gemma4-26b-a4b",
+                "max_seq": 65536,
+                "max_slots": 12,
+                "kv": "fp8"
+            }"#,
+        )
+        .expect("parse gemma4 26b entry");
+        let cfg = entry.resource_config(Some(12));
+        assert_eq!(cfg.num_layers, 5);
+        assert_eq!(cfg.num_kv_heads, 2);
+        assert_eq!(cfg.head_dim, 512);
+        assert!((cfg.kv_fixed_per_slot_gib - 0.146484375).abs() < 1e-6);
+
+        let res = calculate_model_resources(&cfg, None);
+        assert!((res.kv_bytes_per_token - 10_240.0).abs() < 1e-6);
+        assert!((res.kv_per_slot_gib - 0.7715).abs() < 1e-4);
+        assert!((res.kv_total_gib - 9.2578).abs() < 1e-4);
+        assert!((res.total_memory_gib - 26.9578).abs() < 1e-4);
+
+        let bf16_entry: ModelPoolEntry = serde_json::from_str(
+            r#"{
+                "model_id": "gemma-4-26b-a4b-it",
+                "max_seq": 65536,
+                "max_slots": 1,
+                "kv": "bf16"
+            }"#,
+        )
+        .expect("parse gemma4 26b bf16 entry");
+        let bf16_cfg = bf16_entry.resource_config(Some(1));
+        assert!((bf16_cfg.kv_fixed_per_slot_gib - 0.29296875).abs() < 1e-6);
     }
 }

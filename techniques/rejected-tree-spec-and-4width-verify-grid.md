@@ -4,11 +4,11 @@ name: 1-Level Top-2 Tree Speculation, 4-Width {2,4,6,8} Grid & In-Graph MoE Mask
 category: speculative
 verdict: rejected
 waves: Waves 108, 111, 116
-hardware: RTX 5070 Ti 16GB (sm_120a) + Core i7-14700F (12T)
+hardware: RTX 5070 Ti 16GB (sm_120a) + x86_64 AVX-VNNI CPU (12T)
 receipts: docs/roadmap.md
 ---
 
-> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#speculation) covers why speculative acceptance must be balanced against verification cost.
+> **Research companion:** [Inference Under Constraint](../website/public/research/inference-under-constraint.html#speculation) covers why speculative acceptance must be balanced against verification cost.
 
 ## Summary of Dead Ends
 - **Wave 111 (1-level Top-2 tree spec):** First-principles math showed only `~+0.07–0.10 E[acc]` on 30-layer GDN + 10-layer QSA in exchange for invasive tree-mask recurrence and rollback state complexity; killed before coding.

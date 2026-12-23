@@ -2,7 +2,7 @@
 
 # LookAtMyQuant-14.7GB (`262,144` ctx / `32,768` max gen) on RTX 5070 Ti
 
-> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#benchmarks) covers how to interpret historical versus current throughput evidence.
+> **Research companion:** [Inference Under Constraint](../website/public/research/inference-under-constraint.html#benchmarks) covers how to interpret historical versus current throughput evidence.
 
 - **Branch**: `lookatmyquant-14.7gb-256k`
 - **Model**: `shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.7GB` (`db52dc24903b`, `14.60 GB` RAM weights + `7.07 GB` flash PLE tables, `88.59%` acc, `0.0495` KL) + `LookAtMyQuant-drafter` (`51.9 MB`).

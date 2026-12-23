@@ -312,7 +312,7 @@ SMI_UUID = "GPU-12345678-1234-1234-1234-123456789abc"
 
 
 def test_parse_recorded_na_strings_become_none():
-    row = "NVIDIA GeForce RTX 5070 Ti, [N/A], 617.42, [Not Supported], [N/A], N/A, 41\n"
+    row = "NVIDIA GeForce RTX 5070 Ti, [N/A], 570.00, [Not Supported], [N/A], N/A, 41\n"
     parsed = bgc.parse_smi_gpu_row(row)
     assert parsed["gpu_uuid"] is None
     assert parsed["gpu_revision"] is None

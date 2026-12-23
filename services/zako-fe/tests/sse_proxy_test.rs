@@ -221,7 +221,7 @@ async fn test_failover_and_pd_disagg_routing_header() {
     let cfg = FeConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
         workers: vec![format!("http://{dead_addr}"), format!("http://{live_addr}")],
-        prefill_workers: vec!["http://10.0.0.10:8001".to_string()],
+        prefill_workers: vec!["http://192.0.2.10:8001".to_string()],
         pd_threshold_tokens: 64,
         ..FeConfig::default()
     };
@@ -380,7 +380,7 @@ async fn test_messages_responses_health_cors_and_header_forwarding() {
         .header("authorization", "Bearer upstream-tok")
         .header("origin", "https://example.com")
         .header("accept", "application/json")
-        .header("x-forwarded-for", "10.0.0.5")
+        .header("x-forwarded-for", "192.0.2.5")
         .body(Full::new(Bytes::from(
             r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}]}"#,
         )))
@@ -406,7 +406,7 @@ async fn test_messages_responses_health_cors_and_header_forwarding() {
     assert_eq!(val["authorization"], "Bearer upstream-tok");
     assert_eq!(val["origin"], "https://example.com");
     assert_eq!(val["accept"], "application/json");
-    assert_eq!(val["x_forwarded_for"], "10.0.0.5");
+    assert_eq!(val["x_forwarded_for"], "192.0.2.5");
     assert_eq!(val["content_type"], "application/json");
 
     // 2. OPTIONS /v1/chat/completions CORS preflight pass-through

@@ -19,17 +19,78 @@ fn fnv1a_64(bytes: &[u8], seed: u64) -> u64 {
     h
 }
 
+#[inline]
+fn fnv1a_64_chars(chars: &[char], seed: u64) -> u64 {
+    let mut h = 0xcbf29ce484222325u64 ^ seed;
+    let mut buf = [0u8; 4];
+    for &ch in chars {
+        for &b in ch.encode_utf8(&mut buf).as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3u64);
+        }
+    }
+    h
+}
+
+#[inline]
+fn is_no_space_script(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1780}'..='\u{17FF}' // Khmer (incl. combining vowels/coeng)
+            | '\u{0E00}'..='\u{0E7F}' // Thai (incl. combining marks)
+            | '\u{3040}'..='\u{30FF}' // Hiragana & Katakana
+            | '\u{3400}'..='\u{4DBF}' // CJK Extension A
+            | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+            | '\u{AC00}'..='\u{D7AF}' // Hangul Syllables
+    )
+}
+
+fn push_no_space_ngrams(run: &[char], out: &mut Vec<String>) {
+    if run.is_empty() {
+        return;
+    }
+    if run.len() <= 2 {
+        out.push(run.iter().collect());
+        return;
+    }
+    for win in run.windows(2) {
+        out.push(win.iter().collect());
+    }
+    for win in run.windows(3) {
+        out.push(win.iter().collect());
+    }
+}
+
 fn tokenize_words(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
+    let mut script_run: Vec<char> = Vec::new();
     for ch in text.chars() {
-        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+        if is_no_space_script(ch) {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            script_run.push(ch);
+        } else if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+            if !script_run.is_empty() {
+                push_no_space_ngrams(&script_run, &mut out);
+                script_run.clear();
+            }
             for lc in ch.to_lowercase() {
                 cur.push(lc);
             }
-        } else if !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
+        } else {
+            if !script_run.is_empty() {
+                push_no_space_ngrams(&script_run, &mut out);
+                script_run.clear();
+            }
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
         }
+    }
+    if !script_run.is_empty() {
+        push_no_space_ngrams(&script_run, &mut out);
     }
     if !cur.is_empty() {
         out.push(cur);
@@ -43,13 +104,10 @@ pub fn embed_text_lexical(text: &str, dim: usize) -> Vec<f32> {
     let mut vec = vec![0.0f32; d];
     let words = tokenize_words(text);
     if words.is_empty() {
-        // Stable non-zero unit vector for empty/whitespace-only inputs.
-        vec[0] = 1.0;
         return vec;
     }
 
-    let mut add_feat = |bytes: &[u8], weight: f32, seed: u64| {
-        let h = fnv1a_64(bytes, seed);
+    let mut add_hash = |h: u64, weight: f32| {
         let idx = (h as usize) % d;
         let sign = if (h >> 63) == 0 { 1.0f32 } else { -1.0f32 };
         vec[idx] += sign * weight;
@@ -57,7 +115,7 @@ pub fn embed_text_lexical(text: &str, dim: usize) -> Vec<f32> {
 
     // Word unigrams (weight 1.0)
     for w in &words {
-        add_feat(w.as_bytes(), 1.0, 0x1111_2222_3333_4444);
+        add_hash(fnv1a_64(w.as_bytes(), 0x1111_2222_3333_4444), 1.0);
         // Character 3..=5-grams for morphological / multilingual / typo resilience (weight 0.35)
         let chars: Vec<char> = w.chars().collect();
         if chars.len() >= 3 {
@@ -69,9 +127,9 @@ pub fn embed_text_lexical(text: &str, dim: usize) -> Vec<f32> {
                 if padded.len() < n {
                     continue;
                 }
+                let seed = 0x5555_6666_7777_8888u64.wrapping_add(n as u64);
                 for win in padded.windows(n) {
-                    let s: String = win.iter().collect();
-                    add_feat(s.as_bytes(), 0.35, 0x5555_6666_7777_8888u64.wrapping_add(n as u64));
+                    add_hash(fnv1a_64_chars(win, seed), 0.35);
                 }
             }
         }
@@ -79,11 +137,17 @@ pub fn embed_text_lexical(text: &str, dim: usize) -> Vec<f32> {
 
     // Word bigrams (weight 0.6)
     for pair in words.windows(2) {
-        let mut bi = String::with_capacity(pair[0].len() + pair[1].len() + 1);
-        bi.push_str(&pair[0]);
-        bi.push(' ');
-        bi.push_str(&pair[1]);
-        add_feat(bi.as_bytes(), 0.6, 0x9999_aaaa_bbbb_cccc);
+        let mut h = 0xcbf29ce484222325u64 ^ 0x9999_aaaa_bbbb_cccc;
+        for &b in pair[0]
+            .as_bytes()
+            .iter()
+            .chain(std::iter::once(&b' '))
+            .chain(pair[1].as_bytes().iter())
+        {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3u64);
+        }
+        add_hash(h, 0.6);
     }
 
     let norm = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -92,8 +156,6 @@ pub fn embed_text_lexical(text: &str, dim: usize) -> Vec<f32> {
         for x in &mut vec {
             *x *= inv;
         }
-    } else {
-        vec[0] = 1.0;
     }
     vec
 }
@@ -167,7 +229,6 @@ pub fn score_bm25_subword(query: &str, docs: &[String]) -> Vec<f32> {
     let k1 = 1.5f32;
     let b = 0.75f32;
     let mut raw_bm25 = Vec::with_capacity(docs.len());
-    let mut max_bm25 = 0.0f32;
 
     for toks in &doc_tokens {
         let dl = toks.len() as f32;
@@ -185,19 +246,13 @@ pub fn score_bm25_subword(query: &str, docs: &[String]) -> Vec<f32> {
             let idf = ((n_docs - n_q + 0.5) / (n_q + 0.5) + 1.0).ln().max(0.0);
             score += idf * ((f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * (dl / avg_dl))));
         }
-        if score > max_bm25 {
-            max_bm25 = score;
-        }
         raw_bm25.push(score);
     }
 
     let mut scores = Vec::with_capacity(docs.len());
     for (idx, doc) in docs.iter().enumerate() {
-        let bm25_norm = if max_bm25 > 1e-9 {
-            raw_bm25[idx] / max_bm25
-        } else {
-            0.0
-        };
+        let r = raw_bm25[idx];
+        let bm25_norm = if r > 0.0 { r / (r + 1.0) } else { 0.0 };
         let d_vec = embed_text_lexical(doc, DEFAULT_EMBED_DIM);
         let cos = q_vec
             .iter()
@@ -261,5 +316,36 @@ mod tests {
         let scores = score_bm25_subword("prefix KV cache eviction in zako", &docs);
         assert_eq!(scores.len(), 3);
         assert!(scores[1] > scores[0] && scores[1] > scores[2], "scores={scores:?}");
+    }
+
+    #[test]
+    fn empty_and_whitespace_input_returns_zero_vector() {
+        let empty = embed_text_lexical("", 64);
+        let ws = embed_text_lexical("   \t\n  ", 64);
+        assert!(empty.iter().all(|&v| v == 0.0));
+        assert!(ws.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn khmer_text_tokenizes_to_overlapping_ngrams_and_ranks() {
+        let toks = tokenize_words("សួស្តីពិភពលោក");
+        assert!(toks.len() > 2, "expected overlapping ngrams, got {toks:?}");
+        let docs = vec![
+            "banana mango smoothie recipe".to_string(),
+            "សួស្តីពិភពលោក និងការស្វាគមន៍".to_string(),
+        ];
+        let scores = score_bm25_subword("សួស្តី", &docs);
+        assert!(scores[1] > scores[0] + 0.1, "scores={scores:?}");
+    }
+
+    #[test]
+    fn weak_bm25_match_saturates_below_strong_match() {
+        let docs = vec![
+            "unrelated alpha beta gamma delta".to_string(),
+            "single mention of zako in a very long document with many unrelated filler words".to_string(),
+        ];
+        let weak_scores = score_bm25_subword("zako prefix cache eviction policy", &docs);
+        assert!(weak_scores[1] < 0.75, "weak_scores={weak_scores:?}");
+        assert!(weak_scores[1] > weak_scores[0], "weak_scores={weak_scores:?}");
     }
 }

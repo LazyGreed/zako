@@ -118,6 +118,15 @@ struct SamplingParams {
 static std::atomic<bool> g_stop_requested{false};
 static void handle_sig(int) { g_stop_requested.store(true); }
 
+static __global__ void mask_eos_logits_kernel(
+    float* row_logits, int vocab_size, int eos_id, int eot_id
+) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        if (eos_id >= 0 && eos_id < vocab_size) row_logits[eos_id] = -INFINITY;
+        if (eot_id >= 0 && eot_id < vocab_size) row_logits[eot_id] = -INFINITY;
+    }
+}
+
 static uint64_t splitmix64(uint64_t& x) {
     uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -1654,18 +1663,11 @@ public:
     }
 
     int32_t resample_without_eos(int row_idx, const ActiveSlot& as, uint64_t& rng) {
-        const float* row_ptr = d_logits + static_cast<int64_t>(row_idx) * cfg.vocab_size;
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            h_logits.data(), row_ptr, cfg.vocab_size * sizeof(float),
-            cudaMemcpyDeviceToHost, stream));
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
-        if (cfg.eos_token_id >= 0 && cfg.eos_token_id < cfg.vocab_size)
-            h_logits[cfg.eos_token_id] = -1e30f;
-        if (cfg.eot_token_id >= 0 && cfg.eot_token_id < cfg.vocab_size)
-            h_logits[cfg.eot_token_id] = -1e30f;
-        std::vector<std::pair<float, int32_t>> probs;
-        build_target_top_probs(h_logits.data(), as.sp, as.counts, probs);
-        return sample_from_probs(probs, rng);
+        float* row_ptr = d_logits + static_cast<int64_t>(row_idx) * cfg.vocab_size;
+        mask_eos_logits_kernel<<<1, 1, 0, stream>>>(
+            row_ptr, cfg.vocab_size, cfg.eos_token_id, cfg.eot_token_id);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        return sample_from_row(row_idx, as.sp, rng, as.counts);
     }
 
     bool apply_think_budget(ActiveSlot& as, int32_t& tok) const {

@@ -656,7 +656,7 @@ async fn aborted_unload_keeps_reservation_until_shutdown_completes() {
     // Each model reserves the whole budget, so only one can be loaded at a time.
     let qwen = make_entry("qwen4-35b-a3b", 6.0, false, 1, false, false);
     let gemma = make_entry("gemma4-hybrid", 6.0, false, 1, false, false);
-    let budget = qwen.estimated_memory_gib(1);
+    let budget = qwen.estimated_memory_gib(1).max(gemma.estimated_memory_gib(1));
     let pool = ModelPool::new(budget, None, vec![qwen, gemma], factory.clone());
 
     let (_, engine) = pool.acquire("qwen4-35b-a3b", false, false).await.unwrap();

@@ -1334,7 +1334,7 @@ def collect_provenance(
 ) -> Dict[str, Any]:
     return {
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "hostname": platform.node(),
+        "hostname": os.environ.get("ZAKO_BENCH_HOST", "redacted"),
         "python_version": platform.python_version(),
         "git": collect_git_provenance(repo_root),
         "gpu": gpu_info,

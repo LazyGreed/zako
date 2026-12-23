@@ -2,8 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static CAS_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -338,6 +341,17 @@ impl MemoryStore {
         None
     }
 
+    pub fn delete_record(&mut self, id: u64) -> Result<bool, MemError> {
+        if !self.records.iter().any(|r| r.id == id) {
+            return Ok(false);
+        }
+        self.remove_by_id(id);
+        self.rev += 1;
+        self.verify_invariants()?;
+        self.refresh_snapshot();
+        Ok(true)
+    }
+
     fn remove_by_id(&mut self, id: u64) {
         if let Some(pos) = self.records.iter().position(|r| r.id == id) {
             self.records.swap_remove(pos);
@@ -448,7 +462,13 @@ impl MemoryStore {
         hdr.extend_from_slice(&self.rev.to_le_bytes());
         hdr.extend_from_slice(&body);
 
-        let tmp = path.with_extension(format!("zmem.{}.{}.tmp", std::process::id(), self.rev));
+        let nonce = CAS_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!(
+            "zmem.{}.{}.{}.tmp",
+            std::process::id(),
+            self.rev,
+            nonce
+        ));
         {
             let mut f = File::create(&tmp)?;
             if let Err(e) = f.write_all(&hdr).and_then(|_| f.sync_all()) {

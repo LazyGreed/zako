@@ -211,8 +211,8 @@ impl ZkipHeader {
 }
 
 /// 64-byte LE fixed ADD payload header.
-/// Explicit `_pad0` at offset 36..40 aligns `seed: u64` on 8-byte boundary
-/// with zero implicit compiler padding across Rust and C++.
+/// `top_logprobs` (byte 36) + `_pad0: [u8; 3]` (bytes 37..40) align `seed: u64`
+/// on an 8-byte boundary with zero implicit compiler padding across Rust and C++.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct AddHeader {
@@ -225,7 +225,8 @@ pub struct AddHeader {
     pub presence_penalty: f32,
     pub frequency_penalty: f32,
     pub repetition_penalty: f32,
-    pub _pad0: u32,
+    pub top_logprobs: u8,
+    pub _pad0: [u8; 3],
     pub seed: u64,
     pub think_budget: u32,
     pub n_stops: u16,
@@ -241,14 +242,12 @@ const _: () = assert!(std::mem::size_of::<AddHeader>() == ADD_HEADER_LEN);
 impl AddHeader {
     #[inline]
     pub const fn top_logprobs(&self) -> u8 {
-        let v = (self._pad0 & 0xFF) as u8;
-        if v > MAX_TOP_LOGPROBS { MAX_TOP_LOGPROBS } else { v }
+        if self.top_logprobs > MAX_TOP_LOGPROBS { MAX_TOP_LOGPROBS } else { self.top_logprobs }
     }
 
     #[inline]
     pub fn set_top_logprobs(&mut self, n: u8) {
-        let clamped = n.min(MAX_TOP_LOGPROBS);
-        self._pad0 = (self._pad0 & !0xFF) | (clamped as u32);
+        self.top_logprobs = n.min(MAX_TOP_LOGPROBS);
     }
     #[inline]
     pub fn to_bytes(&self) -> [u8; ADD_HEADER_LEN] {
@@ -262,7 +261,8 @@ impl AddHeader {
         out[24..28].copy_from_slice(&self.presence_penalty.to_bits().to_le_bytes());
         out[28..32].copy_from_slice(&self.frequency_penalty.to_bits().to_le_bytes());
         out[32..36].copy_from_slice(&self.repetition_penalty.to_bits().to_le_bytes());
-        out[36..40].copy_from_slice(&self._pad0.to_le_bytes());
+        out[36] = self.top_logprobs;
+        out[37..40].copy_from_slice(&self._pad0);
         out[40..48].copy_from_slice(&self.seed.to_le_bytes());
         out[48..52].copy_from_slice(&self.think_budget.to_le_bytes());
         out[52..54].copy_from_slice(&self.n_stops.to_le_bytes());
@@ -292,7 +292,8 @@ impl AddHeader {
             presence_penalty: f32_at(24),
             frequency_penalty: f32_at(28),
             repetition_penalty: f32_at(32),
-            _pad0: u32_at(36),
+            top_logprobs: b[36],
+            _pad0: [b[37], b[38], b[39]],
             seed,
             think_budget: u32_at(48),
             n_stops: u16_at(52),

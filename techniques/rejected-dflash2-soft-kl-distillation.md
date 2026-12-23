@@ -8,7 +8,7 @@ hardware: RTX 5070 Ti 16GB (sm_120a)
 receipts: docs/roadmap.md
 ---
 
-> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#next) covers why negative results define optimization boundaries.
+> **Research companion:** [Inference Under Constraint](../website/public/research/inference-under-constraint.html#next) covers why negative results define optimization boundaries.
 
 ## Experiment
 Collected `2,000,720` tokens (`10` shards, `3,795` traces, `96.98%` teacher `final_h` argmax parity) from on-policy Cyber-Q4_K_M + `ise-uiuc/Magicoder-OSS-Instruct-75K` and trained 3 DFlash2 distillation regimes:

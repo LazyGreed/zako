@@ -675,6 +675,19 @@ async fn handle_request_inner(
             return Ok(handle_rerank(state, orig_headers, body_bytes).await);
         }
 
+        if let Some(mem_id) = path.strip_prefix("/v1/memory/") {
+            if !mem_id.is_empty() && !mem_id.contains('/') {
+                return Ok(crate::proxy::handle_memory_api(
+                    state,
+                    method,
+                    mem_id.to_owned(),
+                    orig_headers,
+                    body_bytes,
+                )
+                .await);
+            }
+        }
+
         if method == Method::POST
             && (matches!(
                 path.as_str(),
@@ -1063,7 +1076,7 @@ mod tests {
         let mut fe = FeState::new(cfg);
         fe.cluster.apply_heartbeat(
             "secret-node-1",
-            &serde_json::json!({"url": "http://10.0.0.9:8989", "ready": true, "free_slots": 4}),
+            &serde_json::json!({"url": "http://192.0.2.9:8989", "ready": true, "free_slots": 4}),
             crate::cluster::unix_now_f64(),
         );
         fe.metrics.observe_upstream_duration(Duration::from_millis(120));

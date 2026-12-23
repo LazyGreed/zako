@@ -219,10 +219,18 @@ impl SessionTracker {
         self.waiters > 0
     }
 
-    pub(super) fn find_warm_node(&mut self, prefix_hash: u64, now: Instant) -> Option<String> {
+    pub(super) fn find_warm_node(
+        &mut self,
+        model_key: &str,
+        prefix_hash: u64,
+        now: Instant,
+    ) -> Option<String> {
         let ttl = self.config.ttl;
         let mut best: Option<(String, Instant)> = None;
-        for ((node_name, _), pool) in &mut self.pools {
+        for ((node_name, pool_model), pool) in &mut self.pools {
+            if !pool_model.eq_ignore_ascii_case(model_key) {
+                continue;
+            }
             pool.prune_sessions(now, ttl);
             if let Some(entry) = pool.sessions.get(&prefix_hash) {
                 let fresh = entry.in_flight > 0
@@ -423,5 +431,28 @@ impl SessionTracker {
             pool.sessions.retain(|_, e| e.in_flight > 0);
             pool.evaluate_gate(now, kv_pressure, &cfg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_warm_node_is_scoped_by_model_key() {
+        let mut tracker = SessionTracker::default();
+        let now = Instant::now();
+        let hash = 0xDEAD_BEEF_u64;
+
+        tracker.mark_session_success("node-a", "qwen4-35b-a3b", hash, now);
+        assert_eq!(
+            tracker.find_warm_node("qwen4-35b-a3b", hash, now).as_deref(),
+            Some("node-a")
+        );
+        assert_eq!(tracker.find_warm_node("gemma-4-26b-a4b-it", hash, now), None);
+        assert_eq!(
+            tracker.find_warm_node("QWEN4-35B-A3B", hash, now).as_deref(),
+            Some("node-a")
+        );
     }
 }

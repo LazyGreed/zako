@@ -1,13 +1,13 @@
 {
   "name": "zako",
-  "version": "0.2.4",
-  "commit": "611b8e6",
+  "version": "0.2.5",
+  "commit": "v0.2.5",
   "description": "Native C++/CUDA inference engine and distributed Rust serving stack for Qwen 4 and Gemma 4.",
   "tagline": "Native CUDA kernels. Independent GPU workers. One OpenAI-compatible gateway.",
   "port": 8990,
   "worker_port": 8989,
   "repo": "https://github.com/LazyGreed/zako",
-  "website": "https://zako.kosal.dev",
+  "website": "https://github.com/LazyGreed/zako",
   "requirements": [
     "Linux (x86_64 or aarch64), NVIDIA GPU, CUDA Toolkit (`nvcc`, `cuBLAS`; Blackwell requires `sm_120a` / `sm_121a`).",
     "`g++` (C++17), GNU Make, Rust (`rustc`, `cargo`), Git, and `uv` (Python 3.11\u20133.14).",

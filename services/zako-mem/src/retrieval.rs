@@ -3,20 +3,90 @@ use std::collections::{HashMap, HashSet};
 use crate::store::StoreSnapshot;
 use crate::types::{MemoryRecord, RecalledItem, RetrievalParams, RetrievalResult};
 
-/// Tokenizes text keeping path/symbol forms intact alongside split subtokens.
+#[inline]
+fn is_no_space_script(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1780}'..='\u{17FF}' // Khmer (incl. combining vowels/coeng)
+            | '\u{0E00}'..='\u{0E7F}' // Thai (incl. combining marks)
+            | '\u{3040}'..='\u{30FF}' // Hiragana & Katakana
+            | '\u{3400}'..='\u{4DBF}' // CJK Extension A
+            | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+            | '\u{AC00}'..='\u{D7AF}' // Hangul Syllables
+    )
+}
+
+fn push_script_ngrams(run: &[char], out: &mut Vec<String>) {
+    if run.is_empty() {
+        return;
+    }
+    if run.len() <= 2 {
+        out.push(run.iter().collect());
+        return;
+    }
+    for win in run.windows(2) {
+        out.push(win.iter().collect());
+    }
+    for win in run.windows(3) {
+        out.push(win.iter().collect());
+    }
+}
+
+/// Tokenizes text keeping path/symbol forms intact alongside split subtokens
+/// and overlapping character n-grams for whitespace-less scripts (Khmer/Thai/CJK).
 pub fn tokenize_terms(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.split_whitespace() {
         let trimmed = raw
-            .trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '/' && c != '.' && c != ':')
-            .to_ascii_lowercase();
+            .trim_matches(|c: char| {
+                !c.is_alphanumeric()
+                    && !is_no_space_script(c)
+                    && c != '_'
+                    && c != '/'
+                    && c != '.'
+                    && c != ':'
+            })
+            .to_lowercase();
         if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().any(is_no_space_script) {
+            let mut latin = String::new();
+            let mut script_run: Vec<char> = Vec::new();
+            for ch in trimmed.chars() {
+                if is_no_space_script(ch) {
+                    if !latin.is_empty() {
+                        out.push(std::mem::take(&mut latin));
+                    }
+                    script_run.push(ch);
+                } else if ch.is_alphanumeric() || ch == '_' || ch == '/' || ch == '.' || ch == ':' {
+                    if !script_run.is_empty() {
+                        push_script_ngrams(&script_run, &mut out);
+                        script_run.clear();
+                    }
+                    latin.push(ch);
+                } else {
+                    if !script_run.is_empty() {
+                        push_script_ngrams(&script_run, &mut out);
+                        script_run.clear();
+                    }
+                    if !latin.is_empty() {
+                        out.push(std::mem::take(&mut latin));
+                    }
+                }
+            }
+            if !script_run.is_empty() {
+                push_script_ngrams(&script_run, &mut out);
+            }
+            if !latin.is_empty() {
+                out.push(latin);
+            }
             continue;
         }
         out.push(trimmed.clone());
         if trimmed.contains('/') || trimmed.contains('.') || trimmed.contains(':') || trimmed.contains('_') {
             for part in trimmed.split(|c: char| !c.is_alphanumeric()) {
-                if part.len() >= 2 {
+                if part.chars().count() >= 2 {
                     out.push(part.to_owned());
                 }
             }
@@ -275,5 +345,23 @@ pub fn retrieve(
         items: selected,
         gated: false,
         max_score,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenize_terms_handles_khmer_thai_cjk_unicode_and_paths() {
+        let kh = tokenize_terms("សួស្តីពិភពលោក");
+        assert!(kh.len() > 2, "expected khmer ngrams, got {kh:?}");
+
+        let cjk = tokenize_terms("你好世界");
+        assert!(cjk.contains(&"你好".to_string()) && cjk.contains(&"你好世".to_string()), "cjk={cjk:?}");
+
+        let uni = tokenize_terms("CAFÉ src/main.rs");
+        assert!(uni.contains(&"café".to_string()), "uni={uni:?}");
+        assert!(uni.contains(&"src/main.rs".to_string()) && uni.contains(&"main".to_string()), "uni={uni:?}");
     }
 }

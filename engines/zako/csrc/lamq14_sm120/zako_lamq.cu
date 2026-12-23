@@ -51,6 +51,107 @@
 
 #include "zako_lamq_types.cuh"
 
+// Single-CTA warp-reduced row logprobs + exact tie-broken top-K (k <= MAX_TOP_LOGPROBS).
+// Avoids 993 KiB D2H logits copy; transfers only sizeof(TokLogprobEntry) (~168 B).
+__global__ void zako_row_logprobs_kernel(
+    const float* __restrict__ row_ptr,
+    int vocab,
+    int chosen,
+    uint8_t k,
+    zako_ipc::ZkipUdsClient::TokLogprobEntry* __restrict__ out
+) {
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_max[8];
+    __shared__ double s_sum[8];
+    __shared__ int s_idx[8];
+    __shared__ float s_row_max;
+    __shared__ double s_lse;
+    __shared__ uint32_t s_top_i[zako_ipc::MAX_TOP_LOGPROBS];
+
+    // Pass 1: row max
+    float lmax = -1e30f;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        float v = row_ptr[i];
+        if (v > lmax) lmax = v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float o = __shfl_down_sync(0xffffffffu, lmax, off);
+        if (o > lmax) lmax = o;
+    }
+    if (lane == 0) s_max[wid] = lmax;
+    __syncthreads();
+    if (tid == 0) {
+        float m = s_max[0];
+        for (int w = 1; w < 8; ++w) if (s_max[w] > m) m = s_max[w];
+        s_row_max = m;
+    }
+    __syncthreads();
+
+    // Pass 2: double-precision sum_exp -> log_sum_exp
+    const double rmax = static_cast<double>(s_row_max);
+    double lsum = 0.0;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        lsum += exp(static_cast<double>(row_ptr[i]) - rmax);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        lsum += __shfl_down_sync(0xffffffffu, lsum, off);
+    }
+    if (lane == 0) s_sum[wid] = lsum;
+    __syncthreads();
+    if (tid == 0) {
+        double s = 0.0;
+        for (int w = 0; w < 8; ++w) s += s_sum[w];
+        s_lse = rmax + log(fmax(1e-30, s));
+        out->logprob = static_cast<float>(static_cast<double>(row_ptr[chosen]) - s_lse);
+        out->n_top = k;
+    }
+    __syncthreads();
+
+    // Pass 3: exact top-K (k <= 20) over L2-hot row, smallest index wins ties (matches CPU insertion sort)
+    for (uint8_t j = 0; j < k; ++j) {
+        float bv = -1e30f;
+        uint32_t bi = 0xffffffffu;
+        for (int i = tid; i < vocab; i += blockDim.x) {
+            bool skip = false;
+            for (uint8_t p = 0; p < j; ++p) {
+                if (static_cast<uint32_t>(i) == s_top_i[p]) { skip = true; break; }
+            }
+            if (skip) continue;
+            float v = row_ptr[i];
+            if (v > bv || (v == bv && static_cast<uint32_t>(i) < bi)) {
+                bv = v;
+                bi = static_cast<uint32_t>(i);
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            uint32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) {
+            s_max[wid] = bv;
+            s_idx[wid] = static_cast<int>(bi);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float wv = s_max[0];
+            uint32_t wi = static_cast<uint32_t>(s_idx[0]);
+            for (int w = 1; w < 8; ++w) {
+                float ov = s_max[w];
+                uint32_t oi = static_cast<uint32_t>(s_idx[w]);
+                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+            }
+            s_top_i[j] = wi;
+            out->top_ids[j] = wi;
+            out->top_lps[j] = static_cast<float>(static_cast<double>(wv) - s_lse);
+        }
+        __syncthreads();
+    }
+}
+
 // ============================================================================
 // Main Engine Class
 // ============================================================================
@@ -125,53 +226,30 @@ public:
         }
     }
 
+    zako_ipc::ZkipUdsClient::TokLogprobEntry* d_logprob_out = nullptr;
+
     void compute_row_logprobs(int row, int chosen, uint8_t n_top, zako_ipc::ZkipUdsClient::TokLogprobEntry& out) {
         out.logprob = 0.0f;
         out.n_top = 0;
-        if (!d_logits || !h_logits_pin || chosen < 0 || chosen >= VOCAB) return;
-        const size_t nbytes = (size_t)VOCAB * sizeof(float);
-        CUDA_CHECK(cudaMemcpyAsync(h_logits_pin, d_logits + (size_t)row * VOCAB, nbytes, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        float max_v = h_logits_pin[0];
-        for (int i = 1; i < VOCAB; ++i) {
-            if (h_logits_pin[i] > max_v) max_v = h_logits_pin[i];
+        if (!d_logits || chosen < 0 || chosen >= VOCAB) return;
+        if (!d_logprob_out) {
+            CUDA_CHECK(cudaMalloc(&d_logprob_out, sizeof(zako_ipc::ZkipUdsClient::TokLogprobEntry)));
         }
-        double sum_exp = 0.0;
-        for (int i = 0; i < VOCAB; ++i) {
-            sum_exp += std::exp((double)h_logits_pin[i] - (double)max_v);
-        }
-        const double lse = (double)max_v + std::log(std::max(1e-30, sum_exp));
-        out.logprob = static_cast<float>((double)h_logits_pin[chosen] - lse);
         const uint8_t k = n_top > zako_ipc::MAX_TOP_LOGPROBS ? zako_ipc::MAX_TOP_LOGPROBS : n_top;
-        out.n_top = k;
-        if (k > 0) {
-            float top_v[zako_ipc::MAX_TOP_LOGPROBS];
-            uint32_t top_i[zako_ipc::MAX_TOP_LOGPROBS];
-            for (uint8_t j = 0; j < k; ++j) { top_v[j] = -1e30f; top_i[j] = 0u; }
-            for (int i = 0; i < VOCAB; ++i) {
-                float v = h_logits_pin[i];
-                if (v > top_v[k - 1]) {
-                    int pos = (int)k - 1;
-                    while (pos > 0 && v > top_v[pos - 1]) {
-                        top_v[pos] = top_v[pos - 1];
-                        top_i[pos] = top_i[pos - 1];
-                        --pos;
-                    }
-                    top_v[pos] = v;
-                    top_i[pos] = (uint32_t)i;
-                }
-            }
-            for (uint8_t j = 0; j < k; ++j) {
-                out.top_ids[j] = top_i[j];
-                out.top_lps[j] = static_cast<float>((double)top_v[j] - lse);
-            }
-        }
+        zako_row_logprobs_kernel<<<1, 256, 0, stream>>>(
+            d_logits + (size_t)row * VOCAB, VOCAB, chosen, k, d_logprob_out);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpyAsync(
+            &out, d_logprob_out, sizeof(zako_ipc::ZkipUdsClient::TokLogprobEntry),
+            cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
     }
     int max_slots = 1;
     int bound_slot = 0;
 
     void bind_slot(int s) {
         if (s < 0 || s >= (int)slot_caches.size()) return;
+        if (s == bound_slot) return;
         if (bound_slot >= 0 && bound_slot < (int)slot_caches.size()) {
             slot_caches[bound_slot].seen_tokens = cache.seen_tokens;
             ple_cpu.get_ctx(slot_caches[bound_slot].ple_p0, slot_caches[bound_slot].ple_p1);

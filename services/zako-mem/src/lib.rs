@@ -38,18 +38,21 @@ impl MemoryRegistry {
 
     pub fn get_or_open(&self, id: &str) -> Result<Arc<RwLock<MemoryStore>>, MemError> {
         validate_memory_id(id)?;
-        if let Some(existing) = self.stores.read().unwrap().get(id).cloned() {
+        if let Some(existing) = self
+            .stores
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+        {
             return Ok(existing);
         }
-        let mut map = self.stores.write().unwrap();
-        if let Some(existing) = map.get(id).cloned() {
-            return Ok(existing);
-        }
+        // Perform synchronous disk I/O outside the global `stores` lock.
         let path = self.dir.join(format!("{id}.zmem"));
         let store = MemoryStore::open_or_create(path, id, self.default_budget_bytes)?;
         let arc = Arc::new(RwLock::new(store));
-        map.insert(id.to_owned(), Arc::clone(&arc));
-        Ok(arc)
+        let mut map = self.stores.write().unwrap_or_else(|e| e.into_inner());
+        Ok(Arc::clone(map.entry(id.to_owned()).or_insert(arc)))
     }
 
     /// Lock-free snapshot retrieval for a given memory namespace.
@@ -60,7 +63,10 @@ impl MemoryRegistry {
         params: &RetrievalParams,
     ) -> Result<RetrievalResult, MemError> {
         let store_lock = self.get_or_open(id)?;
-        let snap = store_lock.read().unwrap().snapshot();
+        let snap = store_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot();
         Ok(retrieve(&snap, query, params))
     }
 }

@@ -40,3 +40,9 @@ Zako separates inference into two layers: **native C++/CUDA engine binaries** (z
 - **`zako-glimmer` premature-EOS guard**: Prevents silent empty completions by rejecting/resampling premature `EOS`/`EOT` tokens emitted inside `<think>` or on the first post-`</think>` token while `answer_tokens == 0`.
 - **ZKIP v1 Embed Opcodes**: Backward-compatible `Opcode::Embed` (`0x07`) and `Opcode::EmbedResp` (`0x89`) in `services/zako-ipc`.
 - **Bounded Gateway Memory (`services/zako-mem`)**: 5-zone bounded `.zmem` store with atomic CAS + SHA-256 persistence, strict `U > T > A` trust ring, `A_commit` pin lane, BM25 + graph diffusion + Gram-Schmidt Log-Det diversity + LOO leverage eviction, and KV-prefix-safe injection.
+
+## v0.2.5 Engine & Gateway Additions
+
+- **GPU-side logprobs & fused cache resets (`zako-lamq14`, `zako-glimmer`)**: Replaced full-vocab D2H logit copies in `zako-lamq14` `compute_row_logprobs` and `zako-glimmer` `resample_without_eos` with warp-reduced GPU kernels (~168 B D2H), eliminated 14 heap copies on `EngineCache::bind_slot` via `std::array`, fused 81 `cudaMemsetAsync` calls into a single reset kernel, lifted `MoEGroupedGemmArgs`/`BatchDeqArgs` expert caps from 8 to 16, and wired `glimmer`/`muse` dispatch in `zako_main.cpp`.
+- **Concurrent dual-model worker accounting**: Corrected Gemma 4 26B-A4B hybrid KV fallback (`5L/2H/512d` + SWA per-slot budget) and scoped `SessionTracker::find_warm_node` by `model_key` so pinned `qwen4-35b-a3b` + `gemma-4-26b-a4b-it` co-reside safely on GB10 UMA.
+- **Multilingual search & hardened gateway memory**: Added Khmer/Thai/CJK overlapping character n-gram tokenization, zero-alloc FNV-1a char-slice hashing, saturating BM25 normalization, script-aware non-ASCII token estimation, `spawn_blocking` recall with `x-zako-memory-status` header, lock-free store open, nonce-isolated CAS temp files, and `/v1/memory/{id}` (`GET`/`POST`/`DELETE`) CRUD routes.

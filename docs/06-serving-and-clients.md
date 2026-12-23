@@ -85,8 +85,9 @@ Frontend and SDK clients should discover multimodal support dynamically from `GE
 
 - `logprobs` / `top_logprobs` (`0..=20`): Supported end-to-end on `/v1/chat/completions` (both non-streaming `choices[0].logprobs` and streaming SSE `choices[0].logprobs`) via zero-overhead `FLAG_LOGPROBS` IPC framing (`AddHeader._pad0` low byte + optional `Opcode::Tok` tail) with exact full-vocabulary `log_softmax` in both `zako-lamq14` and `zako-gemma4`. Returns `400` when `top_logprobs > 20` or `top_logprobs` is passed without `logprobs: true`; omitted entirely when disabled.
 
-## Prefix-Sticky Sessions, Embeddings & Opt-In Memory (`v0.2.4`)
+## Prefix-Sticky Sessions, Embeddings & Opt-In Memory (`v0.2.4`–`v0.2.5`)
 
-- Pass `X-Zako-Session-Id: <id>` on multi-turn agent or IDE requests to pin follow-up turns to the warm worker holding your KV prefix cache.
-- Call `POST /v1/embeddings` and `POST /v1/rerank` directly against `zako-fe` (`:8990`) using the same Bearer API key and RBAC policies as `/v1/chat/completions`.
-- Pass `X-Zako-Memory-Id: <namespace>` (when `ZAKO_MEM_DIR` is configured) for bounded, KV-prefix-safe cross-turn memory recall.
+- Pass `X-Zako-Session-Id: <id>` on multi-turn agent or IDE requests to pin follow-up turns to the warm worker holding your KV prefix cache (scoped per `model_key` so multi-model sessions never cross-pin).
+- Call `POST /v1/embeddings` and `POST /v1/rerank` directly against `zako-fe` (`:8990`) using the same Bearer API key and RBAC policies as `/v1/chat/completions` (supports Khmer, Thai, and CJK scripts via overlapping character n-grams).
+- Pass `X-Zako-Memory-Id: <namespace>` (when `ZAKO_MEM_DIR` is configured) for bounded, KV-prefix-safe cross-turn memory recall (`x-zako-memory-status: active|disabled`), and manage namespaces via `GET`/`POST`/`DELETE /v1/memory/{id}`.
+- **Concurrent Dual-Model Profile (GB10 128 GB UMA)**: Pin both `qwen4-35b-a3b` (`max_slots: 8`, `kv_pool_gib: 10.0`, `max_memory_gib: 48`) and `gemma-4-26b-a4b-it` (`max_slots: 8`, `max_seq: 65536`, `kv: "turbo4"`, `max_memory_gib: 44`) with worker `--max-memory-gib 92` to keep both models permanently resident under a `96 GiB` cgroup `MemoryHigh`.

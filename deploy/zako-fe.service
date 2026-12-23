@@ -10,7 +10,7 @@
 #   systemctl --user enable --now zako-fe.service
 #
 # Notes:
-#   - WorkingDirectory and ZAKO_WEB_DIR default to %h/gemini-workspace/zako. Override via drop-in
+#   - WorkingDirectory and ZAKO_WEB_DIR default to %h/zako. Override via drop-in
 #     if your checkout lives elsewhere.
 #   - Recommended behind Tailscale Serve/Funnel (or any reverse proxy): set
 #     ZAKO_FE_LISTEN=127.0.0.1:8990 and enable ZAKO_FE_TRUST_PROXY=1 (or pass
@@ -28,7 +28,7 @@ Wants=network-online.target
 UMask=0077
 Type=notify
 WatchdogSec=30
-WorkingDirectory=%h/gemini-workspace/zako
+WorkingDirectory=%h/zako
 
 # Default gateway & frontend parameters (override in ~/.config/zako/fe.env)
 Environment=ZAKO_FE_DEPLOY_ROOT=%h/.local/share/zako-fe
@@ -36,7 +36,7 @@ Environment=ZAKO_NO_NVME_WRITES=1
 Environment=ZAKO_FE_LISTEN=127.0.0.1:8990
 Environment=ZAKO_FE_WORKERS=http://127.0.0.1:8989
 Environment=ZAKO_ACCESS_DB=%h/.config/zako/access.db
-Environment=ZAKO_WEB_DIR=%h/gemini-workspace/zako/engines/zako/tools/zako_serving/web
+Environment=ZAKO_WEB_DIR=%h/zako/engines/zako/tools/zako_serving/web
 Environment=ZAKO_PROBE_INTERVAL_SECS=10
 Environment=ZAKO_FE_EXTRA_ARGS=
 EnvironmentFile=-%h/.config/zako/fe.env

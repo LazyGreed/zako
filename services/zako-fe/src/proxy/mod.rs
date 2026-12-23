@@ -73,6 +73,198 @@ pub async fn handle_anthropic_count_tokens(
     json_response(StatusCode::OK, json!({ "input_tokens": input_tokens }).to_string())
 }
 
+pub async fn handle_memory_api(
+    state: Arc<FeState>,
+    method: Method,
+    memory_id: String,
+    orig_headers: HeaderMap,
+    body_bytes: Bytes,
+) -> Response<RespBody> {
+    if let Some(ref auth) = state.auth {
+        if let Err(err) = authenticate_request(auth, &orig_headers, AuthRequirements::default()) {
+            return auth_err_response(err);
+        }
+    }
+    let Some(ref reg) = state.memory else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_envelope(
+                "memory store is not enabled on this gateway",
+                "service_unavailable",
+                None,
+                "memory_disabled",
+            ),
+        );
+    };
+    if let Err(e) = zako_mem::validate_memory_id(&memory_id) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            error_envelope(e.to_string(), "invalid_request_error", Some("id"), "invalid_memory_id"),
+        );
+    }
+    let reg = Arc::clone(reg);
+    match method {
+        Method::GET => {
+            let res = tokio::task::spawn_blocking(move || {
+                let lock = reg.get_or_open(&memory_id)?;
+                let snap = lock.read().unwrap_or_else(|e| e.into_inner()).snapshot();
+                Ok::<_, zako_mem::MemError>(snap)
+            })
+            .await;
+            match res {
+                Ok(Ok(snap)) => json_response(
+                    StatusCode::OK,
+                    json!({
+                        "id": snap.id,
+                        "rev": snap.rev,
+                        "budget_bytes": snap.budget_bytes,
+                        "records": snap.records,
+                        "edges": snap.edges,
+                    })
+                    .to_string(),
+                ),
+                Ok(Err(e)) => json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    error_envelope(e.to_string(), "server_error", None, "memory_error"),
+                ),
+                Err(e) => json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    error_envelope(e.to_string(), "server_error", None, "memory_task_error"),
+                ),
+            }
+        }
+        Method::POST => {
+            let payload: Value = match serde_json::from_slice::<Value>(&body_bytes) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        error_envelope(
+                            "invalid JSON object in request body",
+                            "invalid_request_error",
+                            None,
+                            "invalid_json",
+                        ),
+                    );
+                }
+            };
+            let key = payload.get("key").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            if key.trim().is_empty() || text.trim().is_empty() {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    error_envelope(
+                        "key and text must be non-empty",
+                        "invalid_request_error",
+                        Some("key"),
+                        "invalid_memory_record",
+                    ),
+                );
+            }
+            let trust = match payload.get("trust").and_then(|v| v.as_str()) {
+                Some("user") => zako_mem::TrustTier::User,
+                Some("tool") | Some("trusted") => zako_mem::TrustTier::Tool,
+                _ => zako_mem::TrustTier::Assistant,
+            };
+            let zone = match payload.get("zone").and_then(|v| v.as_str()) {
+                Some("user_rules") => zako_mem::Zone::UserRules,
+                Some("trusted_facts") => zako_mem::Zone::TrustedFacts,
+                Some("a_commit") => zako_mem::Zone::ACommit,
+                _ => zako_mem::Zone::AssistantScratch,
+            };
+            let pinned = payload.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+            let entities: Vec<String> = payload
+                .get("entities")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let res = tokio::task::spawn_blocking(move || {
+                let lock = reg.get_or_open(&memory_id)?;
+                let mut store = lock.write().unwrap_or_else(|e| e.into_inner());
+                let prev_rev = store.rev();
+                let rec = zako_mem::MemoryRecord::new(key, text, trust, zone, pinned, entities, 0);
+                let outcome = store.commit(rec)?;
+                let _ = store.save_cas(prev_rev)?;
+                Ok::<_, zako_mem::MemError>(outcome)
+            })
+            .await;
+            match res {
+                Ok(Ok(outcome)) => json_response(
+                    StatusCode::OK,
+                    json!({
+                        "record_id": outcome.record_id,
+                        "rev": outcome.rev,
+                        "evicted_count": outcome.evicted_count,
+                        "total_bytes": outcome.total_bytes,
+                    })
+                    .to_string(),
+                ),
+                Ok(Err(e)) => json_response(
+                    StatusCode::BAD_REQUEST,
+                    error_envelope(e.to_string(), "invalid_request_error", None, "memory_commit_error"),
+                ),
+                Err(e) => json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    error_envelope(e.to_string(), "server_error", None, "memory_task_error"),
+                ),
+            }
+        }
+        Method::DELETE => {
+            let record_id = serde_json::from_slice::<Value>(&body_bytes)
+                .ok()
+                .and_then(|v| v.get("record_id").and_then(|id| id.as_u64()));
+            let Some(record_id) = record_id else {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    error_envelope(
+                        "record_id (u64) is required in JSON body",
+                        "invalid_request_error",
+                        Some("record_id"),
+                        "missing_record_id",
+                    ),
+                );
+            };
+            let res = tokio::task::spawn_blocking(move || {
+                let lock = reg.get_or_open(&memory_id)?;
+                let mut store = lock.write().unwrap_or_else(|e| e.into_inner());
+                let prev_rev = store.rev();
+                let deleted = store.delete_record(record_id)?;
+                if deleted {
+                    let _ = store.save_cas(prev_rev)?;
+                }
+                Ok::<_, zako_mem::MemError>((deleted, store.rev()))
+            })
+            .await;
+            match res {
+                Ok(Ok((true, rev))) => json_response(
+                    StatusCode::OK,
+                    json!({ "deleted": true, "record_id": record_id, "rev": rev }).to_string(),
+                ),
+                Ok(Ok((false, _))) => json_response(
+                    StatusCode::NOT_FOUND,
+                    error_envelope("memory record not found", "invalid_request_error", Some("record_id"), "not_found"),
+                ),
+                Ok(Err(e)) => json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    error_envelope(e.to_string(), "server_error", None, "memory_delete_error"),
+                ),
+                Err(e) => json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    error_envelope(e.to_string(), "server_error", None, "memory_task_error"),
+                ),
+            }
+        }
+        _ => json_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            error_envelope("method not allowed", "invalid_request_error", None, "method_not_allowed"),
+        ),
+    }
+}
+
 fn dispatch_error(error: DispatchError) -> Response<RespBody> {
     let (status, message, err_type, code, retry_after) = match error {
         DispatchError::Full => (
@@ -719,6 +911,7 @@ pub async fn handle_inference(
 
     // Track 3: strictly opt-in bounded gateway memory (`X-Zako-Memory-Id`).
     // Zero overhead when the header is absent.
+    let mut memory_status: Option<&'static str> = None;
     if let Some(raw_mid) = headers
         .get("x-zako-memory-id")
         .and_then(|v| v.to_str().ok())
@@ -736,18 +929,33 @@ pub async fn handle_inference(
                 ),
             );
         }
-        if let (Some(reg), Some(val)) = (&state.memory, parsed_forward.as_mut()) {
-            if let Some(query) = zako_mem::assemble::extract_latest_user_query(val) {
-                if let Ok(recalled) = reg.recall(raw_mid, &query, &zako_mem::RetrievalParams::default()) {
-                    if !recalled.items.is_empty()
-                        && zako_mem::assemble::inject_into_openai_value(val, &recalled.items)
-                    {
-                        if let Ok(bytes) = serde_json::to_vec(val) {
-                            forward_bytes = Bytes::from(bytes);
+        match (&state.memory, parsed_forward.as_mut()) {
+            (None, _) => {
+                memory_status = Some("disabled");
+            }
+            (Some(reg), Some(val)) => {
+                if let Some(query) = zako_mem::assemble::extract_latest_user_query(val) {
+                    let reg = Arc::clone(reg);
+                    let mid = raw_mid.to_owned();
+                    let recalled = tokio::task::spawn_blocking(move || {
+                        reg.recall(&mid, &query, &zako_mem::RetrievalParams::default())
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    if let Some(recalled) = recalled {
+                        if !recalled.items.is_empty()
+                            && zako_mem::assemble::inject_into_openai_value(val, &recalled.items)
+                        {
+                            if let Ok(bytes) = serde_json::to_vec(val) {
+                                forward_bytes = Bytes::from(bytes);
+                                memory_status = Some("active");
+                            }
                         }
                     }
                 }
             }
+            (Some(_), None) => {}
         }
     }
     let model_ref = requested_model.as_deref().unwrap_or("");
@@ -988,6 +1196,9 @@ pub async fn handle_inference(
                             .header(CACHE_CONTROL, "no-cache, no-transform")
                             .header("x-accel-buffering", "no")
                             .header("x-zako-node", node.name.as_str());
+                        if let Some(st) = memory_status {
+                            out_builder = out_builder.header("x-zako-memory-status", st);
+                        }
                         let keepalive = (state.config.sse_keepalive_secs > 0)
                             .then(|| Duration::from_secs(state.config.sse_keepalive_secs));
                         let body = TranslatedSseBody::passthrough(
@@ -1035,10 +1246,14 @@ pub async fn handle_inference(
                         &mut lease,
                         &mut quota,
                     );
-                    return Response::builder()
+                    let mut b = Response::builder()
                         .status(status)
                         .header(CONTENT_TYPE, "application/json")
-                        .header("x-zako-node", node.name.as_str())
+                        .header("x-zako-node", node.name.as_str());
+                    if let Some(st) = memory_status {
+                        b = b.header("x-zako-memory-status", st);
+                    }
+                    return b
                         .body(Full::new(body_bytes).map_err(|n| match n {}).boxed())
                         .expect("valid json response");
                 }
@@ -1070,14 +1285,16 @@ pub async fn handle_inference(
                     .with_quota(quota.take())
                     .with_metrics(Arc::clone(&state.metrics), upstream_started)
                     .with_keepalive(keepalive);
-                    return Response::builder()
+                    let mut b = Response::builder()
                         .status(StatusCode::OK)
                         .header(CONTENT_TYPE, "text/event-stream")
                         .header(CACHE_CONTROL, "no-cache, no-transform")
                         .header("x-accel-buffering", "no")
-                        .header("x-zako-node", node.name.as_str())
-                        .body(body.boxed())
-                        .expect("valid translated sse response");
+                        .header("x-zako-node", node.name.as_str());
+                    if let Some(st) = memory_status {
+                        b = b.header("x-zako-memory-status", st);
+                    }
+                    return b.body(body.boxed()).expect("valid translated sse response");
                 }
 
                 state.metrics.observe_upstream_ttft(upstream_started.elapsed());
@@ -1135,7 +1352,14 @@ pub async fn handle_inference(
                     ProtocolKind::Gemini => openai_to_gemini_response(&oai_resp),
                     ProtocolKind::OpenAi => oai_resp,
                 };
-                return json_response(StatusCode::OK, translated.to_string());
+                let mut resp = json_response(StatusCode::OK, translated.to_string());
+                if let Some(st) = memory_status {
+                    resp.headers_mut().insert(
+                        "x-zako-memory-status",
+                        hyper::header::HeaderValue::from_static(st),
+                    );
+                }
+                return resp;
             }
             Err(e) => {
                 let now_err = unix_now_f64();

@@ -907,7 +907,16 @@ impl ClusterState {
 
                 // 1. Strict sticky routing for warm follow-up turns: never escape to a cold node
                 // while the warm node is healthy, non-draining, non-excluded, and capable.
-                if let Some(warm_name) = inner.sessions.find_warm_node(prefix_hash, now) {
+                let lookup_model_key = eligible
+                    .iter()
+                    .filter_map(|name| inner.nodes.get(name)?.normalized_model_key(model))
+                    .next()
+                    .unwrap_or_else(|| model.to_ascii_lowercase());
+                if let Some(warm_name) =
+                    inner
+                        .sessions
+                        .find_warm_node(&lookup_model_key, prefix_hash, now)
+                {
                     if eligible.iter().any(|e| e == &warm_name) {
                         let warm_node = inner.nodes.get(&warm_name).unwrap().clone();
                         if node_has_slot(&inner, &warm_node) {

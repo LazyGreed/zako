@@ -8,7 +8,7 @@ hardware: RTX 5070 Ti 16GB (sm_120a, 70 SMs)
 receipts: engines/blackwell_q4km/csrc/kernels_iq_sm86.cuh
 ---
 
-> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#hardware) covers hardware-aware specialization.
+> **Research companion:** [Inference Under Constraint](../website/public/research/inference-under-constraint.html#hardware) covers hardware-aware specialization.
 
 ## Technique & Audit
 - `k_gdn_recurrence_iq` already keeps each thread's `float S[8]` slice of the `128x128` recurrent state in FP32 registers across the `B`-token loop (`float4` load once, store once), tiling `128` V-rows across `16` blocks × `32` V-heads = **`512` CTAs** (`7.3` CTAs/SM on 70-SM RTX 5070 Ti).

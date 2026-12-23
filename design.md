@@ -1,6 +1,6 @@
 # Design System — Living Notebook
 
-A reusable visual and interaction specification derived from [kosal.dev / Living Notebook](https://github.com/LazyGreed/lazygreed.github.io). Apply this system to websites, product interfaces, documentation, developer tools, and research publications without importing portfolio-specific content.
+A reusable visual and interaction specification derived from [Living Notebook](https://github.com/LazyGreed/lazygreed.github.io). Apply this system to websites, product interfaces, documentation, developer tools, and research publications without importing portfolio-specific content.
 
 ## 1. Design direction
 

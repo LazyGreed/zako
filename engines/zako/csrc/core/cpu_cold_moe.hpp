@@ -152,7 +152,7 @@ static inline float hsum_ps_avx(__m256 v) {
     return _mm_cvtss_f32(lo);
 }
 
-// Fast Q4_K dot product using Intel i7-14700F AVX-VNNI (vpdpbusd) with pre-unpacked float x_d/x_s
+// Fast Q4_K dot product using x86_64 AVX-VNNI (vpdpbusd) with pre-unpacked float x_d/x_s
 static inline void cpu_dot_q4k_row_multi_fast(
     const CpuBlockQ4K* __restrict__ w,
     const int8_t* const* __restrict__ xqs,   // [M] -> [nb*8 * 32] contiguous int8

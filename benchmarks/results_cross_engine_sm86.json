@@ -4,7 +4,7 @@
   "trials": 1,
   "provenance": {
     "timestamp_utc": "2026-12-14T06:46:34Z",
-    "hostname": "rtx3050-host",
+    "hostname": "redacted",
     "python_version": "3.14.0",
     "git": {
       "commit": "1904e28b72ce99269b624843b837c0435c4e08d8",
@@ -14,21 +14,14 @@
     "gpu": {
       "detected": true,
       "name": "NVIDIA GeForce RTX 3050 6GB Laptop GPU",
-      "driver_version": "620.85.02",
       "cuda_version": "13.5",
       "compute_capability": "8.6",
       "sm_arch": "sm_86",
       "vram_total_mib": 6144.0,
-      "clocks_sm_max_mhz": 2100.0,
-      "clocks_mem_max_mhz": 7001.0,
-      "power_limit_w": null,
       "integrated": false
     },
     "cpu": {
-      "model": "12th Gen Intel(R) Core(TM) i5-12450HX",
-      "arch": "x86_64",
-      "logical_cores": 12,
-      "host_ram_total_mib": 19698.3
+      "arch": "x86_64"
     },
     "model": {
       "path": "models/Cyber-Q4_K_M/cyber_q4km.q4iq",

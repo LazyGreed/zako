@@ -4,11 +4,11 @@ name: Hybrid GDDR7 Hot-Expert + AVX-VNNI Cold-Expert MoE Offload
 category: moe
 verdict: kept
 waves: Waves 1-75
-hardware: RTX 5070 Ti 16GB (sm_120a) + Core i7-14700F (12 physical cores, AVX-VNNI)
+hardware: RTX 5070 Ti 16GB (sm_120a) + x86_64 AVX-VNNI CPU (12 physical cores, AVX-VNNI)
 receipts: benchmarks/wave109_lpt_ple_overlap_n3.json
 ---
 
-> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#memory) covers tiered expert residency.
+> **Research companion:** [Inference Under Constraint](../website/public/research/inference-under-constraint.html#memory) covers tiered expert residency.
 
 ## Problem
 `Qwen4-35B-A3B-Cyber-Q4_K_M.gguf` (32.89 GB) exceeds 16 GB VRAM under a strict `<= 70%` (`11,412 MiB`) global VRAM cap and `<= 15 GiB` host RAM cap.

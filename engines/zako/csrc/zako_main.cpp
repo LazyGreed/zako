@@ -21,11 +21,12 @@ static void print_usage() {
         "zako — Unified Native C++/CUDA Engine for Qwen4-35B-A3B (sm_86 + sm_120a)\n"
         "Usage:\n"
         "  zako --model <model.q4iq | lamq14_dir_with_manifest.json> [options...]\n"
-        "  zako --backend <core|cyber|lamq13|lamq14|gemma4> [options...]\n"
+        "  zako --backend <core|cyber|lamq13|lamq14|gemma4|glimmer> [options...]\n"
         "\nBackends:\n"
-        "  core / cyber / lamq13  -> zako-core   (Cyber Q4_K_M + LAMQ 5.3-13.5GB rtr3/rtr4, sm_86 & sm_120a)\n"
-        "  gemma4 / gemma         -> zako-gemma4 (Gemma 4 NVFP4)\n"
-        "  lamq14 / lamq          -> zako-lamq14 (LAMQ 14.7GB 262K safetensors mmap, sm_120a Blackwell)\n"
+        "  core / cyber / lamq13  -> zako-core    (Cyber Q4_K_M + LAMQ 5.3-13.5GB rtr3/rtr4, sm_86 & sm_120a)\n"
+        "  gemma4 / gemma         -> zako-gemma4  (Gemma 4 NVFP4)\n"
+        "  glimmer / muse         -> zako-glimmer (Muse Glimmer 1.5 NVFP4)\n"
+        "  lamq14 / lamq          -> zako-lamq14  (LAMQ 14.7GB 262K safetensors mmap, sm_120a Blackwell)\n"
     );
 }
 
@@ -85,13 +86,17 @@ int main(int argc, char** argv) {
 
     const bool use_lamq14 = (backend == "lamq14" || backend == "lamq");
     const bool use_gemma4 = (backend == "gemma4" || backend == "gemma");
+    const bool use_glimmer = (backend == "glimmer" || backend == "muse");
     const bool use_core = (backend == "core" || backend == "cyber" || backend == "lamq13");
-    if (!use_lamq14 && !use_gemma4 && !use_core) {
+    if (!use_lamq14 && !use_gemma4 && !use_glimmer && !use_core) {
         fprintf(stderr, "[zako] Unknown backend: %s\n", backend.c_str());
         return 2;
     }
     fs::path self_dir = fs::canonical("/proc/self/exe").parent_path();
-    fs::path bin_path = self_dir / (use_lamq14 ? "zako-lamq14" : use_gemma4 ? "zako-gemma4" : "zako-core");
+    fs::path bin_path = self_dir / (use_lamq14 ? "zako-lamq14"
+                                    : use_gemma4 ? "zako-gemma4"
+                                    : use_glimmer ? "zako-glimmer"
+                                    : "zako-core");
 
     if (!fs::exists(bin_path)) {
         fprintf(stderr,
@@ -99,6 +104,7 @@ int main(int argc, char** argv) {
             "  Hint: %s\n",
             bin_path.c_str(),
             use_lamq14 ? "zako-lamq14 requires Blackwell sm_120a (`make -C engines/zako lamq14 ARCH=sm_120a`)."
+                       : use_glimmer ? "zako-glimmer requires Blackwell sm_120*/sm_121* (`make -C engines/zako glimmer`)."
                        : "Build with `make -C engines/zako`.");
         return 127;
     }
@@ -108,7 +114,7 @@ int main(int argc, char** argv) {
 
     for (size_t i = 0; i < raw_args.size(); ++i) {
         const std::string& a = raw_args[i];
-        if (use_gemma4) {
+        if (use_gemma4 || use_glimmer) {
             if (a == "--model-dir") { exec_args.push_back("--model"); continue; }
             if (a == "--ids") { exec_args.push_back("--prompt-ids"); continue; }
             if (a == "--max-tokens") { exec_args.push_back("--max-new"); continue; }

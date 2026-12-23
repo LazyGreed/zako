@@ -4,7 +4,7 @@
   "trials": 3,
   "provenance": {
     "timestamp_utc": "2026-12-14T06:43:47Z",
-    "hostname": "rtx5070ti-host",
+    "hostname": "redacted",
     "python_version": "3.14.7",
     "git": {
       "commit": "1904e28b72ce99269b624843b837c0435c4e08d8",
@@ -14,21 +14,14 @@
     "gpu": {
       "detected": true,
       "name": "NVIDIA GeForce RTX 5070 Ti",
-      "driver_version": "617.42",
       "cuda_version": "12.9",
       "compute_capability": "12.0",
       "sm_arch": "sm_120a",
       "vram_total_mib": 16303.0,
-      "clocks_sm_max_mhz": 3090.0,
-      "clocks_mem_max_mhz": 14001.0,
-      "power_limit_w": 300.0,
       "integrated": false
     },
     "cpu": {
-      "model": "Intel(R) Core(TM) i7-14700F",
-      "arch": "x86_64",
-      "logical_cores": 28,
-      "host_ram_total_mib": 48170.7
+      "arch": "x86_64"
     },
     "model": {
       "path": "models/Qwen4-35B-A3B-LookAtMyQuant-14.7GB",

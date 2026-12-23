@@ -1172,7 +1172,7 @@ __global__ void qwen4_replicate_emb_kernel(
 // ============================================================================
 struct BatchDeqArgs {
     int n;
-    int e[8];
+    int e[16];
 };
 
 // Wave 10B: Fused Batched RTR3/RTR4 Expert Dequant -> BF16 [batch, M, N_DIM] in 1 launch!
@@ -1965,9 +1965,9 @@ __global__ void qwen4_scatter_logits_chunk_kernel(
 struct MoEGroupedGemmArgs {
     int n_exps;
     int total_n_tiles;
-    int st[8];
-    int c[8];
-    int tile_off[9];
+    int st[16];
+    int c[16];
+    int tile_off[17];
 };
 
 template<int M_OUT, int K_DIM, int BM_OUT, int BN_TOK, int STAGES>
@@ -1988,7 +1988,7 @@ __global__ __launch_bounds__((BM_OUT / 32) * 64, (BM_OUT == 64) ? 4 : 3) void la
     // Constant-indexed selection keeps args in constant memory -> STACK:0 LOCAL:0!
     int k_exp = 0, st_k = args.st[0], N_k = args.c[0], t_off = 0;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 16; ++i) {
         if (i < args.n_exps && nt_global >= args.tile_off[i] && nt_global < args.tile_off[i + 1]) {
             k_exp = i;
             st_k = args.st[i];

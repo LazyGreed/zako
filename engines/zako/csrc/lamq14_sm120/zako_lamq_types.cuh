@@ -1,7 +1,49 @@
 #pragma once
 // Sampling/logits CUDA kernels, host/GPU allocation helpers, quantized weight/layer structs, and EngineCache.
 
+#include <array>
+
 static constexpr int SAMPLE_CAND_CAP = 2048;
+
+struct EngineCacheResetArgs {
+    void* gdn_conv[40];
+    void* gdn_rec[40];
+    void* ple_conv;
+    void* qsa_k_raw[10];
+    void* qsa_k_cmp[10];
+    size_t qsa_cmp_bytes;
+};
+
+// Grid: (101), Block: (256). Fuses 81 separate cudaMemsetAsync launches into 1 launch.
+// All allocations are cudaMalloc (256B aligned) and all sizes are multiples of 256B.
+__global__ void lamq_reset_engine_cache_kernel(EngineCacheResetArgs args) {
+    const int bid = blockIdx.x;
+    void* dst = nullptr;
+    size_t nbytes = 0;
+    if (bid < 40) {
+        dst = args.gdn_conv[bid];
+        nbytes = 3ULL * 8192ULL * 2ULL;
+    } else if (bid < 80) {
+        dst = args.gdn_rec[bid - 40];
+        nbytes = 32ULL * 128ULL * 128ULL * 4ULL;
+    } else if (bid == 80) {
+        dst = args.ple_conv;
+        nbytes = 9ULL * 8192ULL * 2ULL;
+    } else if (bid < 91) {
+        dst = args.qsa_k_raw[bid - 81];
+        nbytes = 128ULL * 128ULL * 2ULL;
+    } else {
+        dst = args.qsa_k_cmp[bid - 91];
+        nbytes = args.qsa_cmp_bytes;
+    }
+    if (!dst || nbytes == 0) return;
+    uint4* dst4 = reinterpret_cast<uint4*>(dst);
+    const size_t n_vec4 = nbytes >> 4;
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+    for (size_t i = threadIdx.x; i < n_vec4; i += blockDim.x) {
+        dst4[i] = zero;
+    }
+}
 
 __global__ void qwen4_topk32_init_sm120_kernel(
     float* __restrict__ top_v,
@@ -396,8 +438,8 @@ struct EngineCache {
     size_t kv_bpt() const { return kv_mode == 3 ? 128ULL : 256ULL; }
 
     // GDN states (30 layers)
-    std::vector<__nv_bfloat16*> gdn_conv; // [3, 8192]
-    std::vector<float*> gdn_rec;          // [32, 128, 128]
+    std::array<__nv_bfloat16*, 40> gdn_conv{}; // [3, 8192]
+    std::array<float*, 40> gdn_rec{};          // [32, 128, 128]
 
     // PLE conv state (layer 1: st_len = 3 * 3 = 9)
     __nv_bfloat16* ple_conv = nullptr; // [9, 8192]
@@ -405,22 +447,22 @@ struct EngineCache {
     int64_t ple_p1 = 248044;
 
     // FullAttn KV (10 layers, Two-Tier: Tier 0 GDDR7 VRAM [0..kv_vram_cap) + Tier 1 Pinned Host UVA [kv_vram_cap..max_seq))
-    std::vector<int8_t*> k_q8;      // [2, kv_vram_cap, 256] (VRAM)
-    std::vector<__half*> k_sc;      // [2, kv_vram_cap, 8]
-    std::vector<int8_t*> v_q8;      // [2, kv_vram_cap, 256]
-    std::vector<__half*> v_sc;      // [2, kv_vram_cap, 8]
-    std::vector<int8_t*> k_q8_uva;  // [2, kv_uva_cap, 256] (Pinned Host UVA)
-    std::vector<__half*> k_sc_uva;
-    std::vector<int8_t*> v_q8_uva;
-    std::vector<__half*> v_sc_uva;
-    std::vector<int8_t*> k_q8_uva_dev;
-    std::vector<__half*> k_sc_uva_dev;
-    std::vector<int8_t*> v_q8_uva_dev;
-    std::vector<__half*> v_sc_uva_dev;
+    std::array<int8_t*, 10> k_q8{};      // [2, kv_vram_cap, 256] (VRAM)
+    std::array<__half*, 10> k_sc{};      // [2, kv_vram_cap, 8]
+    std::array<int8_t*, 10> v_q8{};      // [2, kv_vram_cap, 256]
+    std::array<__half*, 10> v_sc{};      // [2, kv_vram_cap, 8]
+    std::array<int8_t*, 10> k_q8_uva{};  // [2, kv_uva_cap, 256] (Pinned Host UVA)
+    std::array<__half*, 10> k_sc_uva{};
+    std::array<int8_t*, 10> v_q8_uva{};
+    std::array<__half*, 10> v_sc_uva{};
+    std::array<int8_t*, 10> k_q8_uva_dev{};
+    std::array<__half*, 10> k_sc_uva_dev{};
+    std::array<int8_t*, 10> v_q8_uva_dev{};
+    std::array<__half*, 10> v_sc_uva_dev{};
 
     // QSA indexer states (10 layers, GPU VRAM)
-    std::vector<__nv_bfloat16*> qsa_k_raw; // [16, 128]
-    std::vector<__nv_bfloat16*> qsa_k_cmp; // [max_groups, 128]
+    std::array<__nv_bfloat16*, 10> qsa_k_raw{}; // [16, 128]
+    std::array<__nv_bfloat16*, 10> qsa_k_cmp{}; // [max_groups, 128]
 
     void init(int cap, int req_kv_mode = 1, int kv_vram_cap_override = -1, int kv_uva_cap_override = -1) {
         max_seq = cap;
@@ -428,8 +470,8 @@ struct EngineCache {
         ple_p0 = 248044;
         ple_p1 = 248044;
         kv_mode = req_kv_mode;
-        gdn_conv.resize(40, nullptr);
-        gdn_rec.resize(40, nullptr);
+        gdn_conv.fill(nullptr);
+        gdn_rec.fill(nullptr);
         for (int i = 0; i < 40; ++i) {
             if ((i % 4) != 3) {
                 gdn_conv[i] = (__nv_bfloat16*)gpu_alloc_zero(3 * 8192 * 2);
@@ -438,13 +480,13 @@ struct EngineCache {
         }
         ple_conv = (__nv_bfloat16*)gpu_alloc_zero(9 * 8192 * 2);
 
-        k_q8.resize(10, nullptr); k_sc.resize(10, nullptr);
-        v_q8.resize(10, nullptr); v_sc.resize(10, nullptr);
-        k_q8_uva.resize(10, nullptr); k_sc_uva.resize(10, nullptr);
-        v_q8_uva.resize(10, nullptr); v_sc_uva.resize(10, nullptr);
-        k_q8_uva_dev.resize(10, nullptr); k_sc_uva_dev.resize(10, nullptr);
-        v_q8_uva_dev.resize(10, nullptr); v_sc_uva_dev.resize(10, nullptr);
-        qsa_k_raw.resize(10); qsa_k_cmp.resize(10);
+        k_q8.fill(nullptr); k_sc.fill(nullptr);
+        v_q8.fill(nullptr); v_sc.fill(nullptr);
+        k_q8_uva.fill(nullptr); k_sc_uva.fill(nullptr);
+        v_q8_uva.fill(nullptr); v_sc_uva.fill(nullptr);
+        k_q8_uva_dev.fill(nullptr); k_sc_uva_dev.fill(nullptr);
+        v_q8_uva_dev.fill(nullptr); v_sc_uva_dev.fill(nullptr);
+        qsa_k_raw.fill(nullptr); qsa_k_cmp.fill(nullptr);
 
         // Two-Tier KV Cache: keep first 65,536 positions in 896 GB/s GDDR7 VRAM (680 MiB), overflow [64K..max_seq) to pinned host UVA!
         // Keeps 0..64K prefill 100% in GDDR7 VRAM while reclaiming 680 MiB (+128 MiB RoPE = 808 MiB) to boost MoE residency 54.2% -> ~61%!
@@ -491,18 +533,26 @@ struct EngineCache {
     }
 
     void reset(cudaStream_t stream) {
+        const int prev_seen_tokens = seen_tokens;
         seen_tokens = 0;
         ple_p0 = 248044;
         ple_p1 = 248044;
+        const int cmp_groups = (prev_seen_tokens > 0)
+            ? std::min(max_groups, (prev_seen_tokens + 3) / 4)
+            : max_groups;
+        EngineCacheResetArgs args{};
         for (int i = 0; i < 40; ++i) {
-            if (gdn_conv[i]) CUDA_CHECK(cudaMemsetAsync(gdn_conv[i], 0, 3 * 8192 * 2, stream));
-            if (gdn_rec[i]) CUDA_CHECK(cudaMemsetAsync(gdn_rec[i], 0, 32 * 128 * 128 * 4, stream));
+            args.gdn_conv[i] = gdn_conv[i];
+            args.gdn_rec[i] = gdn_rec[i];
         }
-        CUDA_CHECK(cudaMemsetAsync(ple_conv, 0, 9 * 8192 * 2, stream));
+        args.ple_conv = ple_conv;
         for (int fi = 0; fi < 10; ++fi) {
-            CUDA_CHECK(cudaMemsetAsync(qsa_k_raw[fi], 0, 128 * 128 * 2, stream));
-            CUDA_CHECK(cudaMemsetAsync(qsa_k_cmp[fi], 0, (size_t)max_groups * 128 * 2, stream));
+            args.qsa_k_raw[fi] = qsa_k_raw[fi];
+            args.qsa_k_cmp[fi] = qsa_k_cmp[fi];
         }
+        args.qsa_cmp_bytes = (size_t)cmp_groups * 128ULL * 2ULL;
+        lamq_reset_engine_cache_kernel<<<101, 256, 0, stream>>>(args);
+        CUDA_CHECK(cudaGetLastError());
     }
 };
 

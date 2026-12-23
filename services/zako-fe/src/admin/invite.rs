@@ -948,7 +948,7 @@ mod tests {
             total_completion_tokens: 0,
             created_at: now,
             last_seen_at: None,
-            email: Some("boss@zako.si".into()),
+            email: Some("boss@example.com".into()),
             password_hash: None,
             must_change_password: false,
             total_errors: 0,

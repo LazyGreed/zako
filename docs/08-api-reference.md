@@ -75,12 +75,13 @@ Non-waking probe (never triggers lazy model loads). When auth is configured on `
 | `502` / `503` / `504` | Upstream worker unreachable, unhealthy/draining, or timed out |
 | `507` | Insufficient GPU/host memory (`507 Insufficient Storage`): `zako-fe` automatically fails over to another eligible worker when available, and preserves `507` to the caller if all workers are memory-exhausted |
 
-## Embeddings & Reranking (`v0.2.4`)
+## Embeddings & Reranking (`v0.2.4`–`v0.2.5`)
 
-- `POST /v1/embeddings` — OpenAI-compatible embeddings endpoint (`input`: string or array of strings, optional `dimensions` in `1..=4096` defaulting to `384`, `encoding_format`: `"float"` or `"base64"`). Served natively in Rust on every `zako-worker` via deterministic feature-hashed subword L2-normalized vectors, with ZKIP v1 `Opcode::Embed` (`0x07`) / `EmbedResp` (`0x89`) hooks for dedicated `zako-embed` weight backends.
-- `POST /v1/rerank` — Cohere/vLLM-compatible reranker (`query`, `documents` as strings or `{"text": "..."}` objects, optional `top_n`, `return_documents`). Scores via Okapi BM25 blended with subword cosine and character-trigram overlap.
+- `POST /v1/embeddings` — OpenAI-compatible embeddings endpoint (`input`: string or array of strings, optional `dimensions` in `1..=4096` defaulting to `384`, `encoding_format`: `"float"` or `"base64"`). Served natively in Rust on every `zako-worker` via deterministic feature-hashed subword L2-normalized vectors with Khmer/Thai/CJK overlapping character n-grams and zero vectors for empty inputs, plus ZKIP v1 `Opcode::Embed` (`0x07`) / `EmbedResp` (`0x89`) hooks for dedicated `zako-embed` weight backends.
+- `POST /v1/rerank` — Cohere/vLLM-compatible reranker (`query`, `documents` as strings or `{"text": "..."}` objects, optional `top_n`, `return_documents`). Scores via saturating Okapi BM25 (`r / (r + 1)`) blended with subword cosine and character-trigram overlap.
 
-## Session Affinity & Opt-In Gateway Memory Headers (`v0.2.4`)
+## Session Affinity & Opt-In Gateway Memory (`v0.2.4`–`v0.2.5`)
 
-- `X-Zako-Session-Id` — Optional session routing header. Takes precedence over `prompt_cache_key` and leading-512B prefix hashing to keep multi-turn chats pinned to a warm worker for higher KV prefix-cache hit rates.
-- `X-Zako-Memory-Id` — Optional bounded memory namespace (`[A-Za-z0-9._-]{1,64}`). When `ZAKO_MEM_DIR` is enabled on `zako-fe`, recalls bounded trust-ranked (`U > T > A`) context and injects it KV-prefix-safely before the final `user` turn. Stripped before forwarding to workers; zero overhead when omitted.
+- `X-Zako-Session-Id` — Optional session routing header (scoped by `model_key`). Takes precedence over `prompt_cache_key` and leading-512B prefix hashing to keep multi-turn chats pinned to a warm worker for higher KV prefix-cache hit rates.
+- `X-Zako-Memory-Id` — Optional bounded memory namespace (`[A-Za-z0-9._-]{1,64}`). When `ZAKO_MEM_DIR` is enabled on `zako-fe`, recalls bounded trust-ranked (`U > T > A`) context via `spawn_blocking` and injects it KV-prefix-safely before the final `user` turn. Emits `x-zako-memory-status: active` or `disabled` on responses; stripped before forwarding to workers with zero overhead when omitted.
+- `GET / POST / DELETE /v1/memory/{id}` — Inspect snapshot records (`GET`), commit a record (`POST` `{key, text, trust?, zone?, pinned?, entities?}`), or delete a record (`DELETE` `{record_id}`) in a bounded `.zmem` namespace.
