@@ -626,7 +626,8 @@ public:
             v_caches = slot_v_caches[0];
         }
         chunk_cap = std::max(chunk_cap, DFlash2Assistant::kMaxDraftTokens);
-        max_batch_tokens = std::max(max_slots, DFlash2Assistant::kMaxDraftTokens);
+        max_batch_tokens = std::max({max_slots, DFlash2Assistant::kMaxDraftTokens, chunk_cap});
+        const int max_logit_rows = std::max(max_slots, DFlash2Assistant::kMaxDraftTokens);
         size_t total_kv_bytes = kv_bytes_for_cap(slot_global_cap[0]);
         size_t batch_ptr_n = static_cast<size_t>(cfg.num_layers) * max_batch_tokens;
         if (kv_mode == KvMode::FP8) {
@@ -671,16 +672,16 @@ public:
         d_proj_out = gpu_alloc<float>(static_cast<size_t>(chunk_cap) * D);
         d_mlp_gate = gpu_alloc<float>(static_cast<size_t>(chunk_cap) * I);
         d_mlp_up   = gpu_alloc<float>(static_cast<size_t>(chunk_cap) * I);
-        d_logits   = gpu_alloc<float>(static_cast<size_t>(max_batch_tokens) * cfg.vocab_size);
+        d_logits   = gpu_alloc<float>(static_cast<size_t>(max_logit_rows) * cfg.vocab_size);
 
         d_x_bf16   = gpu_alloc<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * I);
         d_w_bf16   = gpu_alloc<__nv_bfloat16>(static_cast<size_t>(I) * D);
 
         d_am_val   = gpu_alloc<float>(128);
         d_am_idx   = gpu_alloc<int32_t>(128);
-        d_am_out   = gpu_alloc<int32_t>(max_batch_tokens);
+        d_am_out   = gpu_alloc<int32_t>(max_logit_rows);
 
-        h_logits.resize(static_cast<size_t>(max_batch_tokens) * cfg.vocab_size);
+        h_logits.resize(static_cast<size_t>(max_logit_rows) * cfg.vocab_size);
 
         fp4_lt.init(chunk_cap, cfg.vocab_size, std::max(cfg.intermediate_size, 5 * cfg.hidden_size));
         if (fp4_lt.ready) {
@@ -1135,6 +1136,155 @@ public:
             cudaGetLastError();
         }
         run_batched_body();
+    }
+
+    // Multi-slot batched prefill: packs up to chunk_cap tokens across multiple prefilling slots in ONE weight read,
+    // computing lm_head ONLY on the n_logits last-token rows (h_logit_rows[0..n_logits-1]). 100% lossless.
+    void forward_batched_prefill(
+        const int* slots, const int32_t* h_tokens, const int* h_positions, int B,
+        const int* h_logit_rows, int n_logits, bool capture_dflash = false)
+    {
+        const int D = cfg.hidden_size;
+        const int I = cfg.intermediate_size;
+        const float attn_scale = cfg.attn_scale();
+        const size_t stride = static_cast<size_t>(max_batch_tokens);
+        const size_t n_ptrs = static_cast<size_t>(cfg.num_layers) * stride;
+
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            d_tok_ids, h_tokens, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            d_batch_positions, h_positions, B * sizeof(int), cudaMemcpyHostToDevice, stream));
+        if (kv_mode == KvMode::FP8) {
+            for (int l = 0; l < cfg.num_layers; ++l) {
+                size_t base = static_cast<size_t>(l) * stride;
+                for (int b = 0; b < B; ++b) {
+                    h_batch_k_fp8_ptrs[base + b]  = slot_k_caches_fp8[slots[b]][l];
+                    h_batch_v_fp8_ptrs[base + b]  = slot_v_caches_fp8[slots[b]][l];
+                    h_batch_ks_fp8_ptrs[base + b] = slot_k_scales_fp8[slots[b]][l];
+                    h_batch_vs_fp8_ptrs[base + b] = slot_v_scales_fp8[slots[b]][l];
+                }
+            }
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_k_fp8_ptrs_all, h_batch_k_fp8_ptrs.data(), n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_v_fp8_ptrs_all, h_batch_v_fp8_ptrs.data(), n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_ks_fp8_ptrs_all, h_batch_ks_fp8_ptrs.data(), n_ptrs * sizeof(float*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_vs_fp8_ptrs_all, h_batch_vs_fp8_ptrs.data(), n_ptrs * sizeof(float*), cudaMemcpyHostToDevice, stream));
+        } else if (kv_mode == KvMode::NVFP4_MIXED) {
+            for (int l = 0; l < cfg.num_layers; ++l) {
+                size_t base = static_cast<size_t>(l) * stride;
+                if (cfg.is_sliding_layer(l)) {
+                    for (int b = 0; b < B; ++b) {
+                        h_batch_k_ptrs[base + b] = slot_k_caches[slots[b]][l];
+                        h_batch_v_ptrs[base + b] = slot_v_caches[slots[b]][l];
+                    }
+                } else {
+                    for (int b = 0; b < B; ++b) {
+                        h_batch_k_fp4_ptrs[base + b]  = slot_k_caches_fp4[slots[b]][l];
+                        h_batch_v_fp4_ptrs[base + b]  = slot_v_caches_fp4[slots[b]][l];
+                        h_batch_ks_fp4_ptrs[base + b] = slot_k_scales_fp4[slots[b]][l];
+                        h_batch_vs_fp4_ptrs[base + b] = slot_v_scales_fp4[slots[b]][l];
+                    }
+                }
+            }
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_k_ptrs_all, h_batch_k_ptrs.data(), n_ptrs * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_v_ptrs_all, h_batch_v_ptrs.data(), n_ptrs * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_k_fp4_ptrs_all, h_batch_k_fp4_ptrs.data(), n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_v_fp4_ptrs_all, h_batch_v_fp4_ptrs.data(), n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_ks_fp4_ptrs_all, h_batch_ks_fp4_ptrs.data(), n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_vs_fp4_ptrs_all, h_batch_vs_fp4_ptrs.data(), n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
+        } else {
+            for (int l = 0; l < cfg.num_layers; ++l) {
+                size_t base = static_cast<size_t>(l) * stride;
+                for (int b = 0; b < B; ++b) {
+                    h_batch_k_ptrs[base + b] = slot_k_caches[slots[b]][l];
+                    h_batch_v_ptrs[base + b] = slot_v_caches[slots[b]][l];
+                }
+            }
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_k_ptrs_all, h_batch_k_ptrs.data(), n_ptrs * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_v_ptrs_all, h_batch_v_ptrs.data(), n_ptrs * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
+        }
+
+        launch_glimmer_embed_nvfp4(
+            d_tok_ids, embed_tokens.w_packed, embed_tokens.w_scale,
+            d_hidden, B, D, cfg.vocab_size, embed_tokens.scale2, stream);
+        launch_glimmer_centered_rmsnorm(d_hidden, nullptr, d_hidden, B, D, cfg.rms_norm_eps, stream, 0.0f);
+
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const auto& lw = layers[l];
+            bool sliding = cfg.is_sliding_layer(l);
+            int kv_cap = sliding ? cfg.sliding_window : max_seq;
+            launch_glimmer_centered_rmsnorm(d_hidden, lw.input_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
+
+            linear_nvfp4(d_normed, lw.q_proj,    d_q,     B, false);
+            linear_nvfp4(d_normed, lw.k_proj,    d_k,     B, true);
+            linear_nvfp4(d_normed, lw.v_proj,    d_v,     B, true);
+            linear_nvfp4(d_normed, lw.gate_proj, d_agate, B, true);
+
+            if (kv_mode == KvMode::FP8) {
+                size_t loff = static_cast<size_t>(l) * stride;
+                launch_glimmer_batched_qk_norm_rope_kv_write_fp8(
+                    d_q, d_k, d_v, d_batch_k_fp8_ptrs_all + loff, d_batch_v_fp8_ptrs_all + loff,
+                    d_batch_ks_fp8_ptrs_all + loff, d_batch_vs_fp8_ptrs_all + loff, d_batch_positions,
+                    B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
+                    kv_cap, sliding, cfg.rope_theta, cfg.rms_norm_eps, stream);
+                launch_glimmer_batched_attention_gated_fp8(
+                    d_q, d_agate, d_batch_k_fp8_ptrs_all + loff, d_batch_v_fp8_ptrs_all + loff,
+                    d_batch_ks_fp8_ptrs_all + loff, d_batch_vs_fp8_ptrs_all + loff, d_batch_positions, d_attn_out,
+                    B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
+                    kv_cap, sliding, cfg.sliding_window, attn_scale, stream);
+            } else if (kv_mode == KvMode::NVFP4_MIXED && !sliding) {
+                size_t loff = static_cast<size_t>(l) * stride;
+                launch_glimmer_batched_qk_norm_kv_write_nvfp4(
+                    d_q, d_k, d_v, d_batch_k_fp4_ptrs_all + loff, d_batch_v_fp4_ptrs_all + loff,
+                    d_batch_ks_fp4_ptrs_all + loff, d_batch_vs_fp4_ptrs_all + loff, d_batch_positions,
+                    B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim, cfg.rms_norm_eps, stream);
+                launch_glimmer_batched_attention_gated_nvfp4(
+                    d_q, d_agate, d_batch_k_fp4_ptrs_all + loff, d_batch_v_fp4_ptrs_all + loff,
+                    d_batch_ks_fp4_ptrs_all + loff, d_batch_vs_fp4_ptrs_all + loff, d_batch_positions, d_attn_out,
+                    B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim, attn_scale, stream);
+            } else {
+                size_t loff = static_cast<size_t>(l) * stride;
+                launch_glimmer_batched_qk_norm_rope_kv_write(
+                    d_q, d_k, d_v, d_batch_k_ptrs_all + loff, d_batch_v_ptrs_all + loff, d_batch_positions,
+                    B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
+                    kv_cap, sliding, cfg.rope_theta, cfg.rms_norm_eps, stream);
+                launch_glimmer_batched_attention_gated(
+                    d_q, d_agate, d_batch_k_ptrs_all + loff, d_batch_v_ptrs_all + loff, d_batch_positions, d_attn_out,
+                    B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
+                    kv_cap, sliding, cfg.sliding_window, attn_scale, stream);
+            }
+
+            linear_nvfp4(d_attn_out, lw.o_proj, d_proj_out, B);
+            launch_glimmer_centered_rmsnorm_residual_add(d_proj_out, lw.post_attn_ln, d_hidden, B, D, cfg.post_norm_eps, stream);
+
+            launch_glimmer_centered_rmsnorm(d_hidden, lw.pre_ff_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
+            linear_nvfp4(d_normed, lw.mlp_gate, d_mlp_gate, B, false);
+            linear_nvfp4(d_normed, lw.mlp_up,   d_mlp_up,   B, true);
+            launch_glimmer_swiglu(d_mlp_gate, d_mlp_up, d_mlp_gate, static_cast<int64_t>(B) * I, stream);
+            linear_nvfp4(d_mlp_gate, lw.mlp_down, d_proj_out, B);
+
+            launch_glimmer_centered_rmsnorm_residual_add(d_proj_out, lw.post_ff_ln, d_hidden, B, D, cfg.post_norm_eps, stream);
+
+            if (capture_dflash && assistant.loaded) {
+                int fslot = DFlash2Assistant::target_layer_slot(l);
+                if (fslot >= 0) {
+                    launch_dflash2_capture_feat(d_hidden, assistant.d_target_feats, B, D, fslot, stream);
+                }
+            }
+        }
+
+        if (n_logits > 0) {
+            for (int i = 0; i < n_logits; ++i) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    d_proj_out + static_cast<int64_t>(i) * D,
+                    d_hidden + static_cast<int64_t>(h_logit_rows[i]) * D,
+                    D * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            }
+            launch_glimmer_centered_rmsnorm(d_proj_out, final_norm, d_normed, n_logits, D, cfg.rms_norm_eps, stream, 0.0f);
+            linear_nvfp4(d_normed, lm_head, d_logits, n_logits);
+            launch_glimmer_logit_softcap(
+                d_logits, static_cast<int64_t>(n_logits) * cfg.vocab_size,
+                cfg.output_mult, cfg.logit_softcap, stream);
+        }
     }
 
     struct SwaPrefixSnapshot {
@@ -2209,61 +2359,179 @@ public:
                 }
             }
 
-            // 3b. Chunked-prefill interleaving (SRPT): run 1 chunk (<= chunk_cap) of the shortest-remaining prefilling slot
+            // 3b. Batched chunked-prefill (SRPT): pack multiple prefilling slots up to chunk_cap (512) tokens in ONE pass!
             if (!prefilling.empty()) {
-                size_t best_pf = 0;
-                int best_rem = static_cast<int>(prefilling[0].prompt.size()) - prefilling[0].prefill_pos;
-                for (size_t i = 1; i < prefilling.size(); ++i) {
-                    int rem = static_cast<int>(prefilling[i].prompt.size()) - prefilling[i].prefill_pos;
-                    if (rem < best_rem) {
-                        best_rem = rem;
-                        best_pf = i;
+                std::vector<size_t> order(prefilling.size());
+                for (size_t i = 0; i < prefilling.size(); ++i) order[i] = i;
+                std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                    int ra = static_cast<int>(prefilling[a].prompt.size()) - prefilling[a].prefill_pos;
+                    int rb = static_cast<int>(prefilling[b].prompt.size()) - prefilling[b].prefill_pos;
+                    return ra < rb;
+                });
+
+                struct PfPiece {
+                    size_t pf_idx;
+                    int    chunk_len;
+                    int    row_off;
+                    int    logit_row;
+                    bool   is_last;
+                    bool   use_df;
+                };
+                std::vector<PfPiece> pieces;
+                int budget = chunk_cap;
+                for (size_t idx : order) {
+                    if (budget <= 0) break;
+                    auto& ps = prefilling[idx];
+                    int n_tok = static_cast<int>(ps.prompt.size());
+                    int rem = n_tok - ps.prefill_pos;
+                    int B = std::min(budget, rem);
+                    if (ps.snap_target > 0 && !ps.snap_saved && ps.prefill_pos < ps.snap_target && ps.prefill_pos + B > ps.snap_target) {
+                        B = ps.snap_target - ps.prefill_pos;
                     }
+                    if (B <= 0) continue;
+                    PfPiece pc{};
+                    pc.pf_idx    = idx;
+                    pc.chunk_len = B;
+                    pc.row_off   = chunk_cap - budget;
+                    pc.is_last   = (ps.prefill_pos + B == n_tok);
+                    pc.use_df    = ps.dflash_capture && assistant.loaded;
+                    pc.logit_row = -1;
+                    pieces.push_back(pc);
+                    budget -= B;
                 }
-                PrefillingSlot& ps = prefilling[best_pf];
-                int n_tok = static_cast<int>(ps.prompt.size());
-                int B = std::min(chunk_cap, n_tok - ps.prefill_pos);
-                if (ps.snap_target > 0 && !ps.snap_saved && ps.prefill_pos < ps.snap_target && ps.prefill_pos + B > ps.snap_target) {
-                    B = ps.snap_target - ps.prefill_pos;
-                }
-                const bool is_last = (ps.prefill_pos + B == n_tok);
-                const bool use_df = ps.dflash_capture && assistant.loaded;
-                forward_batch_slot(ps.as.slot_id, ps.prompt.data() + ps.prefill_pos, B, ps.prefill_pos, is_last ? 1 : 0,
-                                   use_df, nullptr, 0, nullptr);
-                if (use_df) {
-                    assistant.materialize_context_slot(ps.as.slot_id, B, ps.prefill_pos, stream, &fp4_lt);
-                }
-                ps.prefill_pos += B;
-                if (ps.snap_target > 0 && !ps.snap_saved && ps.prefill_pos == ps.snap_target) {
-                    save_swa_snapshot(ps.as.slot_id, ps.prompt, ps.snap_target);
-                    ps.snap_saved = true;
-                }
-                if (is_last) {
-                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
-                    slot_cached_tokens[ps.as.slot_id] = ps.prompt;
-                    double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ps.t_pf0).count();
-                    ActiveSlot as = std::move(ps.as);
-                    as.cached_tokens = static_cast<uint32_t>(ps.cached);
-                    as.prefill_tps   = static_cast<float>(static_cast<double>(n_tok - ps.cached) / std::max(pf_s, 1e-6));
-                    as.pos           = n_tok;
-                    as.t_dec0        = std::chrono::steady_clock::now();
-                    as.dflash_primed = use_df && (assistant.slot_ctx_frontier[as.slot_id] >= n_tok);
-                    prefilling.erase(prefilling.begin() + static_cast<std::ptrdiff_t>(best_pf));
 
-                    int32_t tok0 = sample_from_row(0, as.sp, as.rng, as.counts);
-                    if (is_eos_or_eot(tok0) && should_guard_premature_eos(as)) tok0 = resample_without_eos(0, as, as.rng);
-                    apply_think_budget(as, tok0);
-                    as.counts[tok0]++;
-                    as.completion_tokens++;
-                    as.last_tok = tok0;
+                if (pieces.size() == 1) {
+                    const auto& pc = pieces[0];
+                    PrefillingSlot& ps = prefilling[pc.pf_idx];
+                    int n_tok = static_cast<int>(ps.prompt.size());
+                    forward_batch_slot(ps.as.slot_id, ps.prompt.data() + ps.prefill_pos, pc.chunk_len, ps.prefill_pos,
+                                       pc.is_last ? 1 : 0, pc.use_df, nullptr, 0, nullptr);
+                    if (pc.use_df) {
+                        assistant.materialize_context_slot(ps.as.slot_id, pc.chunk_len, ps.prefill_pos, stream, &fp4_lt);
+                    }
+                    ps.prefill_pos += pc.chunk_len;
+                    if (ps.snap_target > 0 && !ps.snap_saved && ps.prefill_pos == ps.snap_target) {
+                        save_swa_snapshot(ps.as.slot_id, ps.prompt, ps.snap_target);
+                        ps.snap_saved = true;
+                    }
+                    if (pc.is_last) {
+                        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+                        slot_cached_tokens[ps.as.slot_id] = ps.prompt;
+                        double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ps.t_pf0).count();
+                        ActiveSlot as = std::move(ps.as);
+                        as.cached_tokens = static_cast<uint32_t>(ps.cached);
+                        as.prefill_tps   = static_cast<float>(static_cast<double>(n_tok - ps.cached) / std::max(pf_s, 1e-6));
+                        as.pos           = n_tok;
+                        as.t_dec0        = std::chrono::steady_clock::now();
+                        as.dflash_primed = pc.use_df && (assistant.slot_ctx_frontier[as.slot_id] >= n_tok);
+                        prefilling.erase(prefilling.begin() + static_cast<std::ptrdiff_t>(pc.pf_idx));
 
-                    if (!send_slot_tok(as, 0, tok0)) {
-                        finish_slot(as, true);
-                    } else if (is_stop_tok_sp(tok0, as.sp) ||
-                               static_cast<int>(as.completion_tokens) >= as.sp.max_new || as.pos >= max_seq) {
-                        finish_slot(as, false);
-                    } else {
-                        active.push_back(std::move(as));
+                        int32_t tok0 = sample_from_row(0, as.sp, as.rng, as.counts);
+                        if (is_eos_or_eot(tok0) && should_guard_premature_eos(as)) tok0 = resample_without_eos(0, as, as.rng);
+                        apply_think_budget(as, tok0);
+                        as.counts[tok0]++;
+                        as.completion_tokens++;
+                        as.last_tok = tok0;
+
+                        if (!send_slot_tok(as, 0, tok0)) {
+                            finish_slot(as, true);
+                        } else if (is_stop_tok_sp(tok0, as.sp) ||
+                                   static_cast<int>(as.completion_tokens) >= as.sp.max_new || as.pos >= max_seq) {
+                            finish_slot(as, false);
+                        } else {
+                            active.push_back(std::move(as));
+                        }
+                    }
+                } else if (pieces.size() >= 2) {
+                    const int total_P = chunk_cap - budget;
+                    b_slots.resize(total_P);
+                    b_toks.resize(total_P);
+                    b_pos.resize(total_P);
+                    std::vector<int> h_logit_rows;
+                    bool any_df = false;
+                    int cur = 0;
+                    for (auto& pc : pieces) {
+                        auto& ps = prefilling[pc.pf_idx];
+                        pc.row_off = cur;
+                        for (int j = 0; j < pc.chunk_len; ++j) {
+                            b_slots[cur] = ps.as.slot_id;
+                            b_toks[cur]  = ps.prompt[ps.prefill_pos + j];
+                            b_pos[cur]   = ps.prefill_pos + j;
+                            cur++;
+                        }
+                        if (pc.is_last) {
+                            pc.logit_row = static_cast<int>(h_logit_rows.size());
+                            h_logit_rows.push_back(cur - 1);
+                        }
+                        if (pc.use_df) any_df = true;
+                    }
+
+                    forward_batched_prefill(
+                        b_slots.data(), b_toks.data(), b_pos.data(), total_P,
+                        h_logit_rows.data(), static_cast<int>(h_logit_rows.size()), any_df);
+
+                    if (any_df) {
+                        std::vector<int> m_slots, m_counts, m_pos, m_offs;
+                        for (const auto& pc : pieces) {
+                            if (!pc.use_df) continue;
+                            auto& ps = prefilling[pc.pf_idx];
+                            m_slots.push_back(ps.as.slot_id);
+                            m_counts.push_back(pc.chunk_len);
+                            m_pos.push_back(ps.prefill_pos);
+                            m_offs.push_back(pc.row_off);
+                        }
+                        assistant.materialize_context_batch(
+                            static_cast<int>(m_slots.size()),
+                            m_slots.data(), m_counts.data(), m_pos.data(), m_offs.data(),
+                            stream, &fp4_lt);
+                    }
+
+                    for (const auto& pc : pieces) {
+                        auto& ps = prefilling[pc.pf_idx];
+                        ps.prefill_pos += pc.chunk_len;
+                        if (ps.snap_target > 0 && !ps.snap_saved && ps.prefill_pos == ps.snap_target) {
+                            save_swa_snapshot(ps.as.slot_id, ps.prompt, ps.snap_target);
+                            ps.snap_saved = true;
+                        }
+                    }
+
+                    if (!h_logit_rows.empty()) {
+                        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+                        std::vector<size_t> finished_indices;
+                        for (const auto& pc : pieces) {
+                            if (!pc.is_last) continue;
+                            auto& ps = prefilling[pc.pf_idx];
+                            int n_tok = static_cast<int>(ps.prompt.size());
+                            slot_cached_tokens[ps.as.slot_id] = ps.prompt;
+                            double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ps.t_pf0).count();
+                            ActiveSlot as = std::move(ps.as);
+                            as.cached_tokens = static_cast<uint32_t>(ps.cached);
+                            as.prefill_tps   = static_cast<float>(static_cast<double>(n_tok - ps.cached) / std::max(pf_s, 1e-6));
+                            as.pos           = n_tok;
+                            as.t_dec0        = std::chrono::steady_clock::now();
+                            as.dflash_primed = pc.use_df && (assistant.slot_ctx_frontier[as.slot_id] >= n_tok);
+                            finished_indices.push_back(pc.pf_idx);
+
+                            int32_t tok0 = sample_from_row(pc.logit_row, as.sp, as.rng, as.counts);
+                            if (is_eos_or_eot(tok0) && should_guard_premature_eos(as)) tok0 = resample_without_eos(pc.logit_row, as, as.rng);
+                            apply_think_budget(as, tok0);
+                            as.counts[tok0]++;
+                            as.completion_tokens++;
+                            as.last_tok = tok0;
+
+                            if (!send_slot_tok(as, pc.logit_row, tok0)) {
+                                finish_slot(as, true);
+                            } else if (is_stop_tok_sp(tok0, as.sp) ||
+                                       static_cast<int>(as.completion_tokens) >= as.sp.max_new || as.pos >= max_seq) {
+                                finish_slot(as, false);
+                            } else {
+                                active.push_back(std::move(as));
+                            }
+                        }
+                        std::sort(finished_indices.rbegin(), finished_indices.rend());
+                        for (size_t fi : finished_indices) {
+                            prefilling.erase(prefilling.begin() + static_cast<std::ptrdiff_t>(fi));
+                        }
                     }
                 }
             }
@@ -2345,7 +2613,8 @@ public:
             }
 
             if (all_spec_eligible && all_primed) {
-                constexpr int B = DFlash2Assistant::kBlockSize;
+                // Adaptive lossless verify window: K_eff=16 for S<=4 (B<=64), K_eff=8 for S=5..8 (B<=64)
+                const int B = (S >= 5) ? 8 : DFlash2Assistant::kBlockSize;
                 const int total_B = S * B;
                 int h_slots[DFlash2Assistant::kMaxDraftBatch];
                 int32_t h_anchors[DFlash2Assistant::kMaxDraftBatch];
@@ -2368,13 +2637,13 @@ public:
                     if (!greedy_flags[s]) all_greedy = false;
                 }
 
-                // 1. Batched CUDA-graphed DFlash-2 draft proposal for all S slots
+                // 1. Batched CUDA-graphed DFlash-2 draft proposal for all S slots (truncated to B verify tokens)
                 assistant.propose_block_batch(
                     S, h_slots, h_anchors, h_pos_Fs, block_ids,
                     embed_tokens.w_packed, embed_tokens.w_scale, embed_tokens.scale2,
                     lm_head.w_packed, lm_head.w_scale, lm_head.scale2,
                     cfg.output_mult, cfg.logit_softcap, cfg.vocab_size,
-                    d_logits, cublas, &fp4_lt, stream, lm_head.w_scale_swiz);
+                    d_logits, cublas, &fp4_lt, stream, lm_head.w_scale_swiz, B);
 
                 // 2. Single batched target verify pass across all S * 16 tokens (reads weights ONCE!)
                 if (S == 1) {

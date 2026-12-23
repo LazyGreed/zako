@@ -68,11 +68,10 @@ inline void launch_dflash2_rmsnorm(
 __global__ void dflash2_rmsnorm_skip_anchor_kernel(
     const float*         __restrict__ x, // [S * block_size, D]
     const __nv_bfloat16* __restrict__ w, // [D]
-    float*               __restrict__ y, // [S * (block_size - 1), D]
-    int block_size, int D, float eps)
+    float*               __restrict__ y, // [S * n_draft, D]
+    int block_size, int n_draft, int D, float eps)
 {
     int out_row = blockIdx.x;
-    int n_draft = block_size - 1;
     int s = out_row / n_draft;
     int p = out_row % n_draft;
     int in_row = s * block_size + (p + 1);
@@ -96,9 +95,9 @@ __global__ void dflash2_rmsnorm_skip_anchor_kernel(
 
 inline void launch_dflash2_rmsnorm_skip_anchor(
     const float* x, const __nv_bfloat16* w, float* y,
-    int S, int block_size, int D, float eps, cudaStream_t stream)
+    int S, int block_size, int n_draft, int D, float eps, cudaStream_t stream)
 {
-    dflash2_rmsnorm_skip_anchor_kernel<<<S * (block_size - 1), 256, 0, stream>>>(x, w, y, block_size, D, eps);
+    dflash2_rmsnorm_skip_anchor_kernel<<<S * n_draft, 256, 0, stream>>>(x, w, y, block_size, n_draft, D, eps);
 }
 
 // Per-head RMSNorm (with BF16 weights [head_dim]) + split-half NeoX RoPE
@@ -1124,10 +1123,11 @@ struct DFlash2Assistant {
         d_k_cache_ptrs = gpu_alloc<__nv_bfloat16*>(kNumLayers * kMaxDraftBatch);
         d_v_cache_ptrs = gpu_alloc<__nv_bfloat16*>(kNumLayers * kMaxDraftBatch);
         d_feat_pack    = gpu_alloc<float>(static_cast<size_t>(kMaxDraftTokens) * 5 * kD);
-        d_mat_src_rows = gpu_alloc<int>(kMaxDraftTokens);
-        d_mat_pos      = gpu_alloc<int>(kMaxDraftTokens);
-        d_mat_k_ptrs   = gpu_alloc<__nv_bfloat16*>(kNumLayers * kMaxDraftTokens);
-        d_mat_v_ptrs   = gpu_alloc<__nv_bfloat16*>(kNumLayers * kMaxDraftTokens);
+        int mat_cap    = std::max(chunk_cap, kMaxDraftTokens);
+        d_mat_src_rows = gpu_alloc<int>(mat_cap);
+        d_mat_pos      = gpu_alloc<int>(mat_cap);
+        d_mat_k_ptrs   = gpu_alloc<__nv_bfloat16*>(kNumLayers * mat_cap);
+        d_mat_v_ptrs   = gpu_alloc<__nv_bfloat16*>(kNumLayers * mat_cap);
 
         if (fp4_lt && fp4_lt->ready) {
             auto swiz = [&](DFlash2Nvfp4& w) {
@@ -1220,11 +1220,19 @@ struct DFlash2Assistant {
             materialize_context_slot(h_slots[0], h_counts[0], h_pos_starts[0], stream, fp4_lt, h_feat_offsets[0]);
             return;
         }
-        int h_src_rows[kMaxDraftTokens];
-        int h_pos[kMaxDraftTokens];
-        __nv_bfloat16* h_kp[kNumLayers * kMaxDraftTokens];
-        __nv_bfloat16* h_vp[kNumLayers * kMaxDraftTokens];
         int total_C = 0;
+        for (int s = 0; s < S; ++s) {
+            if (h_counts[s] > 0) total_C += h_counts[s];
+        }
+        if (total_C <= 0) return;
+
+        std::vector<int> h_src_rows(total_C);
+        std::vector<int> h_pos(total_C);
+        std::vector<__nv_bfloat16*> h_kp(static_cast<size_t>(kNumLayers) * total_C);
+        std::vector<__nv_bfloat16*> h_vp(static_cast<size_t>(kNumLayers) * total_C);
+
+        int cursor = 0;
+        bool contiguous_from_zero = true;
         for (int s = 0; s < S; ++s) {
             int sid = h_slots[s];
             int cnt = h_counts[s];
@@ -1232,9 +1240,11 @@ struct DFlash2Assistant {
             ensure_slot(sid);
             if (slot_ctx_frontier[sid] == 0) slot_ctx_valid_start[sid] = h_pos_starts[s];
             for (int j = 0; j < cnt; ++j) {
-                h_src_rows[total_C] = h_feat_offsets[s] + j;
-                h_pos[total_C]      = h_pos_starts[s] + j;
-                total_C++;
+                int srow = h_feat_offsets[s] + j;
+                if (srow != cursor) contiguous_from_zero = false;
+                h_src_rows[cursor] = srow;
+                h_pos[cursor]      = h_pos_starts[s] + j;
+                cursor++;
             }
             slot_ctx_frontier[sid] = h_pos_starts[s] + cnt;
             if (sid == 0) {
@@ -1242,7 +1252,6 @@ struct DFlash2Assistant {
                 ctx_valid_start = slot_ctx_valid_start[0];
             }
         }
-        if (total_C <= 0) return;
         for (int l = 0; l < kNumLayers; ++l) {
             int idx = 0;
             for (int s = 0; s < S; ++s) {
@@ -1256,12 +1265,16 @@ struct DFlash2Assistant {
             }
         }
 
-        DFLASH2_CUDA_CHECK(cudaMemcpyAsync(d_mat_src_rows, h_src_rows, total_C * sizeof(int), cudaMemcpyHostToDevice, stream));
-        DFLASH2_CUDA_CHECK(cudaMemcpyAsync(d_mat_pos, h_pos, total_C * sizeof(int), cudaMemcpyHostToDevice, stream));
-        DFLASH2_CUDA_CHECK(cudaMemcpyAsync(d_mat_k_ptrs, h_kp, kNumLayers * total_C * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
-        DFLASH2_CUDA_CHECK(cudaMemcpyAsync(d_mat_v_ptrs, h_vp, kNumLayers * total_C * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
+        DFLASH2_CUDA_CHECK(cudaMemcpyAsync(d_mat_pos, h_pos.data(), total_C * sizeof(int), cudaMemcpyHostToDevice, stream));
+        DFLASH2_CUDA_CHECK(cudaMemcpyAsync(d_mat_k_ptrs, h_kp.data(), kNumLayers * total_C * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
+        DFLASH2_CUDA_CHECK(cudaMemcpyAsync(d_mat_v_ptrs, h_vp.data(), kNumLayers * total_C * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
 
-        launch_dflash2_gather_feats(d_target_feats, d_feat_pack, d_mat_src_rows, total_C, 5 * kD, stream);
+        const float* feat_in = d_target_feats;
+        if (!contiguous_from_zero) {
+            DFLASH2_CUDA_CHECK(cudaMemcpyAsync(d_mat_src_rows, h_src_rows.data(), total_C * sizeof(int), cudaMemcpyHostToDevice, stream));
+            launch_dflash2_gather_feats(d_target_feats, d_feat_pack, d_mat_src_rows, total_C, 5 * kD, stream);
+            feat_in = d_feat_pack;
+        }
 
         auto ctx_lin = [&](const float* X, const DFlash2Nvfp4& w, float* Y, bool reuse_x = false) {
             if (total_C >= 2 && fp4_lt) {
@@ -1273,7 +1286,7 @@ struct DFlash2Assistant {
                 total_C, w.N, w.K, w.scale2, 1.0f, false, stream, w.swizzled);
         };
 
-        ctx_lin(d_feat_pack, fc, d_ctx, false);
+        ctx_lin(feat_in, fc, d_ctx, false);
         launch_dflash2_rmsnorm(d_ctx, hidden_norm, d_ctx, total_C, kD, 1e-5f, stream);
         for (int l = 0; l < kNumLayers; ++l) {
             const auto& lw = layers[l];
@@ -1300,11 +1313,14 @@ struct DFlash2Assistant {
         const uint8_t* target_lm_w,  const uint8_t* target_lm_s,  float target_lm_s2,
         float target_out_mult, float target_softcap, int vocab_size,
         float* target_d_logits, cublasHandle_t cublas, BlackwellFp4Lt* fp4_lt, cudaStream_t stream,
-        const uint8_t* target_lm_s_swiz = nullptr)
+        const uint8_t* target_lm_s_swiz = nullptr, int verify_k = kBlockSize)
     {
         if (S <= 0 || S > kMaxDraftBatch) return;
-        const int total_B = S * kBlockSize;
-        const int n_draft_per = kBlockSize - 1; // 15
+        if (verify_k < 2) verify_k = 2;
+        if (verify_k > kBlockSize) verify_k = kBlockSize;
+        const int total_B     = S * kBlockSize;
+        const int out_B       = S * verify_k;
+        const int n_draft_per = verify_k - 1;
         const int total_pred  = S * n_draft_per;
 
         int32_t h_in[kMaxDraftTokens];
@@ -1336,10 +1352,11 @@ struct DFlash2Assistant {
         DFLASH2_CUDA_CHECK(cudaMemcpyAsync(d_k_cache_ptrs, h_k_ptrs, kNumLayers * S * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
         DFLASH2_CUDA_CHECK(cudaMemcpyAsync(d_v_cache_ptrs, h_v_ptrs, kNumLayers * S * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
 
-        auto git = propose_graphs.find(S);
+        const int gkey = (S << 5) | verify_k;
+        auto git = propose_graphs.find(gkey);
         if (git != propose_graphs.end()) {
             DFLASH2_CUDA_CHECK(cudaGraphLaunch(git->second, stream));
-            DFLASH2_CUDA_CHECK(cudaMemcpyAsync(h_blocks_out, d_draft_out, total_B * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            DFLASH2_CUDA_CHECK(cudaMemcpyAsync(h_blocks_out, d_draft_out, out_B * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
             DFLASH2_CUDA_CHECK(cudaStreamSynchronize(stream));
             return;
         }
@@ -1395,7 +1412,7 @@ struct DFlash2Assistant {
                 launch_dflash2_add_inplace(d_h, d_sub_fin, static_cast<int64_t>(total_B) * kD, stream);
             }
 
-            launch_dflash2_rmsnorm_skip_anchor(d_h, final_norm, d_h_ln, S, kBlockSize, kD, 1e-5f, stream);
+            launch_dflash2_rmsnorm_skip_anchor(d_h, final_norm, d_h_ln, S, kBlockSize, n_draft_per, kD, 1e-5f, stream);
 
             const uint8_t* lm_sc = target_lm_s_swiz ? target_lm_s_swiz : target_lm_s;
             bool lm_swiz = (target_lm_s_swiz != nullptr);
@@ -1421,7 +1438,7 @@ struct DFlash2Assistant {
             if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
                 cudaGraphExec_t exec = nullptr;
                 if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
-                    propose_graphs.emplace(S, exec);
+                    propose_graphs.emplace(gkey, exec);
                 }
                 cudaGraphDestroy(graph);
             } else {
@@ -1432,7 +1449,7 @@ struct DFlash2Assistant {
             cudaGetLastError();
         }
 
-        DFLASH2_CUDA_CHECK(cudaMemcpyAsync(h_blocks_out, d_draft_out, total_B * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        DFLASH2_CUDA_CHECK(cudaMemcpyAsync(h_blocks_out, d_draft_out, out_B * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
         DFLASH2_CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
