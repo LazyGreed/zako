@@ -43,6 +43,8 @@ pub struct FeConfig {
     pub max_active_sessions: usize,
     pub session_queue_timeout_ms: u64,
     pub prefix_hit_rate_min: f64,
+    pub mem_dir: Option<PathBuf>,
+    pub mem_default_budget_bytes: usize,
 }
 
 impl Default for FeConfig {
@@ -70,6 +72,8 @@ impl Default for FeConfig {
             max_active_sessions: 0,
             session_queue_timeout_ms: crate::cluster::session::DEFAULT_SESSION_QUEUE_TIMEOUT_MS,
             prefix_hit_rate_min: crate::cluster::session::DEFAULT_PREFIX_HIT_RATE_MIN,
+            mem_dir: None,
+            mem_default_budget_bytes: 131_072,
         }
     }
 }
@@ -145,6 +149,17 @@ impl FeConfig {
             if !v.trim().is_empty() {
                 cfg.web_dir = Some(PathBuf::from(v.trim()));
             }
+        }
+        if let Ok(v) = std::env::var("ZAKO_MEM_DIR") {
+            if !v.trim().is_empty() {
+                cfg.mem_dir = Some(PathBuf::from(v.trim()));
+            }
+        }
+        if let Ok(v) = std::env::var("ZAKO_MEM_BUDGET_BYTES") {
+            cfg.mem_default_budget_bytes = v
+                .trim()
+                .parse()
+                .map_err(|e| format!("invalid ZAKO_MEM_BUDGET_BYTES: {e}"))?;
         }
         if let Ok(v) = std::env::var("ZAKO_PROBE_INTERVAL_SECS") {
             cfg.health_probe_interval_secs = v
@@ -326,6 +341,18 @@ impl FeConfig {
                         );
                     }
                     cfg.prefix_hit_rate_min = parsed;
+                }
+                "--mem-dir" => {
+                    let val = args.next().ok_or("--mem-dir requires a value")?;
+                    if !val.trim().is_empty() {
+                        cfg.mem_dir = Some(PathBuf::from(val.trim()));
+                    }
+                }
+                "--mem-budget-bytes" => {
+                    let val = args.next().ok_or("--mem-budget-bytes requires a value")?;
+                    cfg.mem_default_budget_bytes = val
+                        .parse()
+                        .map_err(|e| format!("invalid --mem-budget-bytes: {e}"))?;
                 }
                 "--help" | "-h" => {
                     return Err(

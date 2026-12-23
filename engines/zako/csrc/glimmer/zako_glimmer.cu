@@ -1642,19 +1642,53 @@ public:
         uint64_t prefix_hit_ns = 0;
         bool dflash_primed = false;
         bool in_think = false;
+        bool saw_think_end = false;
         int  think_tokens = 0;
+        int  answer_tokens = 0;
         std::chrono::steady_clock::time_point t_dec0;
     };
 
     static constexpr int64_t kThinkEndTokenId = 200007LL;
 
+    bool is_eos_or_eot(int32_t tok) const {
+        return tok == cfg.eos_token_id || tok == cfg.eot_token_id;
+    }
+
+    static bool should_guard_premature_eos(const ActiveSlot& as) {
+        const bool can_continue =
+            static_cast<int>(as.completion_tokens) + 1 < as.sp.max_new;
+        return can_continue && (as.in_think || (as.saw_think_end && as.answer_tokens == 0));
+    }
+
+    int32_t resample_without_eos(int row_idx, const ActiveSlot& as, uint64_t& rng) {
+        const float* row_ptr = d_logits + static_cast<int64_t>(row_idx) * cfg.vocab_size;
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            h_logits.data(), row_ptr, cfg.vocab_size * sizeof(float),
+            cudaMemcpyDeviceToHost, stream));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (cfg.eos_token_id >= 0 && cfg.eos_token_id < cfg.vocab_size)
+            h_logits[cfg.eos_token_id] = -1e30f;
+        if (cfg.eot_token_id >= 0 && cfg.eot_token_id < cfg.vocab_size)
+            h_logits[cfg.eot_token_id] = -1e30f;
+        std::vector<std::pair<float, int32_t>> probs;
+        build_target_top_probs(h_logits.data(), as.sp, as.counts, probs);
+        return sample_from_probs(probs, rng);
+    }
+
     static bool apply_think_budget(ActiveSlot& as, int32_t& tok) {
+        const bool was_in_think = as.in_think;
         int64_t t = tok;
         const bool overridden = zako_think_guard::apply_think_budget_guarded(
             as.think_guard, as.sp.think_budget,
             -1LL, kThinkEndTokenId,
             as.in_think, as.think_tokens, t);
         tok = static_cast<int32_t>(t);
+        if (tok == static_cast<int32_t>(kThinkEndTokenId)) {
+            as.saw_think_end = true;
+            as.in_think = false;
+        } else if (!was_in_think && !as.in_think && as.saw_think_end) {
+            as.answer_tokens++;
+        }
         return overridden;
     }
 
@@ -1966,6 +2000,7 @@ public:
                     as.dflash_primed = single_dflash;
 
                     int32_t tok0 = sample_from_row(0, as.sp, as.rng, as.counts);
+                    if (is_eos_or_eot(tok0) && should_guard_premature_eos(as)) tok0 = resample_without_eos(0, as, as.rng);
                     apply_think_budget(as, tok0);
                     as.counts[tok0]++;
                     as.completion_tokens++;
@@ -2047,6 +2082,7 @@ public:
                     prefilling.erase(prefilling.begin() + static_cast<std::ptrdiff_t>(best_pf));
 
                     int32_t tok0 = sample_from_row(0, as.sp, as.rng, as.counts);
+                    if (is_eos_or_eot(tok0) && should_guard_premature_eos(as)) tok0 = resample_without_eos(0, as, as.rng);
                     apply_think_budget(as, tok0);
                     as.counts[tok0]++;
                     as.completion_tokens++;
@@ -2086,6 +2122,7 @@ public:
                 forward_batch_slot(as.slot_id, &as.last_tok, 1, as.pos, 1, true);
                 assistant.materialize_context(1, as.pos, stream);
                 int32_t tok = sample_from_row(0, as.sp, as.rng, as.counts);
+                if (is_eos_or_eot(tok) && should_guard_premature_eos(as)) tok = resample_without_eos(0, as, as.rng);
                 apply_think_budget(as, tok);
                 slot_cached_tokens[as.slot_id].push_back(as.last_tok);
                 as.pos += 1;
@@ -2136,7 +2173,12 @@ public:
                     next_anchor = target_argmax[0];
                     for (int i = 0; i < B - 1; ++i) {
                         int32_t t_tok = target_argmax[i];
-                        const bool overridden = apply_think_budget(as, t_tok);
+                        bool eos_overridden = false;
+                        if (is_eos_or_eot(t_tok) && should_guard_premature_eos(as)) {
+                            t_tok = resample_without_eos(i, as, as.rng);
+                            eos_overridden = true;
+                        }
+                        const bool overridden = apply_think_budget(as, t_tok) || eos_overridden;
                         next_anchor = t_tok;
                         if (!safe_send_tok(as.req_id, t_tok)) { cancel_req = true; break; }
                         as.completion_tokens++;
@@ -2163,7 +2205,12 @@ public:
                         float* row = h_logits.data() + static_cast<size_t>(i) * cfg.vocab_size;
                         build_target_top_probs(row, as.sp, as.counts, top_probs);
                         auto [accepted, t_tok] = verify_draft_token_exact(top_probs, block_ids[i + 1], as.rng);
-                        if (apply_think_budget(as, t_tok)) {
+                        bool eos_overridden = false;
+                        if (is_eos_or_eot(t_tok) && should_guard_premature_eos(as)) {
+                            t_tok = resample_without_eos(i, as, as.rng);
+                            eos_overridden = true;
+                        }
+                        if (apply_think_budget(as, t_tok) || eos_overridden) {
                             accepted = false;
                         }
                         next_anchor = t_tok;
@@ -2193,6 +2240,7 @@ public:
                         build_target_top_probs(row, as.sp, as.counts, top_probs);
                         bonus = sample_from_probs(top_probs, as.rng);
                     }
+                    if (is_eos_or_eot(bonus) && should_guard_premature_eos(as)) bonus = resample_without_eos(B - 1, as, as.rng);
                     apply_think_budget(as, bonus);
                     next_anchor = bonus;
                     if (!safe_send_tok(as.req_id, bonus)) {
@@ -2237,6 +2285,7 @@ public:
                 for (int b = 0; b < B; ++b) {
                     ActiveSlot& as = active[b];
                     int32_t tok = sample_from_row(b, as.sp, as.rng, as.counts);
+                    if (is_eos_or_eot(tok) && should_guard_premature_eos(as)) tok = resample_without_eos(b, as, as.rng);
                     apply_think_budget(as, tok);
                     as.pos += 1;
                     as.counts[tok]++;

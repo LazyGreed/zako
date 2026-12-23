@@ -84,3 +84,9 @@ Frontend and SDK clients should discover multimodal support dynamically from `GE
 - **Vision routing & errors**: `zako-fe` automatically filters image-bearing requests onto vision-capable workers (skipping text-only fast-tier workers) and counts image payloads at a bounded token budget instead of raw base64 byte length. Sending images to a text-only model returns `400` (`vision_not_supported`); sending oversized or malformed payloads returns `400`/`413`.
 
 - `logprobs` / `top_logprobs` (`0..=20`): Supported end-to-end on `/v1/chat/completions` (both non-streaming `choices[0].logprobs` and streaming SSE `choices[0].logprobs`) via zero-overhead `FLAG_LOGPROBS` IPC framing (`AddHeader._pad0` low byte + optional `Opcode::Tok` tail) with exact full-vocabulary `log_softmax` in both `zako-lamq14` and `zako-gemma4`. Returns `400` when `top_logprobs > 20` or `top_logprobs` is passed without `logprobs: true`; omitted entirely when disabled.
+
+## Prefix-Sticky Sessions, Embeddings & Opt-In Memory (`v0.2.4`)
+
+- Pass `X-Zako-Session-Id: <id>` on multi-turn agent or IDE requests to pin follow-up turns to the warm worker holding your KV prefix cache.
+- Call `POST /v1/embeddings` and `POST /v1/rerank` directly against `zako-fe` (`:8990`) using the same Bearer API key and RBAC policies as `/v1/chat/completions`.
+- Pass `X-Zako-Memory-Id: <namespace>` (when `ZAKO_MEM_DIR` is configured) for bounded, KV-prefix-safe cross-turn memory recall.

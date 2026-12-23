@@ -74,6 +74,8 @@ pub struct AppState {
     pub requests_cancelled: Arc<AtomicU64>,
     pub total_prompt_tokens: Arc<AtomicU64>,
     pub total_completion_tokens: Arc<AtomicU64>,
+    pub embed_requests_total: Arc<AtomicU64>,
+    pub rerank_requests_total: Arc<AtomicU64>,
     pub mm_semaphore: Arc<Semaphore>,
     pub image_cache: Arc<ImagePreprocessCache>,
     pub max_body_bytes: usize,
@@ -101,6 +103,8 @@ impl AppState {
             requests_cancelled: Arc::new(AtomicU64::new(0)),
             total_prompt_tokens: Arc::new(AtomicU64::new(0)),
             total_completion_tokens: Arc::new(AtomicU64::new(0)),
+            embed_requests_total: Arc::new(AtomicU64::new(0)),
+            rerank_requests_total: Arc::new(AtomicU64::new(0)),
             mm_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_MM_PREPROCESS)),
             image_cache: Arc::new(ImagePreprocessCache::default()),
             max_body_bytes: MAX_HTTP_BODY_BYTES,
@@ -518,6 +522,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/audio/transcriptions", post(audio_transcriptions))
+        .route("/v1/embeddings", post(embeddings))
+        .route("/v1/rerank", post(rerank))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
     Router::new()
@@ -603,6 +609,8 @@ async fn metrics(State(state): State<AppState>) -> Response {
     );
 
     let mut body = body;
+    let embed_reqs = state.embed_requests_total.load(Ordering::Relaxed);
+    let rerank_reqs = state.rerank_requests_total.load(Ordering::Relaxed);
     let cached_toks = WORKER_CACHED_TOKENS_TOTAL.load(Ordering::Relaxed);
     let loop_cuts = WORKER_THINK_LOOP_CUTS_TOTAL.load(Ordering::Relaxed);
     let kv_hit_ratio = if prompt_toks > 0 {
@@ -619,7 +627,13 @@ async fn metrics(State(state): State<AppState>) -> Response {
          zako_worker_kv_cache_hit_ratio {kv_hit_ratio:.6}\n\
          # HELP zako_worker_think_loop_cuts_total Total ThinkLoopGuard n-gram loop cuts triggered.\n\
          # TYPE zako_worker_think_loop_cuts_total counter\n\
-         zako_worker_think_loop_cuts_total {loop_cuts}\n"
+         zako_worker_think_loop_cuts_total {loop_cuts}\n\
+         # HELP zako_worker_embed_requests_total Total /v1/embeddings requests served.\n\
+         # TYPE zako_worker_embed_requests_total counter\n\
+         zako_worker_embed_requests_total {embed_reqs}\n\
+         # HELP zako_worker_rerank_requests_total Total /v1/rerank requests served.\n\
+         # TYPE zako_worker_rerank_requests_total counter\n\
+         zako_worker_rerank_requests_total {rerank_reqs}\n"
     ));
     WORKER_TTFT_HIST.render(
         "gen_ai_server_time_to_first_token_seconds",
@@ -3287,6 +3301,134 @@ async fn handle_audio_transcriptions(
     })
 }
 
+async fn embeddings(
+    State(state): State<AppState>,
+    Json(req): Json<crate::domain::EmbeddingRequest>,
+) -> Response {
+    let inputs = req.input.into_vec();
+    if inputs.is_empty() {
+        return error_response(WorkerError::BadRequest(
+            "input must contain at least one text".to_string(),
+        ));
+    }
+    let dim = req.dimensions.unwrap_or(crate::embed::DEFAULT_EMBED_DIM);
+    if dim == 0 || dim > crate::embed::MAX_EMBED_DIM {
+        return error_response(WorkerError::BadRequest(format!(
+            "dimensions must be in 1..={}",
+            crate::embed::MAX_EMBED_DIM
+        )));
+    }
+    let enc_format = req
+        .encoding_format
+        .as_deref()
+        .unwrap_or("float")
+        .to_ascii_lowercase();
+    if enc_format != "float" && enc_format != "base64" {
+        return error_response(WorkerError::BadRequest(format!(
+            "unsupported encoding_format '{enc_format}' (expected 'float' or 'base64')"
+        )));
+    }
+
+    let model_name = req
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| "zako-embed-lexical-v1".to_string());
+
+    let mut prompt_tokens: u32 = 0;
+    let mut data = Vec::with_capacity(inputs.len());
+    for (index, text) in inputs.into_iter().enumerate() {
+        prompt_tokens = prompt_tokens.saturating_add(crate::embed::estimate_tokens(&text));
+        let vec = crate::embed::embed_text_lexical(&text, dim);
+        let embedding = if enc_format == "base64" {
+            crate::domain::EmbeddingVector::Base64(crate::embed::encode_f32_base64(&vec))
+        } else {
+            crate::domain::EmbeddingVector::Float(vec)
+        };
+        data.push(crate::domain::EmbeddingData {
+            object: "embedding",
+            index,
+            embedding,
+        });
+    }
+
+    state.embed_requests_total.fetch_add(1, Ordering::Relaxed);
+    state.completed_requests.fetch_add(1, Ordering::Relaxed);
+    state
+        .total_prompt_tokens
+        .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
+
+    (StatusCode::OK, Json(crate::domain::EmbeddingResponse {
+        object: "list",
+        data,
+        model: model_name,
+        usage: crate::domain::EmbeddingUsage {
+            prompt_tokens,
+            total_tokens: prompt_tokens,
+        },
+    })).into_response()
+}
+
+async fn rerank(
+    State(state): State<AppState>,
+    Json(req): Json<crate::domain::RerankRequest>,
+) -> Response {
+    if req.query.trim().is_empty() {
+        return error_response(WorkerError::BadRequest("query must be non-empty".to_string()));
+    }
+    if req.documents.is_empty() {
+        return error_response(WorkerError::BadRequest(
+            "documents must contain at least one entry".to_string(),
+        ));
+    }
+
+    let docs: Vec<String> = req.documents.into_iter().map(|d| d.into_text()).collect();
+    let mut total_tokens = crate::embed::estimate_tokens(&req.query);
+    for d in &docs {
+        total_tokens = total_tokens.saturating_add(crate::embed::estimate_tokens(d));
+    }
+
+    let scores = crate::embed::score_bm25_subword(&req.query, &docs);
+    let mut indexed: Vec<(usize, f32)> = scores.into_iter().enumerate().collect();
+    indexed.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let top_n = req.top_n.unwrap_or(indexed.len()).min(indexed.len());
+    let return_documents = req.return_documents.unwrap_or(true);
+    let results = indexed
+        .into_iter()
+        .take(top_n)
+        .map(|(index, relevance_score)| crate::domain::RerankResultItem {
+            index,
+            relevance_score,
+            document: if return_documents {
+                Some(crate::domain::RerankResultDocument {
+                    text: docs[index].clone(),
+                })
+            } else {
+                None
+            },
+        })
+        .collect();
+
+    let model_name = req
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| "zako-rerank-bm25-v1".to_string());
+    let req_num = state.req_counter.fetch_add(1, Ordering::Relaxed);
+
+    state.rerank_requests_total.fetch_add(1, Ordering::Relaxed);
+    state.completed_requests.fetch_add(1, Ordering::Relaxed);
+    state
+        .total_prompt_tokens
+        .fetch_add(total_tokens as u64, Ordering::Relaxed);
+
+    (StatusCode::OK, Json(crate::domain::RerankResponse {
+        id: format!("rerank-{req_num}"),
+        model: model_name,
+        results,
+        usage: crate::domain::RerankUsage { total_tokens },
+    })).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3944,5 +4086,49 @@ mod finish_reason_tests {
         assert_eq!(v["usage"]["prompt_tokens"], 10);
         assert_eq!(v["usage"]["completion_tokens"], 5);
         assert_eq!(v["usage"]["total_tokens"], 15);
+    }
+
+    #[tokio::test]
+    async fn v1_embeddings_and_rerank_routes_work() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use tower::ServiceExt;
+        use crate::{AppState, ModelPool, SubprocessEngineFactory, build_router};
+        let pool = ModelPool::new(16.0, None, vec![], Arc::new(SubprocessEngineFactory::new(std::time::Duration::from_secs(5))));
+        let state = AppState::new(pool, None, None, None, PathBuf::from("/tmp"));
+        let app = build_router(state);
+
+        let emb_req = Request::builder()
+            .method("POST")
+            .uri("/v1/embeddings")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"model":"zako-embed","input":["hello zako","prefix kv cache"],"dimensions":128}"#,
+            ))
+            .unwrap();
+        let emb_resp = app.clone().oneshot(emb_req).await.unwrap();
+        assert_eq!(emb_resp.status(), StatusCode::OK);
+        let emb_bytes = axum::body::to_bytes(emb_resp.into_body(), 1024 * 1024).await.unwrap();
+        let emb_json: serde_json::Value = serde_json::from_slice(&emb_bytes).unwrap();
+        assert_eq!(emb_json["object"], "list");
+        assert_eq!(emb_json["data"].as_array().unwrap().len(), 2);
+        assert_eq!(emb_json["data"][0]["embedding"].as_array().unwrap().len(), 128);
+
+        let rerank_req = Request::builder()
+            .method("POST")
+            .uri("/v1/rerank")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"query":"prefix kv cache","documents":["banana bread","zako prefix kv cache engine","sunny weather"],"top_n":2}"#,
+            ))
+            .unwrap();
+        let rerank_resp = app.clone().oneshot(rerank_req).await.unwrap();
+        assert_eq!(rerank_resp.status(), StatusCode::OK);
+        let rerank_bytes = axum::body::to_bytes(rerank_resp.into_body(), 1024 * 1024).await.unwrap();
+        let rerank_json: serde_json::Value = serde_json::from_slice(&rerank_bytes).unwrap();
+        assert_eq!(rerank_json["results"].as_array().unwrap().len(), 2);
+        assert_eq!(rerank_json["results"][0]["index"], 1);
     }
 }

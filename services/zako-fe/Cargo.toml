@@ -6,6 +6,7 @@ description = "Zero-GIL async Rust HTTP/SSE frontend & worker fan-out proxy for 
 license = "GPL-3.0-or-later"
 
 [dependencies]
+zako-mem = { path = "../zako-mem" }
 base64 = "0.22"
 bytes = "1"
 data-encoding = "2"

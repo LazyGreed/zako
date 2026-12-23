@@ -1053,7 +1053,7 @@
             last_cached_tokens = std::min(start_off, total);
             cache_hit = true;
         } else {
-            cache.reset();
+            cache.reset(stream);
             ple_cpu.reset_ctx();
             dflash.reset(stream);
         }

@@ -344,6 +344,8 @@ impl ModelPool {
             let capabilities = ModelCapabilities {
                 supports_vision: entry.supports_vision(),
                 supports_audio: entry.supports_audio(),
+                supports_embed: entry.supports_embed(),
+                supports_rerank: entry.supports_rerank(),
             };
             for a in &entry.aliases {
                 aliases.insert(a.clone(), entry.model_id.clone());

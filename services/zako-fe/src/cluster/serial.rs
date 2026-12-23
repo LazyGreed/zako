@@ -42,6 +42,36 @@ pub(super) fn parse_models(value: &str) -> HashSet<String> {
         .collect()
 }
 
+// Explicit `X-Zako-Session-Id` header affinity hash (takes precedence over prompt_cache_key & leading bytes).
+pub(crate) fn session_hash(user: &str, model: &str, session_id: &str) -> Option<u64> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    static KEY: OnceLock<RandomState> = OnceLock::new();
+    let mut hash = KEY.get_or_init(RandomState::new).build_hasher();
+    ("x-zako-session-id", user, model, sid).hash(&mut hash);
+    Some(hash.finish())
+}
+
+pub(crate) fn affinity_key(
+    user: &str,
+    model: &str,
+    session_id: Option<&str>,
+    body: &[u8],
+    parsed: Option<&Value>,
+) -> Option<u64> {
+    if let Some(sid) = session_id {
+        if let Some(h) = session_hash(user, model, sid) {
+            return Some(h);
+        }
+    }
+    match parsed {
+        Some(val) => prefix_from_value(user, model, val),
+        None => prefix(user, model, body),
+    }
+}
+
 // Hash only a stable leading portion of the normalized request. No anonymous affinity.
 fn prefix(user: &str, model: &str, body: &[u8]) -> Option<u64> {
     if user.is_empty() || body.is_empty() {
@@ -612,14 +642,40 @@ impl ClusterState {
         require_vision: bool,
         require_audio: bool,
     ) -> Result<(ClusterNode, NodeLease), DispatchError> {
+        self.reserve_for_request_with_session(
+            model,
+            group,
+            exclude,
+            identity,
+            None,
+            body,
+            parsed_body,
+            min_context_tokens,
+            require_vision,
+            require_audio,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn reserve_for_request_with_session(
+        &self,
+        model: &str,
+        group: Option<&str>,
+        exclude: &[String],
+        identity: Option<(&str, i64)>,
+        session_id: Option<&str>,
+        body: &[u8],
+        parsed_body: Option<&Value>,
+        min_context_tokens: u64,
+        require_vision: bool,
+        require_audio: bool,
+    ) -> Result<(ClusterNode, NodeLease), DispatchError> {
         let model = model.trim();
         let Some(canonical) = self.serial_model(model) else {
             let (user, _limit) = identity.unwrap_or_default();
             let model_key_hint = model.to_ascii_lowercase();
-            let prefix_hash = match parsed_body {
-                Some(val) => prefix_from_value(user, &model_key_hint, val),
-                None => prefix(user, &model_key_hint, body),
-            };
+            let prefix_hash = affinity_key(user, &model_key_hint, session_id, body, parsed_body);
             if let Some(hash) = prefix_hash {
                 return self
                     .reserve_ordinary_session(
@@ -690,10 +746,7 @@ impl ClusterState {
             require_vision,
             require_audio,
         };
-        let hint = match parsed_body {
-            Some(val) => prefix_from_value(user, &canonical, val),
-            None => prefix(user, &canonical, body),
-        };
+        let hint = affinity_key(user, &canonical, session_id, body, parsed_body);
         self.reserve_serial(waiter, hint)
             .await
     }
@@ -895,7 +948,7 @@ impl ClusterState {
                             .remove_session(&warm_name, &stale_model_key, prefix_hash);
                         // Fall through to cold selection on remaining eligible nodes.
                         let admitting = self.filter_admitting_nodes(&mut inner, &eligible, model, now);
-                        if let Some(chosen) = self.pick_ordinary_node(&inner, &admitting, &strategy, model) {
+                        if let Some(chosen) = self.pick_ordinary_node(&inner, &admitting, &strategy, model, Some(prefix_hash)) {
                             let model_key = chosen
                                 .normalized_model_key(model)
                                 .unwrap_or_else(|| model.to_ascii_lowercase());
@@ -924,7 +977,7 @@ impl ClusterState {
                 } else {
                     // 2. Brand-new session: respect per-(node, model) session cap and overload pause gate.
                     let admitting = self.filter_admitting_nodes(&mut inner, &eligible, model, now);
-                    if let Some(chosen) = self.pick_ordinary_node(&inner, &admitting, &strategy, model) {
+                    if let Some(chosen) = self.pick_ordinary_node(&inner, &admitting, &strategy, model, Some(prefix_hash)) {
                         let model_key = chosen
                             .normalized_model_key(model)
                             .unwrap_or_else(|| model.to_ascii_lowercase());
@@ -998,6 +1051,7 @@ impl ClusterState {
         admitting: &[String],
         strategy: &str,
         model: &str,
+        affinity_hash: Option<u64>,
     ) -> Option<ClusterNode> {
         if admitting.is_empty() {
             return None;
@@ -1016,7 +1070,10 @@ impl ClusterState {
                 Some(candidates[idx].clone())
             }
             _ => {
-                let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % candidates.len();
+                let start = match affinity_hash {
+                    Some(h) => (h as usize) % candidates.len(),
+                    None => self.rr_cursor.fetch_add(1, Ordering::Relaxed) % candidates.len(),
+                };
                 let mut best: Option<(&ClusterNode, f64, usize)> = None;
                 for offset in 0..candidates.len() {
                     let cand = candidates[(start + offset) % candidates.len()];
@@ -2102,5 +2159,20 @@ mod tests {
         assert!(ha.is_some());
         assert_eq!(ha, hb);
         assert_ne!(ha, hc);
+    }
+
+    #[test]
+    fn session_id_affinity_takes_precedence_and_is_deterministic() {
+        let body = serde_json::json!({
+            "prompt_cache_key": "cache-key-1",
+            "messages": [{"role": "user", "content": "hello world"}]
+        });
+        let h_sid1 = affinity_key("u1", "gemma-4", Some("sess-abc"), &[], Some(&body)).unwrap();
+        let h_sid2 = affinity_key("u1", "gemma-4", Some("sess-abc"), &[], Some(&body)).unwrap();
+        let h_body = affinity_key("u1", "gemma-4", None, &[], Some(&body)).unwrap();
+        assert_eq!(h_sid1, h_sid2);
+        assert_ne!(h_sid1, h_body);
+        // Works even for anonymous user when explicit session header is supplied
+        assert!(affinity_key("", "gemma-4", Some("sess-anon"), &[], Some(&body)).is_some());
     }
 }

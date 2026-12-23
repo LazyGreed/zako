@@ -1273,6 +1273,32 @@ impl ClusterState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_node_with_affinity(
+        &self,
+        model: Option<&str>,
+        group_hint: Option<&str>,
+        exclude: &[String],
+        min_context_tokens: u64,
+        require_vision: bool,
+        require_audio: bool,
+        affinity_hash: Option<u64>,
+    ) -> Option<ClusterNode> {
+        let inner = self.inner.read().ok()?;
+        self.select_snapshot_with_affinity(
+            &inner,
+            model,
+            group_hint,
+            exclude,
+            false,
+            min_context_tokens,
+            require_vision,
+            require_audio,
+            affinity_hash,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn select_snapshot(
         &self,
         inner: &ClusterInner,
@@ -1283,6 +1309,32 @@ impl ClusterState {
         min_context_tokens: u64,
         require_vision: bool,
         require_audio: bool,
+    ) -> Option<ClusterNode> {
+        self.select_snapshot_with_affinity(
+            inner,
+            model,
+            group_hint,
+            exclude,
+            ordinary_only,
+            min_context_tokens,
+            require_vision,
+            require_audio,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_snapshot_with_affinity(
+        &self,
+        inner: &ClusterInner,
+        model: Option<&str>,
+        group_hint: Option<&str>,
+        exclude: &[String],
+        ordinary_only: bool,
+        min_context_tokens: u64,
+        require_vision: bool,
+        require_audio: bool,
+        affinity_hash: Option<u64>,
     ) -> Option<ClusterNode> {
         let requested = model.unwrap_or("").trim();
         let canonical = self.serial_id(inner, requested);
@@ -1406,7 +1458,10 @@ impl ClusterState {
                 Some(candidates[idx].clone())
             }
             _ => {
-                let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % candidates.len();
+                let start = match affinity_hash {
+                    Some(h) => (h as usize) % candidates.len(),
+                    None => self.rr_cursor.fetch_add(1, Ordering::Relaxed) % candidates.len(),
+                };
                 let mut best: Option<(&ClusterNode, f64, usize)> = None;
                 for offset in 0..candidates.len() {
                     let cand = candidates[(start + offset) % candidates.len()];

@@ -38,3 +38,10 @@ Zako separates inference into two layers: **native C++/CUDA engine binaries** (z
 
 1. **Native FP4 Tensor Core MoE (`mma.sync.kind::mxf4nvf4`)**: Blackwell native `K=64` FP4 MMA to cut decode weight bandwidth 4× vs BF16 TC at `B=16`.
 2. **Zero-NVMe Strict Mode**: Keep `ZAKO_NO_NVME_WRITES=1` and `CUDA_CACHE_DISABLE=1` enforced across all production workers.
+
+## v0.2.4 Engine & Gateway Additions
+
+- **Stream-explicit `zako-lamq14` cache reset**: `EngineCache::reset(cudaStream_t stream)` uses `cudaMemsetAsync` on the active execution stream instead of the legacy default stream `0`.
+- **`zako-glimmer` premature-EOS guard**: Prevents silent empty completions by rejecting/resampling premature `EOS`/`EOT` tokens emitted inside `<think>` or on the first post-`</think>` token while `answer_tokens == 0`.
+- **ZKIP v1 Embed Opcodes**: Backward-compatible `Opcode::Embed` (`0x07`) and `Opcode::EmbedResp` (`0x89`) in `services/zako-ipc`.
+- **Bounded Gateway Memory (`services/zako-mem`)**: 5-zone bounded `.zmem` store with atomic CAS + SHA-256 persistence, strict `U > T > A` trust ring, `A_commit` pin lane, BM25 + graph diffusion + Gram-Schmidt Log-Det diversity + LOO leverage eviction, and KV-prefix-safe injection.

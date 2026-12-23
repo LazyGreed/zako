@@ -490,18 +490,18 @@ struct EngineCache {
         }
     }
 
-    void reset() {
+    void reset(cudaStream_t stream) {
         seen_tokens = 0;
         ple_p0 = 248044;
         ple_p1 = 248044;
         for (int i = 0; i < 40; ++i) {
-            if (gdn_conv[i]) CUDA_CHECK(cudaMemset(gdn_conv[i], 0, 3 * 8192 * 2));
-            if (gdn_rec[i]) CUDA_CHECK(cudaMemset(gdn_rec[i], 0, 32 * 128 * 128 * 4));
+            if (gdn_conv[i]) CUDA_CHECK(cudaMemsetAsync(gdn_conv[i], 0, 3 * 8192 * 2, stream));
+            if (gdn_rec[i]) CUDA_CHECK(cudaMemsetAsync(gdn_rec[i], 0, 32 * 128 * 128 * 4, stream));
         }
-        CUDA_CHECK(cudaMemset(ple_conv, 0, 9 * 8192 * 2));
+        CUDA_CHECK(cudaMemsetAsync(ple_conv, 0, 9 * 8192 * 2, stream));
         for (int fi = 0; fi < 10; ++fi) {
-            CUDA_CHECK(cudaMemset(qsa_k_raw[fi], 0, 128 * 128 * 2));
-            CUDA_CHECK(cudaMemset(qsa_k_cmp[fi], 0, (size_t)max_groups * 128 * 2));
+            CUDA_CHECK(cudaMemsetAsync(qsa_k_raw[fi], 0, 128 * 128 * 2, stream));
+            CUDA_CHECK(cudaMemsetAsync(qsa_k_cmp[fi], 0, (size_t)max_groups * 128 * 2, stream));
         }
     }
 };

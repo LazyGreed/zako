@@ -6,6 +6,7 @@ members = [
     "zako-worker",
     "zako-fe",
     "zako-pack",
+    "zako-mem",
 ]
 
 [profile.release]

@@ -1,5 +1,6 @@
 pub mod cluster;
 pub mod domain;
+pub mod embed;
 pub mod engine;
 pub mod http;
 pub mod parser;

@@ -18,7 +18,10 @@ pub use types::{
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatDelta, ChatMessage,
     CompletionChoice, CompletionChunk, CompletionChunkChoice, CompletionRequest,
     CompletionResponse, CompletionTimings, ErrorBody,
-    ErrorResponse, HealthResponse, ModelCapabilities, ModelInfo, ModelsListResponse,
+    EmbeddingData, EmbeddingInput, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage,
+    EmbeddingVector, ErrorResponse, HealthResponse, ModelCapabilities, ModelInfo,
+    ModelsListResponse, RerankDocument, RerankRequest, RerankResponse, RerankResultDocument,
+    RerankResultItem, RerankUsage,
     PromptTokensDetails, SlotState, StreamOptions, UsageStats, WorkerError, WorkerResult,
     ZakoMetrics, WORKER_SECRET_HEADER,
 };

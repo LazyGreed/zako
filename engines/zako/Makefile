@@ -72,7 +72,7 @@ ifneq ($(filter sm_120% sm_121%,$(ARCH)),)
   TARGETS += zako-lamq14 zako-gemma4 zako-glimmer
 endif
 
-.PHONY: all core core-sm120a lamq14 gemma4 glimmer test test_expert_residency test-gpu clean info
+.PHONY: all core core-sm120a lamq14 gemma4 glimmer test test_expert_residency test-gpu check-docs clean info
 
 all: $(TARGETS)
 
@@ -159,3 +159,7 @@ test_expert_residency:
 	@echo "=== Running expert residency unit tests ==="
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core ../../tests/test_expert_residency.cpp -o $(TEST_TMP)/zako_test_expert_residency && $(TEST_TMP)/zako_test_expert_residency
 	rm -f $(TEST_TMP)/zako_test_expert_residency
+
+check-docs:
+	python3 ../../scripts/sync_docs.py --check
+	python3 ../../scripts/build_console_docs.py --check

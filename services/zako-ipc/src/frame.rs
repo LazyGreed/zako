@@ -36,6 +36,7 @@ pub enum Opcode {
     Quit = 0x04,
     Park = 0x05,
     Resume = 0x06,
+    Embed = 0x07,
     // Engine -> Worker
     Ready = 0x81,
     Tok = 0x82,
@@ -45,6 +46,7 @@ pub enum Opcode {
     KvDelta = 0x86,
     Parked = 0x87,
     Resumed = 0x88,
+    EmbedResp = 0x89,
 }
 
 impl TryFrom<u16> for Opcode {
@@ -59,6 +61,7 @@ impl TryFrom<u16> for Opcode {
             0x04 => Ok(Self::Quit),
             0x05 => Ok(Self::Park),
             0x06 => Ok(Self::Resume),
+            0x07 => Ok(Self::Embed),
             0x81 => Ok(Self::Ready),
             0x82 => Ok(Self::Tok),
             0x83 => Ok(Self::Done),
@@ -67,6 +70,7 @@ impl TryFrom<u16> for Opcode {
             0x86 => Ok(Self::KvDelta),
             0x87 => Ok(Self::Parked),
             0x88 => Ok(Self::Resumed),
+            0x89 => Ok(Self::EmbedResp),
             other => Err(ZkipError::UnknownOpcode(other)),
         }
     }

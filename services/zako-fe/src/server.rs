@@ -26,7 +26,8 @@ use crate::cluster::ClusterState;
 use crate::config::FeConfig;
 use crate::proxy::{
     handle_anthropic_count_tokens, handle_audio_transcription, handle_cluster_deregister, handle_cluster_kv_delta,
-    handle_cluster_drain, handle_cluster_heartbeat, handle_inference, handle_list_models,
+    handle_cluster_drain, handle_cluster_heartbeat, handle_embeddings, handle_inference,
+    handle_list_models, handle_rerank,
 };
 use crate::router::{estimate_prompt_tokens_from_json, WorkerPool, WorkerSnapshot};
 use crate::sse::SsePassThroughBody;
@@ -144,6 +145,7 @@ pub struct FeState {
     pub draining: AtomicBool,
     pub active_connections: AtomicUsize,
     pub metrics: Arc<FeMetrics>,
+    pub memory: Option<Arc<zako_mem::MemoryRegistry>>,
 }
 
 impl FeState {
@@ -164,6 +166,10 @@ impl FeState {
         session_cfg.hit_rate_threshold = config.prefix_hit_rate_min;
         cluster.set_session_config(session_cfg);
         let session_secret = derive_session_secret(&config);
+        let memory = config
+            .mem_dir
+            .as_ref()
+            .map(|dir| Arc::new(zako_mem::MemoryRegistry::open(dir, config.mem_default_budget_bytes)));
 
         Self {
             config,
@@ -178,6 +184,7 @@ impl FeState {
             draining: AtomicBool::new(false),
             active_connections: AtomicUsize::new(0),
             metrics: Arc::new(FeMetrics::new()),
+            memory,
         }
     }
 
@@ -548,7 +555,7 @@ async fn handle_request_inner(
                 .status(StatusCode::NO_CONTENT)
                 .header("access-control-allow-origin", "*")
                 .header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-                .header("access-control-allow-headers", "authorization, content-type, x-api-key, x-goog-api-key, anthropic-version, x-zako-routing-group")
+                .header("access-control-allow-headers", "authorization, content-type, x-api-key, x-goog-api-key, anthropic-version, x-zako-routing-group, x-zako-session-id, x-zako-memory-id")
                 .header("access-control-max-age", "86400")
                 .body(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
                 .expect("valid cors response"));
@@ -660,10 +667,18 @@ async fn handle_request_inner(
             return Ok(handle_anthropic_count_tokens(state, orig_headers, body_bytes).await);
         }
 
+        if method == Method::POST && (path == "/v1/embeddings" || path == "/embeddings") {
+            return Ok(handle_embeddings(state, orig_headers, body_bytes).await);
+        }
+
+        if method == Method::POST && (path == "/v1/rerank" || path == "/rerank") {
+            return Ok(handle_rerank(state, orig_headers, body_bytes).await);
+        }
+
         if method == Method::POST
             && (matches!(
                 path.as_str(),
-                "/v1/chat/completions" | "/v1/completions" | "/v1/messages" | "/v1/responses"
+                "/v1/chat/completions" | "/v1/completions" | "/v1/messages" | "/v1/responses" | "/v1/embeddings" | "/v1/rerank"
             ) || path.starts_with("/v1beta/models/"))
         {
             return Ok(
@@ -785,6 +800,7 @@ async fn handle_request_inner(
                 || hdr_name.as_str().eq_ignore_ascii_case("x-zako-pd-route")
                 || hdr_name.as_str().eq_ignore_ascii_case("x-zako-prompt-tokens-est")
                 || hdr_name.as_str().eq_ignore_ascii_case("x-zako-prefill-worker")
+                || hdr_name.as_str().eq_ignore_ascii_case("x-zako-memory-id")
             {
                 continue;
             }

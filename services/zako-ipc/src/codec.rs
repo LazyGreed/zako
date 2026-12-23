@@ -69,6 +69,7 @@ pub enum ZkipMessage {
     Quit,
     Park,
     Resume,
+    Embed { model_mode: u8, dim: u32, texts: Vec<String> },
     // Engine -> Worker
     Ready(ReadyInfo),
     Tok(Vec<u32>),
@@ -79,6 +80,7 @@ pub enum ZkipMessage {
     KvDelta(KvDelta),
     Parked,
     Resumed,
+    EmbedResp { vectors: Vec<Vec<f32>>, prompt_tokens: u32 },
 }
 
 impl ZkipMessage {
@@ -91,6 +93,7 @@ impl ZkipMessage {
             Self::Quit => Opcode::Quit,
             Self::Park => Opcode::Park,
             Self::Resume => Opcode::Resume,
+            Self::Embed { .. } => Opcode::Embed,
             Self::Ready(_) => Opcode::Ready,
             Self::Tok(_) | Self::TokLogprobs { .. } => Opcode::Tok,
             Self::Done(_) => Opcode::Done,
@@ -99,6 +102,7 @@ impl ZkipMessage {
             Self::KvDelta(_) => Opcode::KvDelta,
             Self::Parked => Opcode::Parked,
             Self::Resumed => Opcode::Resumed,
+            Self::EmbedResp { .. } => Opcode::EmbedResp,
         }
     }
 }
@@ -160,6 +164,18 @@ pub enum ZkipPayloadRef<'a> {
     },
     Parked,
     Resumed,
+    Embed {
+        model_mode: u8,
+        dim: u32,
+        count: u32,
+        texts_raw: &'a [u8],
+    },
+    EmbedResp {
+        dim: u32,
+        count: u32,
+        prompt_tokens: u32,
+        vectors_le: &'a [u8],
+    },
 }
 
 #[inline]
@@ -257,6 +273,61 @@ pub fn encode_payload(
             dst.extend_from_slice(req.schema_keys.as_bytes());
         }
         ZkipMessage::Cancel | ZkipMessage::Quit | ZkipMessage::Park | ZkipMessage::Resume | ZkipMessage::Parked | ZkipMessage::Resumed => {}
+        ZkipMessage::Embed { model_mode, dim, texts } => {
+            let count = u32::try_from(texts.len()).map_err(|_| ZkipError::LengthOverflow)?;
+            let mut body_len: usize = 9;
+            for t in texts {
+                body_len = body_len
+                    .checked_add(4)
+                    .and_then(|n| n.checked_add(t.len()))
+                    .ok_or(ZkipError::LengthOverflow)?;
+            }
+            if body_len > ZKIP_MAX_PAYLOAD as usize {
+                return Err(ZkipError::PayloadTooLarge(
+                    u32::try_from(body_len).unwrap_or(u32::MAX),
+                ));
+            }
+            dst.reserve(body_len);
+            dst.put_u8(*model_mode);
+            dst.put_u32_le(*dim);
+            dst.put_u32_le(count);
+            for t in texts {
+                let tlen = u32::try_from(t.len()).map_err(|_| ZkipError::LengthOverflow)?;
+                dst.put_u32_le(tlen);
+                dst.extend_from_slice(t.as_bytes());
+            }
+        }
+        ZkipMessage::EmbedResp { vectors, prompt_tokens } => {
+            let count = u32::try_from(vectors.len()).map_err(|_| ZkipError::LengthOverflow)?;
+            let dim = vectors.first().map(|v| v.len()).unwrap_or(0);
+            let dim_u32 = u32::try_from(dim).map_err(|_| ZkipError::LengthOverflow)?;
+            for v in vectors {
+                if v.len() != dim {
+                    return Err(ZkipError::LengthOverflow);
+                }
+            }
+            let floats = vectors
+                .len()
+                .checked_mul(dim)
+                .ok_or(ZkipError::LengthOverflow)?;
+            let body_len = 12usize
+                .checked_add(floats.checked_mul(4).ok_or(ZkipError::LengthOverflow)?)
+                .ok_or(ZkipError::LengthOverflow)?;
+            if body_len > ZKIP_MAX_PAYLOAD as usize {
+                return Err(ZkipError::PayloadTooLarge(
+                    u32::try_from(body_len).unwrap_or(u32::MAX),
+                ));
+            }
+            dst.reserve(body_len);
+            dst.put_u32_le(dim_u32);
+            dst.put_u32_le(count);
+            dst.put_u32_le(*prompt_tokens);
+            for v in vectors {
+                for &f in v {
+                    dst.put_u32_le(f.to_bits());
+                }
+            }
+        }
         ZkipMessage::Ping(data) | ZkipMessage::Pong(data) => {
             if data.len() > ZKIP_MAX_PAYLOAD as usize {
                 return Err(ZkipError::PayloadTooLarge(
@@ -472,6 +543,60 @@ pub fn decode_payload_ref<'a>(
                 Opcode::Parked => ZkipPayloadRef::Parked,
                 Opcode::Resumed => ZkipPayloadRef::Resumed,
                 _ => unreachable!(),
+            })
+        }
+        Opcode::Embed => {
+            if payload.len() < 9 {
+                return Err(ZkipError::TruncatedPayload {
+                    expected: 9,
+                    actual: payload.len(),
+                });
+            }
+            let model_mode = payload[0];
+            let dim = u32::from_le_bytes(payload[1..5].try_into().unwrap());
+            let count = u32::from_le_bytes(payload[5..9].try_into().unwrap());
+            Ok(ZkipPayloadRef::Embed {
+                model_mode,
+                dim,
+                count,
+                texts_raw: &payload[9..],
+            })
+        }
+        Opcode::EmbedResp => {
+            if payload.len() < 12 {
+                return Err(ZkipError::TruncatedPayload {
+                    expected: 12,
+                    actual: payload.len(),
+                });
+            }
+            let dim = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+            let count = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+            let prompt_tokens = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+            let expected = 12usize
+                .checked_add(
+                    (dim as usize)
+                        .checked_mul(count as usize)
+                        .and_then(|n| n.checked_mul(4))
+                        .ok_or(ZkipError::LengthOverflow)?,
+                )
+                .ok_or(ZkipError::LengthOverflow)?;
+            if payload.len() < expected {
+                return Err(ZkipError::TruncatedPayload {
+                    expected,
+                    actual: payload.len(),
+                });
+            }
+            if payload.len() > expected {
+                return Err(ZkipError::TrailingBytes {
+                    expected,
+                    actual: payload.len(),
+                });
+            }
+            Ok(ZkipPayloadRef::EmbedResp {
+                dim,
+                count,
+                prompt_tokens,
+                vectors_le: &payload[12..],
             })
         }
         Opcode::Ping => Ok(ZkipPayloadRef::Ping(payload)),
@@ -717,6 +842,68 @@ pub fn decode_frame(header: &ZkipHeader, payload: &[u8]) -> Result<ZkipFrame, Zk
         }
         ZkipPayloadRef::Parked => ZkipMessage::Parked,
         ZkipPayloadRef::Resumed => ZkipMessage::Resumed,
+        ZkipPayloadRef::Embed {
+            model_mode,
+            dim,
+            count,
+            texts_raw,
+        } => {
+            let mut texts = Vec::with_capacity(count as usize);
+            let mut off = 0usize;
+            for _ in 0..count {
+                if off + 4 > texts_raw.len() {
+                    return Err(ZkipError::TruncatedPayload {
+                        expected: off + 4,
+                        actual: texts_raw.len(),
+                    });
+                }
+                let tlen =
+                    u32::from_le_bytes(texts_raw[off..off + 4].try_into().unwrap()) as usize;
+                off += 4;
+                if off + tlen > texts_raw.len() {
+                    return Err(ZkipError::TruncatedPayload {
+                        expected: off + tlen,
+                        actual: texts_raw.len(),
+                    });
+                }
+                let s = std::str::from_utf8(&texts_raw[off..off + tlen])?;
+                texts.push(s.to_string());
+                off += tlen;
+            }
+            if off != texts_raw.len() {
+                return Err(ZkipError::TrailingBytes {
+                    expected: off,
+                    actual: texts_raw.len(),
+                });
+            }
+            ZkipMessage::Embed {
+                model_mode,
+                dim,
+                texts,
+            }
+        }
+        ZkipPayloadRef::EmbedResp {
+            dim,
+            count,
+            prompt_tokens,
+            vectors_le,
+        } => {
+            let mut vectors = Vec::with_capacity(count as usize);
+            let mut off = 0usize;
+            for _ in 0..count {
+                let mut v = Vec::with_capacity(dim as usize);
+                for _ in 0..dim {
+                    let bits = u32::from_le_bytes(vectors_le[off..off + 4].try_into().unwrap());
+                    v.push(f32::from_bits(bits));
+                    off += 4;
+                }
+                vectors.push(v);
+            }
+            ZkipMessage::EmbedResp {
+                vectors,
+                prompt_tokens,
+            }
+        }
     };
     Ok(ZkipFrame {
         req_id: header.req_id,
@@ -756,5 +943,39 @@ mod logprob_tests {
         assert_ne!(hdr2.flags & FLAG_LOGPROBS, 0);
         let dec2 = decode_frame(&hdr2, &buf[ZKIP_HEADER_LEN..]).unwrap();
         assert_eq!(dec2.message, lp_msg);
+    }
+
+    #[test]
+    fn embed_and_embed_resp_roundtrip() {
+        let mut buf = BytesMut::new();
+        let req = ZkipFrame::new(
+            42,
+            0,
+            ZkipMessage::Embed {
+                model_mode: 1,
+                dim: 384,
+                texts: vec!["hello world".into(), "zako embed".into()],
+            },
+        );
+        encode_frame(&req, &mut buf).unwrap();
+        let hdr = ZkipHeader::from_bytes(buf[..ZKIP_HEADER_LEN].try_into().unwrap()).unwrap();
+        assert_eq!(hdr.opcode().unwrap(), Opcode::Embed);
+        let dec = decode_frame(&hdr, &buf[ZKIP_HEADER_LEN..]).unwrap();
+        assert_eq!(dec, req);
+
+        buf.clear();
+        let resp = ZkipFrame::new(
+            42,
+            0,
+            ZkipMessage::EmbedResp {
+                vectors: vec![vec![0.5, -0.5, 0.7071], vec![0.1, 0.2, 0.3]],
+                prompt_tokens: 7,
+            },
+        );
+        encode_frame(&resp, &mut buf).unwrap();
+        let hdr2 = ZkipHeader::from_bytes(buf[..ZKIP_HEADER_LEN].try_into().unwrap()).unwrap();
+        assert_eq!(hdr2.opcode().unwrap(), Opcode::EmbedResp);
+        let dec2 = decode_frame(&hdr2, &buf[ZKIP_HEADER_LEN..]).unwrap();
+        assert_eq!(dec2, resp);
     }
 }

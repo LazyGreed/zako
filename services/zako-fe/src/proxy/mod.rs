@@ -151,7 +151,8 @@ fn is_forwardable_header(name: &hyper::header::HeaderName) -> bool {
         || name.as_str().eq_ignore_ascii_case("cookie")
         || name.as_str().eq_ignore_ascii_case("x-api-key")
         || name.as_str().eq_ignore_ascii_case("x-goog-api-key")
-        || name.as_str().eq_ignore_ascii_case("x-zako-worker-secret"))
+        || name.as_str().eq_ignore_ascii_case("x-zako-worker-secret")
+        || name.as_str().eq_ignore_ascii_case("x-zako-memory-id"))
 }
 
 fn auth_err_response(err: AuthError) -> Response<RespBody> {
@@ -618,7 +619,7 @@ pub async fn handle_inference(
     // Parse protocol & normalize request payload into OpenAI format for translation routes.
     // Keep the single parsed OpenAI `Value` so routing/quota inspection avoids re-parsing
     // multi-megabyte multimodal JSON bodies multiple times on the hot path.
-    let (kind, requested_model, is_stream, upstream_path, forward_bytes, parsed_forward) =
+    let (kind, requested_model, is_stream, upstream_path, mut forward_bytes, mut parsed_forward) =
         if path == "/v1/messages" {
             let Ok(payload) = serde_json::from_slice::<Value>(&body_bytes) else {
                 return json_response(
@@ -715,6 +716,40 @@ pub async fn handle_inference(
             )
         };
 
+
+    // Track 3: strictly opt-in bounded gateway memory (`X-Zako-Memory-Id`).
+    // Zero overhead when the header is absent.
+    if let Some(raw_mid) = headers
+        .get("x-zako-memory-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Err(e) = zako_mem::validate_memory_id(raw_mid) {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                error_envelope(
+                    format!("invalid X-Zako-Memory-Id: {e}"),
+                    "invalid_request_error",
+                    Some("X-Zako-Memory-Id"),
+                    "invalid_memory_id",
+                ),
+            );
+        }
+        if let (Some(reg), Some(val)) = (&state.memory, parsed_forward.as_mut()) {
+            if let Some(query) = zako_mem::assemble::extract_latest_user_query(val) {
+                if let Ok(recalled) = reg.recall(raw_mid, &query, &zako_mem::RetrievalParams::default()) {
+                    if !recalled.items.is_empty()
+                        && zako_mem::assemble::inject_into_openai_value(val, &recalled.items)
+                    {
+                        if let Ok(bytes) = serde_json::to_vec(val) {
+                            forward_bytes = Bytes::from(bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let model_ref = requested_model.as_deref().unwrap_or("");
     let est_tokens = match parsed_forward.as_ref() {
         Some(v) => crate::router::estimate_prompt_tokens_from_value(v, forward_bytes.len()) as u64,
@@ -775,6 +810,7 @@ pub async fn handle_inference(
     }
 
     let group_hint = headers.get("x-zako-routing-group").and_then(|v| v.to_str().ok());
+    let session_id = headers.get("x-zako-session-id").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty());
     let mut exclude = Vec::new();
     let max_attempts = state.cluster.list_nodes().len().max(1);
     let mut last_err = String::new();
@@ -793,11 +829,12 @@ pub async fn handle_inference(
     let mut last_mem_err: Option<(StatusCode, Bytes)> = None;
 
     for attempt in 0..max_attempts {
-        let (node, mut lease) = match state.cluster.reserve_for_request_with_capabilities_parsed(
+        let (node, mut lease) = match state.cluster.reserve_for_request_with_session(
             model_ref,
             group_hint,
             &exclude,
             ctx.as_ref().map(|c| (c.user_id.as_str(), c.eff_max_concurrent)),
+            session_id,
             &forward_bytes,
             parsed_forward.as_ref(),
             min_ctx_tokens,
@@ -1347,6 +1384,216 @@ pub async fn handle_audio_transcription(
             )
         }
     }
+}
+
+async fn forward_json_utility_endpoint(
+    state: Arc<FeState>,
+    headers: HeaderMap,
+    body_bytes: Bytes,
+    upstream_path: &str,
+    default_model: &str,
+) -> Response<RespBody> {
+    let ctx = if let Some(auth) = &state.auth {
+        match authenticate_request(auth, &headers, AuthRequirements::default()) {
+            Ok(c) => Some(c),
+            Err(e) => return auth_err_response(e),
+        }
+    } else {
+        None
+    };
+
+    let parsed: Value = match serde_json::from_slice(&body_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                error_envelope(
+                    format!("invalid JSON body: {e}"),
+                    "invalid_request_error",
+                    None,
+                    "invalid_json",
+                ),
+            );
+        }
+    };
+
+    let model_name = parsed
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_model)
+        .to_string();
+    let est_tokens = crate::router::estimate_prompt_tokens_from_value(&parsed, body_bytes.len()) as u64;
+
+    if let (Some(auth), Some(c)) = (&state.auth, &ctx) {
+        if parsed.get("model").and_then(Value::as_str).is_some_and(|m| !m.trim().is_empty())
+            && !is_model_allowed(c, &model_name)
+        {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                error_envelope(
+                    format!("model '{model_name}' not allowed for this key"),
+                    "auth_error",
+                    Some("model"),
+                    "model_not_allowed",
+                ),
+            );
+        }
+        let decision = auth.enforce_key_policy(c, Some(&model_name), est_tokens, None);
+        if !decision.allowed {
+            let status = StatusCode::from_u16(decision.status_code)
+                .unwrap_or(StatusCode::TOO_MANY_REQUESTS);
+            let (err_type, err_code) = if status == StatusCode::TOO_MANY_REQUESTS {
+                ("rate_limit_error", "rate_limit_exceeded")
+            } else {
+                ("policy_error", "policy_denied")
+            };
+            let mut resp = json_response(
+                status,
+                error_envelope(decision.message, err_type, None, err_code),
+            );
+            if let Some(secs) = decision.retry_after_s.filter(|&s| s > 0) {
+                if let Ok(hv) = hyper::header::HeaderValue::from_str(&secs.to_string()) {
+                    resp.headers_mut().insert("retry-after", hv);
+                }
+            }
+            return resp;
+        }
+    }
+
+    let group = headers.get("x-zako-routing-group").and_then(|v| v.to_str().ok());
+    let (node, mut lease) = match state
+        .cluster
+        .reserve(
+            "",
+            group,
+            &[],
+            ctx.as_ref().map(|c| (c.user_id.as_str(), c.eff_max_concurrent)),
+            &[],
+        )
+        .await
+    {
+        Ok(pair) => pair,
+        Err(DispatchError::Unavailable) => {
+            return json_response(
+                StatusCode::BAD_GATEWAY,
+                error_envelope(
+                    format!("no healthy worker available for {upstream_path}"),
+                    "server_error",
+                    None,
+                    "upstream_unavailable",
+                ),
+            );
+        }
+        Err(err) => return dispatch_error(err),
+    };
+
+    let Ok(uri) = format!("{}{}", node.base_url, upstream_path).parse::<Uri>() else {
+        return json_response(
+            StatusCode::BAD_GATEWAY,
+            error_envelope("invalid upstream URI", "server_error", None, "invalid_upstream"),
+        );
+    };
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(CONTENT_TYPE, "application/json");
+    if let Some(wk) = &state.config.worker_secret {
+        if !wk.trim().is_empty() && node.worker_origin().is_some() {
+            builder = builder.header("x-zako-worker-secret", wk.as_str());
+        }
+    }
+    let Ok(req) = builder.body(Full::new(body_bytes)) else {
+        return json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error_envelope("failed to build upstream request", "server_error", None, "internal_error"),
+        );
+    };
+    let upstream_timeout = Duration::from_secs(state.config.upstream_timeout_secs.max(1));
+    let upstream_started = Instant::now();
+    match tokio::time::timeout(upstream_timeout, state.client.request(req)).await {
+        Ok(Ok(resp)) => {
+            let status = resp.status();
+            state.metrics.observe_upstream_ttft(upstream_started.elapsed());
+            let raw = match collect_with_timeout(resp.into_body(), upstream_timeout).await {
+                Ok(b) => b,
+                Err(err) => {
+                    state.metrics.observe_upstream_duration(upstream_started.elapsed());
+                    return json_response(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        error_envelope(err, "server_error", None, "upstream_timeout"),
+                    );
+                }
+            };
+            state.metrics.observe_upstream_duration(upstream_started.elapsed());
+            if status.is_success() {
+                lease.success();
+            }
+            if let (Some(buf), Some(c)) = (&state.usage_buffer, &ctx) {
+                let prompt_tokens = serde_json::from_slice::<Value>(&raw)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("usage")
+                            .and_then(|u| u.get("prompt_tokens").or_else(|| u.get("total_tokens")))
+                            .and_then(Value::as_u64)
+                    })
+                    .unwrap_or(est_tokens);
+                buf.record(UsageEvent {
+                    user_id: c.user_id.clone(),
+                    key_id: if c.key_id.is_empty() { None } else { Some(c.key_id.clone()) },
+                    model: model_name,
+                    prompt_tokens: prompt_tokens as i64,
+                    completion_tokens: 0,
+                    error: !status.is_success(),
+                    latency_ms: lease.elapsed_ms(),
+                    timestamp: unix_now_f64(),
+                });
+            }
+            Response::builder()
+                .status(status)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(raw).map_err(|n| match n {}).boxed())
+                .expect("valid utility response")
+        }
+        Ok(Err(e)) => {
+            state.metrics.observe_upstream_duration(upstream_started.elapsed());
+            json_response(
+                StatusCode::BAD_GATEWAY,
+                error_envelope(e.to_string(), "server_error", None, "upstream_unavailable"),
+            )
+        }
+        Err(_) => {
+            state.metrics.observe_upstream_duration(upstream_started.elapsed());
+            json_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                error_envelope(
+                    format!("upstream request timed out after {}s", upstream_timeout.as_secs()),
+                    "server_error",
+                    None,
+                    "upstream_timeout",
+                ),
+            )
+        }
+    }
+}
+
+/// Handle `POST /v1/embeddings` (auth, RBAC, quota, cluster forward).
+pub async fn handle_embeddings(
+    state: Arc<FeState>,
+    headers: HeaderMap,
+    body_bytes: Bytes,
+) -> Response<RespBody> {
+    forward_json_utility_endpoint(state, headers, body_bytes, "/v1/embeddings", "zako-embed-lexical-v1").await
+}
+
+/// Handle `POST /v1/rerank` (auth, RBAC, quota, cluster forward).
+pub async fn handle_rerank(
+    state: Arc<FeState>,
+    headers: HeaderMap,
+    body_bytes: Bytes,
+) -> Response<RespBody> {
+    forward_json_utility_endpoint(state, headers, body_bytes, "/v1/rerank", "zako-rerank-bm25-v1").await
 }
 
 fn extract_cached_tokens(usage: &Value) -> u64 {

@@ -132,6 +132,8 @@ def rust_fe_routes():
         ("POST", "/v1/completions"),
         ("POST", "/v1/messages"),
         ("POST", "/v1/audio/transcriptions"),
+        ("POST", "/v1/embeddings"),
+        ("POST", "/v1/rerank"),
         ("GET", "/v1/pi-setup/{id}"),
         ("POST", "/internal/cluster/register"),
         ("POST", "/internal/cluster/heartbeat"),

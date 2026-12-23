@@ -216,6 +216,29 @@ pub fn estimate_prompt_tokens_from_value(val: &serde_json::Value, raw_len: usize
         }
     } else if let Some(prompt) = val.get("prompt").and_then(|p| p.as_str()) {
         chars += prompt.len();
+    } else if let Some(input) = val.get("input") {
+        if let Some(s) = input.as_str() {
+            chars += s.len();
+        } else if let Some(arr) = input.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    chars += s.len();
+                }
+            }
+        } else {
+            chars = raw_len;
+        }
+    } else if let Some(query) = val.get("query").and_then(|q| q.as_str()) {
+        chars += query.len();
+        if let Some(docs) = val.get("documents").and_then(|d| d.as_array()) {
+            for doc in docs {
+                if let Some(s) = doc.as_str() {
+                    chars += s.len();
+                } else if let Some(s) = doc.get("text").and_then(|t| t.as_str()) {
+                    chars += s.len();
+                }
+            }
+        }
     } else {
         chars = raw_len;
     }

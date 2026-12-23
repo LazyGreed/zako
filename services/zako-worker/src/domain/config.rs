@@ -193,6 +193,12 @@ pub struct ModelPoolEntry {
     #[serde(default)]
     pub supports_audio: Option<bool>,
     #[serde(default)]
+    pub supports_embed: Option<bool>,
+    #[serde(default)]
+    pub supports_rerank: Option<bool>,
+    #[serde(default)]
+    pub embed_dim: Option<u32>,
+    #[serde(default)]
     pub supports_thinking: Option<bool>,
     #[serde(default)]
     pub reasoning_efforts: Option<Vec<String>>,
@@ -246,6 +252,26 @@ impl ModelPoolEntry {
             .is_some_and(zako_mm::inspect_g4vis_supports_audio)
     }
 
+    pub fn supports_embed(&self) -> bool {
+        if let Some(flag) = self.supports_embed {
+            return flag;
+        }
+        matches!(
+            self.track.as_deref().map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("embed")
+        )
+    }
+
+    pub fn supports_rerank(&self) -> bool {
+        if let Some(flag) = self.supports_rerank {
+            return flag;
+        }
+        matches!(
+            self.track.as_deref().map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("rerank")
+        )
+    }
+
     /// Return true when this entry targets `zako-lamq14` (via track, engine binary, or logical model name).
     pub fn is_lamq14(&self) -> bool {
         let track = self.track.as_deref().unwrap_or("").to_ascii_lowercase();
@@ -273,7 +299,9 @@ impl ModelPoolEntry {
             return Some(p.clone());
         }
         let track = self.track.as_deref().unwrap_or("").to_ascii_lowercase();
-        let bin_name = if track == "glimmer" || self.is_glimmer() {
+        let bin_name = if track == "embed" || track == "rerank" {
+            "zako-embed"
+        } else if track == "glimmer" || self.is_glimmer() {
             "zako-glimmer"
         } else if track == "gemma4" || self.is_gemma4() {
             "zako-gemma4"

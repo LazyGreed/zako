@@ -4,17 +4,17 @@
 
 > **Native C++/CUDA inference engine and distributed Rust serving stack for Qwen 4 and Gemma 4.**
 
-[![Version](https://img.shields.io/badge/version-0.2.0-17191B?style=flat-square)](https://github.com/LazyGreed/zako/releases) [![CUDA](https://img.shields.io/badge/CUDA-sm__86%20%7C%20sm__120a%20%7C%20sm__121a-485BFF?style=flat-square)](docs/01-architecture.md) [![License](https://img.shields.io/badge/license-GPL--3.0-656A67?style=flat-square)](LICENSE)
+[![Version](https://img.shields.io/badge/version-0.2.4-17191B?style=flat-square)](https://github.com/LazyGreed/zako/releases) [![CUDA](https://img.shields.io/badge/CUDA-sm__86%20%7C%20sm__120a%20%7C%20sm__121a-485BFF?style=flat-square)](docs/01-architecture.md) [![License](https://img.shields.io/badge/license-GPL--3.0-656A67?style=flat-square)](LICENSE)
 
 [Website](https://zako.kosal.dev) · [Documentation](https://zako.kosal.dev/docs) · [Benchmarks](docs/04-benchmarks.md) · [API Reference](docs/08-api-reference.md)
 
 ## Highlights
 
-- **Native C++/CUDA backends** (`zako-core`, `zako-lamq14`, `zako-gemma4`, `zako-glimmer`) with zero PyTorch or Python runtime overhead on the hot path.
+- **Native C++/CUDA backends** (`zako-core`, `zako-lamq14`, `zako-gemma4`, `zako-glimmer`) with zero PyTorch or Python runtime overhead on the hot path, stream-explicit reset hygiene, and `zako-glimmer` premature-EOS guards.
 - **Paged INT8/FP8/INT4 KV cache + GD-Size radix prefix cache** — up to `19.26×` Turn-2 prefill speedup and `128K` context @ `B=32` (`32/32 PASS`) on unified-memory Blackwell.
 - **Hybrid VRAM/RAM expert streaming (`zako-lamq14`)** — runs 35B MoE (`qwen4-35b-a3b`) inside `<= 10 GiB` VRAM on consumer GPUs (RTX 5070 Ti / RTX 3050 6 GB) with `0` cross-slot stutters.
 - **DFlash2 + adaptive speculative decoding** with sync-free pinned host staging and CUDA Graph batch decode caches (`B <= 16`–`32`).
-- **Rust serving plane (`zako-fe` + `zako-worker`)** — OpenAI-compatible `/v1/chat/completions`, SSE streaming, tool calls, `response_format` grammar constraints, warm-prefix KV routing, RBAC, and built-in `/chat`, `/account`, `/admin`, `/docs` web apps.
+- **Rust serving plane (`zako-fe` + `zako-worker` + `zako-mem`)** — OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, `/v1/rerank`, SSE streaming, tool calls, `response_format` grammar constraints, `X-Zako-Session-Id` warm-prefix routing, opt-in `X-Zako-Memory-Id` bounded gateway memory, RBAC, and built-in `/chat`, `/account`, `/admin`, `/docs` web apps.
 
 ## Fair Live Benchmarks (`v0.2.0`)
 

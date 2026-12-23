@@ -1,0 +1,15 @@
+[package]
+name = "zako-mem"
+version = "0.2.0"
+edition = "2021"
+description = "Pure-Rust bounded-byte KV-prefix-safe memory kernel with U > T > A trust rings and CAS snapshots for Zako"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

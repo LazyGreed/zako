@@ -1,6 +1,6 @@
 {
   "name": "zako",
-  "version": "0.2.0",
+  "version": "0.2.4",
   "commit": "611b8e6",
   "description": "Native C++/CUDA inference engine and distributed Rust serving stack for Qwen 4 and Gemma 4.",
   "tagline": "Native CUDA kernels. Independent GPU workers. One OpenAI-compatible gateway.",
@@ -14,11 +14,11 @@
     "Local model weights and tokenizers matching the selected backend (no weights bundled)."
   ],
   "features": [
-    "**Native C++/CUDA backends** (`zako-core`, `zako-lamq14`, `zako-gemma4`, `zako-glimmer`) with zero PyTorch or Python runtime overhead on the hot path.",
+    "**Native C++/CUDA backends** (`zako-core`, `zako-lamq14`, `zako-gemma4`, `zako-glimmer`) with zero PyTorch or Python runtime overhead on the hot path, stream-explicit reset hygiene, and `zako-glimmer` premature-EOS guards.",
     "**Paged INT8/FP8/INT4 KV cache + GD-Size radix prefix cache** \u2014 up to `19.26\u00d7` Turn-2 prefill speedup and `128K` context @ `B=32` (`32/32 PASS`) on unified-memory Blackwell.",
     "**Hybrid VRAM/RAM expert streaming (`zako-lamq14`)** \u2014 runs 35B MoE (`qwen4-35b-a3b`) inside `<= 10 GiB` VRAM on consumer GPUs (RTX 5070 Ti / RTX 3050 6 GB) with `0` cross-slot stutters.",
     "**DFlash2 + adaptive speculative decoding** with sync-free pinned host staging and CUDA Graph batch decode caches (`B <= 16`\u2013`32`).",
-    "**Rust serving plane (`zako-fe` + `zako-worker`)** \u2014 OpenAI-compatible `/v1/chat/completions`, SSE streaming, tool calls, `response_format` grammar constraints, warm-prefix KV routing, RBAC, and built-in `/chat`, `/account`, `/admin`, `/docs` web apps."
+    "**Rust serving plane (`zako-fe` + `zako-worker` + `zako-mem`)** \u2014 OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, `/v1/rerank`, SSE streaming, tool calls, `response_format` grammar constraints, `X-Zako-Session-Id` warm-prefix routing, opt-in `X-Zako-Memory-Id` bounded gateway memory, RBAC, and built-in `/chat`, `/account`, `/admin`, `/docs` web apps."
   ],
   "benchmark_config": {
     "release": "v0.2.0",
