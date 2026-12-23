@@ -1,7 +1,7 @@
 {
   "name": "zako",
-  "version": "0.2.7",
-  "commit": "v0.2.7",
+  "version": "0.2.8",
+  "commit": "v0.2.8",
   "description": "Native C++/CUDA inference engine and distributed Rust serving stack for Qwen 4 and Gemma 4.",
   "tagline": "Native CUDA kernels. Independent GPU workers. One OpenAI-compatible gateway.",
   "port": 8990,

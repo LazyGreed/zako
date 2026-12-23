@@ -357,6 +357,87 @@ fn render_gemma_tool_response(out: &mut String, tool_name: &str, body: &str) {
 /// turn markers with `reasoning_effort` and `tools` support.
 ///
 /// Returns `(prompt_text, starts_in_think)`.
+/// Serialize an OpenAI tool definition in canonical Qwen4/OpenAI key order
+/// (`type`, `function`: `{name, description, parameters}`) instead of `serde_json`'s
+/// alphabetical `BTreeMap` ordering, which places `description` before `name` and
+/// degrades Qwen4 Q4 tool recognition on the first tool in `<tools>`.
+fn format_qwen4_tool_json(out: &mut String, tool: &Value) {
+    let func = tool.get("function").unwrap_or(tool);
+    let tool_type = tool
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("function");
+    out.push_str("{\"type\":");
+    out.push_str(&serde_json::to_string(tool_type).unwrap_or_else(|_| "\"function\"".into()));
+    out.push_str(",\"function\":{");
+    let mut first = true;
+    if let Some(obj) = func.as_object() {
+        for key in ["name", "description", "parameters"] {
+            if let Some(val) = obj.get(key) {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push('"');
+                out.push_str(key);
+                out.push_str("\":");
+                if key == "parameters" {
+                    format_qwen4_schema_json(out, val);
+                } else {
+                    out.push_str(&serde_json::to_string(val).unwrap_or_else(|_| "null".into()));
+                }
+            }
+        }
+        for (k, v) in obj {
+            if matches!(k.as_str(), "name" | "description" | "parameters") {
+                continue;
+            }
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into()));
+            out.push(':');
+            out.push_str(&serde_json::to_string(v).unwrap_or_else(|_| "null".into()));
+        }
+    }
+    out.push_str("}}");
+}
+
+fn format_qwen4_schema_json(out: &mut String, val: &Value) {
+    let Some(obj) = val.as_object() else {
+        out.push_str(&serde_json::to_string(val).unwrap_or_else(|_| "null".into()));
+        return;
+    };
+    out.push('{');
+    let mut first = true;
+    for key in ["type", "properties", "required"] {
+        if let Some(v) = obj.get(key) {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push('"');
+            out.push_str(key);
+            out.push_str("\":");
+            out.push_str(&serde_json::to_string(v).unwrap_or_else(|_| "null".into()));
+        }
+    }
+    for (k, v) in obj {
+        if matches!(k.as_str(), "type" | "properties" | "required") {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into()));
+        out.push(':');
+        out.push_str(&serde_json::to_string(v).unwrap_or_else(|_| "null".into()));
+    }
+    out.push('}');
+}
+
 pub fn apply_chat_template_with_options(
     model_id: &str,
     messages: &[ChatMessage],
@@ -627,19 +708,8 @@ pub fn apply_chat_template_with_options(
     if let Some(tool_list) = tools.filter(|t| !t.is_empty()) {
         out.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
         for t in tool_list {
-            let normalized = if t.get("type").and_then(|v| v.as_str()) == Some("function")
-                && t.get("function").is_some()
-            {
-                t.clone()
-            } else if let Some(func) = t.get("function") {
-                serde_json::json!({ "type": "function", "function": func })
-            } else {
-                serde_json::json!({ "type": "function", "function": t })
-            };
-            if let Ok(j) = serde_json::to_string(&normalized) {
-                out.push_str(&j);
-                out.push('\n');
-            }
+            format_qwen4_tool_json(&mut out, t);
+            out.push('\n');
         }
         out.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
     }

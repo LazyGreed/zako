@@ -601,6 +601,9 @@ fn chat_template_qwen4_xml_tools_and_history_parity() {
         .find("<|im_start|>system\nBe concise.<|im_end|>\n")
         .expect("separate system block");
     assert!(sys_pos > tools_end);
+    // Canonical OpenAI/Qwen4 tool key order: "type" before "function", "name" before "description"/"parameters".
+    let tool_type_pos = sys_prompt.find("{\"type\":\"function\",\"function\":{\"name\":\"bash\"").expect("canonical tool json order");
+    assert!(tool_type_pos < tools_end);
 }
 
 #[tokio::test]
