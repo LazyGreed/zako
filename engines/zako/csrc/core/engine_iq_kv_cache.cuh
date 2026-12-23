@@ -425,6 +425,13 @@ inline void Qwen4IQEngine::reset_slot(int slot) {
         slot_gdn_bf16_dirty[cur_bound_lane] = false;
         slot_gdn_fp32_dirty[cur_bound_lane] = false;
     }
+    for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+        QsaSlotView v;
+        __nv_bfloat16* tail_ptr = idx_slot_view(q, slot, &v) ? v.tail : ((slot == 0) ? d_idx_tail[q] : nullptr);
+        if (tail_ptr) {
+            CUDA_CHECK(cudaMemsetAsync(tail_ptr, 0, 3 * 128 * sizeof(__nv_bfloat16), stream));
+        }
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
