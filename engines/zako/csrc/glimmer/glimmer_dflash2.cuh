@@ -470,7 +470,8 @@ struct DFlash2Assistant {
     static constexpr int kTargetLayers[5] = {1, 13, 25, 37, 49};
 
     bool loaded = false;
-    int  ctx_frontier = 0; // number of target positions materialized into draft KV cache
+    int  ctx_frontier    = 0; // number of target positions materialized into draft KV cache
+    int  ctx_valid_start = 0; // earliest valid target position in ring buffer
 
     DFlash2Nvfp4   fc;             // [6656, 33280]
     __nv_bfloat16* hidden_norm     = nullptr;
@@ -648,11 +649,12 @@ struct DFlash2Assistant {
         }
         loaded = true;
         ctx_frontier = 0;
+        ctx_valid_start = 0;
         std::fprintf(stderr, "[dflash2] Assistant ready (5L, block=%d, mask=%d, rank=%d)\n",
                      kBlockSize, kMaskTokenId, kSelectorRank);
     }
 
-    void reset_context() { ctx_frontier = 0; }
+    void reset_context() { ctx_frontier = 0; ctx_valid_start = 0; }
 
     static void linear_bf16(
         cublasHandle_t cublas, cudaStream_t stream,
@@ -676,6 +678,7 @@ struct DFlash2Assistant {
     // from d_target_feats[0..count, 5*D] into draft layer context KV caches.
     void materialize_context(int count, int pos_start, cudaStream_t stream, BlackwellFp4Lt* fp4_lt = nullptr) {
         if (!loaded || count <= 0) return;
+        if (ctx_frontier == 0) ctx_valid_start = pos_start;
         auto ctx_lin = [&](const float* X, const DFlash2Nvfp4& w, float* Y, bool reuse_x = false) {
             if (count >= 2 && fp4_lt) {
                 int m_pad = (count + 15) & ~15;
@@ -723,7 +726,7 @@ struct DFlash2Assistant {
         launch_glimmer_centered_rmsnorm(d_h, nullptr, d_h, kBlockSize, kD, 1e-5f, stream, 0.0f);
 
         int ctx_end   = ctx_frontier;
-        int ctx_start = std::max(0, ctx_end - (kRingCap - kBlockSize));
+        int ctx_start = std::max(ctx_valid_start, ctx_end - (kRingCap - kBlockSize));
         float attn_scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
 
         auto draft_lin = [&](const float* X, const DFlash2Nvfp4& w, float* Y, int M, bool reuse_x = false) {
