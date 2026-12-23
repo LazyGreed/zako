@@ -1764,7 +1764,7 @@ __global__ void qwen4_qsa_score_groups_sm120_kernel(
         }
     }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("griddepcontrol.launch_dependents;");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }
 
@@ -1884,14 +1884,14 @@ __global__ void qwen4_qsa_score_groups_tc_sm120_kernel(
         __syncthreads();
     }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("griddepcontrol.launch_dependents;");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }
 
 // Fast GPU top-512 selection from scores[t, 0..completed-1] (4-pass 8-bit SMEM Radix Select + warp-ballot tie-break!)
 // 1 block per query t, 256 threads/block (7.75x fewer global reads than 31-pass binary search, 100% bit-exact!)
 __global__ void qwen4_qsa_topk512_sm120_kernel(
-    const float* __restrict__ scores, // [T, max_groups]
+    const float* scores, // [T, max_groups]
     const int* __restrict__ pos_dev,
     int start_pos,
     int* __restrict__ top_groups,     // [T, 512]
@@ -1921,7 +1921,7 @@ __global__ void qwen4_qsa_topk512_sm120_kernel(
     if (tid == 0) { s_prefix = 0u; s_rem = 512u; }
     __syncthreads();
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("griddepcontrol.wait;");
+    asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 
     // Wave 11: 3-pass (11+10+10-bit) float4 vectorized radix select (16x less pass-0 atomic contention, 25% less DRAM traffic)
@@ -1956,7 +1956,7 @@ __global__ void qwen4_qsa_topk512_sm120_kernel(
         };
         int n4_full = n4 & ~31;
         for (int g4 = tid; g4 < n4_full; g4 += 256) {
-            float4 v = sc4[g4];
+            float4 v = __ldcg(sc4 + g4);
             agg_add(__float_as_uint(v.x));
             agg_add(__float_as_uint(v.y));
             agg_add(__float_as_uint(v.z));
@@ -1972,7 +1972,7 @@ __global__ void qwen4_qsa_topk512_sm120_kernel(
             }
         };
         for (int g4 = n4_full + tid; g4 < n4; g4 += 256) {
-            float4 v = sc4[g4];
+            float4 v = __ldcg(sc4 + g4);
             agg_add_div(__float_as_uint(v.x));
             agg_add_div(__float_as_uint(v.y));
             agg_add_div(__float_as_uint(v.z));
@@ -1980,7 +1980,7 @@ __global__ void qwen4_qsa_topk512_sm120_kernel(
         }
         int g_tail = (n4 << 2) + tid;
         if (g_tail < completed) {
-            agg_add_div(__float_as_uint(sc[g_tail]));
+            agg_add_div(__float_as_uint(__ldcg(sc + g_tail)));
         }
         __syncthreads();
 
@@ -2007,7 +2007,7 @@ __global__ void qwen4_qsa_topk512_sm120_kernel(
 
     // Collect strictly > thresh first (float4 vectorized)
     for (int g4 = tid; g4 < n4; g4 += 256) {
-        float4 v = sc4[g4];
+        float4 v = __ldcg(sc4 + g4);
         int base = g4 << 2;
         if (__float_as_uint(v.x) > thresh) { uint32_t idx = atomicAdd(&s_cnt, 1u); if (idx < 512u) out[idx] = base; }
         if (__float_as_uint(v.y) > thresh) { uint32_t idx = atomicAdd(&s_cnt, 1u); if (idx < 512u) out[idx] = base + 1; }
@@ -2015,7 +2015,7 @@ __global__ void qwen4_qsa_topk512_sm120_kernel(
         if (__float_as_uint(v.w) > thresh) { uint32_t idx = atomicAdd(&s_cnt, 1u); if (idx < 512u) out[idx] = base + 3; }
     }
     int g_tail = (n4 << 2) + tid;
-    if (g_tail < completed && __float_as_uint(sc[g_tail]) > thresh) {
+    if (g_tail < completed && __float_as_uint(__ldcg(sc + g_tail)) > thresh) {
         uint32_t idx = atomicAdd(&s_cnt, 1u);
         if (idx < 512u) out[idx] = g_tail;
     }

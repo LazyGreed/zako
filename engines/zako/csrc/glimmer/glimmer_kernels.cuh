@@ -599,25 +599,43 @@ struct BlackwellFp4Lt {
 
     void init(int max_M, int max_N, int max_K) {
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
-        if (cublasLtCreate(&handle) != CUBLAS_STATUS_SUCCESS) return;
-        if (cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return;
+        auto cleanup = [&]() {
+            if (d_x_fp4)        { cudaFree(d_x_fp4);        d_x_fp4 = nullptr; }
+            if (d_x_scale_swiz) { cudaFree(d_x_scale_swiz); d_x_scale_swiz = nullptr; }
+            if (d_w_scale_swiz) { cudaFree(d_w_scale_swiz); d_w_scale_swiz = nullptr; }
+            if (d_ws)           { cudaFree(d_ws);           d_ws = nullptr; }
+            if (op_desc)        { cublasLtMatmulDescDestroy(op_desc); op_desc = nullptr; }
+            if (handle)         { cublasLtDestroy(handle);  handle = nullptr; }
+            ready = false;
+        };
+        if (cublasLtCreate(&handle) != CUBLAS_STATUS_SUCCESS) { cleanup(); return; }
+        if (cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) { cleanup(); return; }
         cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
         cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
-        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode));
-        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode));
+        if (cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode)) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode)) != CUBLAS_STATUS_SUCCESS) {
+            cleanup();
+            return;
+        }
 
         int max_M_pad = (max_M + 127) & ~127;
         int max_N_pad = (max_N + 127) & ~127;
         int max_K_blk = ((max_K >> 4) + 3) & ~3;
 
-        cudaMalloc(&d_x_fp4,        static_cast<size_t>(max_M_pad) * (max_K >> 1));
-        cudaMalloc(&d_x_scale_swiz, static_cast<size_t>(max_M_pad) * max_K_blk);
-        cudaMalloc(&d_w_scale_swiz, static_cast<size_t>(max_N_pad) * max_K_blk);
-        cudaMalloc(&d_ws,           kWsBytes);
+        if (cudaMalloc(&d_x_fp4,        static_cast<size_t>(max_M_pad) * (max_K >> 1)) != cudaSuccess ||
+            cudaMalloc(&d_x_scale_swiz, static_cast<size_t>(max_M_pad) * max_K_blk)    != cudaSuccess ||
+            cudaMalloc(&d_w_scale_swiz, static_cast<size_t>(max_N_pad) * max_K_blk)    != cudaSuccess ||
+            cudaMalloc(&d_ws,           kWsBytes)                                      != cudaSuccess) {
+            cleanup();
+            return;
+        }
 
-        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_x_scale_swiz, sizeof(d_x_scale_swiz));
+        if (cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_x_scale_swiz, sizeof(d_x_scale_swiz)) != CUBLAS_STATUS_SUCCESS) {
+            cleanup();
+            return;
+        }
         ready = true;
 #else
         (void)max_M; (void)max_N; (void)max_K;

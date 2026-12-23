@@ -297,6 +297,9 @@ inline void Qwen4IQEngine::init_kv_page_pool() {
         kv_pool.set_free_host_slab_callback([this](int32_t first_phys, int32_t num_pages) {
             auto it = kv_dynamic_slabs_owned.find(first_phys);
             if (it == kv_dynamic_slabs_owned.end()) return;
+            if (uva_pf_stream) {
+                cudaStreamSynchronize(uva_pf_stream);
+            }
             if (stream) {
                 cudaStreamSynchronize(stream);
             } else {

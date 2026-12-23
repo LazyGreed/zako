@@ -343,15 +343,20 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
             const int cur_seq = (pos_ptr == nullptr) ? (pos_imm + B) : std::min(max_seq, slot_max_seq);
             const size_t pf_bytes = (size_t)std::min(std::max(cur_seq, 0), 4096) * 256;
             if (pf_bytes > 0) {
+                cudaPointerAttributes k_attr{}, v_attr{};
+                const bool k_managed = (cudaPointerGetAttributes(&k_attr, d_k_cache[next_qi]) == cudaSuccess &&
+                                        k_attr.type == cudaMemoryTypeManaged);
+                const bool v_managed = (cudaPointerGetAttributes(&v_attr, d_v_cache[next_qi]) == cudaSuccess &&
+                                        v_attr.type == cudaMemoryTypeManaged);
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
                 cudaMemLocation dev_loc{};
                 dev_loc.type = cudaMemLocationTypeDevice;
                 dev_loc.id = 0;
-                cudaMemPrefetchAsync(d_k_cache[next_qi], pf_bytes, dev_loc, 0, uva_pf_stream);
-                cudaMemPrefetchAsync(d_v_cache[next_qi], pf_bytes, dev_loc, 0, uva_pf_stream);
+                if (k_managed) cudaMemPrefetchAsync(d_k_cache[next_qi], pf_bytes, dev_loc, 0, uva_pf_stream);
+                if (v_managed) cudaMemPrefetchAsync(d_v_cache[next_qi], pf_bytes, dev_loc, 0, uva_pf_stream);
 #else
-                cudaMemPrefetchAsync(d_k_cache[next_qi], pf_bytes, 0, uva_pf_stream);
-                cudaMemPrefetchAsync(d_v_cache[next_qi], pf_bytes, 0, uva_pf_stream);
+                if (k_managed) cudaMemPrefetchAsync(d_k_cache[next_qi], pf_bytes, 0, uva_pf_stream);
+                if (v_managed) cudaMemPrefetchAsync(d_v_cache[next_qi], pf_bytes, 0, uva_pf_stream);
 #endif
             }
         }

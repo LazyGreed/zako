@@ -111,9 +111,12 @@ public:
         return true;
     }
 
-    void token(const std::string& id, uint32_t tok, bool thinking) {
+    void token(const std::string& id, uint32_t tok, bool thinking,
+               const ZkipUdsClient::TokLogprobEntry* lp = nullptr) {
         emit(id, false, [&](auto& client, uint64_t wire) {
-            return client.send_tok(wire, thinking ? FLAG_IN_THINK : 0, &tok, 1);
+            const uint32_t fl = thinking ? FLAG_IN_THINK : 0;
+            if (lp) return client.send_tok_with_logprobs(wire, fl, &tok, lp, 1);
+            return client.send_tok(wire, fl, &tok, 1);
         });
     }
     void done(const std::string& id, int count, int cached, double pf, double dec, double avg, bool cancelled = false) {
@@ -303,9 +306,12 @@ public:
         return true;
     }
 
-    void token(const std::string& id, uint32_t tok, bool thinking) {
+    void token(const std::string& id, uint32_t tok, bool thinking,
+               const ZkipUdsClient::TokLogprobEntry* lp = nullptr) {
         emit(id, false, [&](auto& c, uint64_t wire) {
-            return c.send_tok(wire, thinking ? FLAG_IN_THINK : 0, &tok, 1);
+            const uint32_t fl = thinking ? FLAG_IN_THINK : 0;
+            if (lp) return c.send_tok_with_logprobs(wire, fl, &tok, lp, 1);
+            return c.send_tok(wire, fl, &tok, 1);
         });
     }
     void done(const std::string& id, int count, int cached, double pf, double dec, double avg, bool cancelled = false) {

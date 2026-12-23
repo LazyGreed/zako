@@ -39,8 +39,8 @@ Environment=ZAKO_PORT=8989
 Environment=ZAKO_GATEWAY_URL=http://127.0.0.1:8990
 Environment=ZAKO_NODE_TIER=capacity
 Environment=ZAKO_HEARTBEAT_INTERVAL=5.0
-Environment=CUDA_CACHE_DISABLE=1
 Environment=CUDA_CACHE_PATH=/dev/shm/zako-cuda-cache
+Environment=CUDA_CACHE_MAXSIZE=2147483648
 Environment=ZAKO_NO_NVME_WRITES=1
 Environment=ZAKO_WORKER_EXTRA_ARGS=
 EnvironmentFile=-%h/.local/share/zako-cluster-release/worker.env

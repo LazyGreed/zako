@@ -1,6 +1,6 @@
 [package]
 name = "zako-fe"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 description = "Zero-GIL async Rust HTTP/SSE frontend & worker fan-out proxy for Zako"
 license = "GPL-3.0-or-later"

@@ -539,8 +539,19 @@ struct DFlash2Assistant {
             std::exit(1);
         }
         void* p = nullptr;
-        cudaMalloc(&p, tv.nbytes);
-        cudaMemcpy(p, tv.data, tv.nbytes, cudaMemcpyHostToDevice);
+        cudaError_t e = cudaMalloc(&p, tv.nbytes);
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "[dflash2] cudaMalloc(%s, %zu) failed: %s\n",
+                         name.c_str(), tv.nbytes, cudaGetErrorString(e));
+            std::exit(1);
+        }
+        e = cudaMemcpy(p, tv.data, tv.nbytes, cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) {
+            cudaFree(p);
+            std::fprintf(stderr, "[dflash2] cudaMemcpy(%s, %zu) failed: %s\n",
+                         name.c_str(), tv.nbytes, cudaGetErrorString(e));
+            std::exit(1);
+        }
         gpu_allocs.push_back(p);
         return p;
     }

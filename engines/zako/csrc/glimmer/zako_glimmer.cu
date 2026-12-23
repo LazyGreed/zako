@@ -11,6 +11,7 @@
 #include "glimmer_vision.cuh"
 #include "../gemma4/gemma4_format.hpp"
 #include "../include/zako_ipc_uds.hpp"
+#include "../include/zako_logprobs.cuh"
 #include "../include/zako_think_guard.hpp"
 #include "../include/glimmer_think_guard.hpp"
 
@@ -1634,6 +1635,7 @@ public:
 
     struct PendingAdd {
         uint64_t req_id = 0;
+        uint32_t flags = 0;
         zako_ipc::ZkipAddReq req;
     };
 
@@ -1651,6 +1653,8 @@ public:
         float prefill_tps = 0.0f;
         uint64_t prefix_hit_ns = 0;
         bool dflash_primed = false;
+        bool want_logprobs = false;
+        uint8_t top_logprobs = 0;
         std::chrono::steady_clock::time_point t_dec0;
     };
 
@@ -1722,10 +1726,22 @@ public:
         std::vector<uint64_t> pending_cancels;
         std::atomic<bool> reader_done{false};
 
-        auto safe_send_tok = [&](uint64_t req_id, int32_t tok) -> bool {
+        zako_ipc::ZkipUdsClient::TokLogprobEntry* d_lp_entry = nullptr;
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_lp_entry, sizeof(*d_lp_entry)));
+        auto safe_send_tok = [&](uint64_t req_id, int32_t tok,
+                                 const zako_ipc::ZkipUdsClient::TokLogprobEntry* lp = nullptr) -> bool {
             uint32_t u = static_cast<uint32_t>(tok);
             std::lock_guard<std::mutex> lk(write_mu);
+            if (lp) return client.send_tok_with_logprobs(req_id, 0, &u, lp, 1u);
             return client.send_tok(req_id, 0, &u, 1);
+        };
+        auto send_slot_tok = [&](const ActiveSlot& s, int row_idx, int32_t tok) -> bool {
+            if (!s.want_logprobs) return safe_send_tok(s.req_id, tok);
+            zako_ipc::ZkipUdsClient::TokLogprobEntry lp{};
+            zako_logprobs::compute_gpu(
+                d_logits + static_cast<size_t>(row_idx) * static_cast<size_t>(cfg.vocab_size),
+                cfg.vocab_size, tok, s.top_logprobs, d_lp_entry, stream, lp);
+            return safe_send_tok(s.req_id, tok, &lp);
         };
         auto safe_send_done = [&](uint64_t req_id, uint16_t flags, const zako_ipc::ZkipDone& done) -> bool {
             std::lock_guard<std::mutex> lk(write_mu);
@@ -1763,6 +1779,7 @@ public:
                 if (op == zako_ipc::Opcode::ADD) {
                     PendingAdd pa;
                     pa.req_id = hdr.req_id;
+                    pa.flags = hdr.flags;
                     if (!zako_ipc::decode_add_payload(payload.data(), payload.size(), pa.req)) {
                         safe_send_err(hdr.req_id, 400, "Invalid ADD payload");
                         continue;
@@ -1913,6 +1930,8 @@ public:
                 as.sp.seed               = pa.req.hdr.seed ? pa.req.hdr.seed : 42ULL;
                 as.sp.max_new            = std::min(static_cast<int>(pa.req.hdr.max_new), max_seq - static_cast<int>(prompt.size()));
                 for (uint32_t st : pa.req.stop_ids) as.sp.stop_ids.push_back(static_cast<int32_t>(st));
+                as.want_logprobs = (pa.flags & zako_ipc::FLAG_LOGPROBS) != 0u;
+                as.top_logprobs  = static_cast<uint8_t>(std::min<uint32_t>(pa.req.hdr._pad0 & 0xFFu, zako_ipc::MAX_TOP_LOGPROBS));
                 as.rng = as.sp.seed;
                 as.turn.init(prompt);
 
@@ -1969,7 +1988,7 @@ public:
                 }
 
                 if (req_vis_ptr && req_vis_tokens > 0) {
-                    bool single_dflash = active.empty() && prefilling.empty() && !more_pending && assistant.loaded && spec_cutoff.should_spec(1);
+                    bool single_dflash = !as.want_logprobs && active.empty() && prefilling.empty() && !more_pending && assistant.loaded && spec_cutoff.should_spec(1);
                     auto t_pf0 = std::chrono::steady_clock::now();
                     int cached = prefill_slot_with_prefix(sid, prompt, as.prefix_hit_ns, single_dflash, req_vis_ptr, req_vis_tokens);
                     GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1987,7 +2006,7 @@ public:
                     as.completion_tokens++;
                     as.last_tok = tok0;
 
-                    if (!safe_send_tok(as.req_id, tok0)) {
+                    if (!send_slot_tok(as, 0, tok0)) {
                         finish_slot(as, true);
                         continue;
                     }
@@ -2003,7 +2022,7 @@ public:
                 } else {
                     PrefillingSlot ps;
                     ps.t_pf0 = std::chrono::steady_clock::now();
-                    ps.dflash_capture = active.empty() && prefilling.empty() && !more_pending && assistant.loaded && spec_cutoff.should_spec(1);
+                    ps.dflash_capture = !as.want_logprobs && active.empty() && prefilling.empty() && !more_pending && assistant.loaded && spec_cutoff.should_spec(1);
                     int cached = prepare_slot_prefix(sid, prompt, as.prefix_hit_ns, ps.dflash_capture, nullptr, 0);
                     ps.as = std::move(as);
                     ps.prompt = std::move(prompt);
@@ -2069,7 +2088,7 @@ public:
                     as.completion_tokens++;
                     as.last_tok = tok0;
 
-                    if (!safe_send_tok(as.req_id, tok0)) {
+                    if (!send_slot_tok(as, 0, tok0)) {
                         finish_slot(as, true);
                     } else if (is_stop_tok_sp(tok0, as.sp) ||
                                static_cast<int>(as.completion_tokens) >= as.sp.max_new || as.pos >= max_seq) {
@@ -2093,7 +2112,7 @@ public:
             }
 
             // Re-prime DFlash-2 when concurrency drops back to 1 and dynamic cutoff allows spec decode
-            if (active.size() == 1 && !has_pending && prefilling.empty() && assistant.loaded && !active[0].dflash_primed &&
+            if (active.size() == 1 && !active[0].want_logprobs && !has_pending && prefilling.empty() && assistant.loaded && !active[0].dflash_primed &&
                 spec_cutoff.should_spec(1) &&
                 active[0].pos + 1 < max_seq &&
                 static_cast<int>(active[0].completion_tokens) < active[0].sp.max_new)
@@ -2122,7 +2141,7 @@ public:
                 continue;
             }
 
-            if (active.size() == 1 && !has_pending && prefilling.empty() && assistant.loaded && active[0].dflash_primed &&
+            if (active.size() == 1 && !active[0].want_logprobs && !has_pending && prefilling.empty() && assistant.loaded && active[0].dflash_primed &&
                 spec_cutoff.should_spec(1) &&
                 active[0].pos + DFlash2Assistant::kBlockSize <= max_seq &&
                 static_cast<int>(active[0].completion_tokens) < active[0].sp.max_new)
@@ -2274,7 +2293,7 @@ public:
                     slot_cached_tokens[as.slot_id].push_back(b_toks[b]);
                     as.last_tok = tok;
 
-                    if (!safe_send_tok(as.req_id, tok)) {
+                    if (!send_slot_tok(as, b, tok)) {
                         finish_slot(as, true);
                         continue;
                     }

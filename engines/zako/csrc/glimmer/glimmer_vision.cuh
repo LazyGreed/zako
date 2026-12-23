@@ -530,8 +530,19 @@ public:
             std::exit(1);
         }
         void* ptr = nullptr;
-        cudaMalloc(&ptr, tv.nbytes);
-        cudaMemcpy(ptr, tv.data, tv.nbytes, cudaMemcpyHostToDevice);
+        cudaError_t e = cudaMalloc(&ptr, tv.nbytes);
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "[glimmer-vision] cudaMalloc(%s, %zu) failed: %s\n",
+                         name.c_str(), tv.nbytes, cudaGetErrorString(e));
+            std::exit(1);
+        }
+        e = cudaMemcpy(ptr, tv.data, tv.nbytes, cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) {
+            cudaFree(ptr);
+            std::fprintf(stderr, "[glimmer-vision] cudaMemcpy(%s, %zu) failed: %s\n",
+                         name.c_str(), tv.nbytes, cudaGetErrorString(e));
+            std::exit(1);
+        }
         gpu_allocs.push_back(ptr);
         return static_cast<const __nv_bfloat16*>(ptr);
     }
@@ -588,7 +599,15 @@ public:
         int M = (cap_patches + 3) / 4;
         auto alloc = [&](size_t bytes) -> void* {
             void* p = nullptr;
-            cudaMalloc(&p, bytes);
+            cudaError_t e = cudaMalloc(&p, bytes);
+            if (e != cudaSuccess) {
+                for (void* q : scratch_allocs) if (q) cudaFree(q);
+                scratch_allocs.clear();
+                cap_patches = 0;
+                std::fprintf(stderr, "[glimmer-vision] scratch cudaMalloc(%zu) failed: %s\n",
+                             bytes, cudaGetErrorString(e));
+                std::exit(1);
+            }
             scratch_allocs.push_back(p);
             return p;
         };

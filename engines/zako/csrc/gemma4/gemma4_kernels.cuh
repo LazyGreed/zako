@@ -2573,22 +2573,16 @@ __global__ void dequant_nvfp4_to_bf16_kernel(
     uint32_t lo = wp.x;
     uint32_t hi = wp.y;
 
-    dst2[0] = __floats2bfloat162_rn(e2m1_nibble_to_f32((lo >>  0) & 0xfu) * sc,
-                                     e2m1_nibble_to_f32((lo >>  4) & 0xfu) * sc);
-    dst2[1] = __floats2bfloat162_rn(e2m1_nibble_to_f32((lo >>  8) & 0xfu) * sc,
-                                     e2m1_nibble_to_f32((lo >> 12) & 0xfu) * sc);
-    dst2[2] = __floats2bfloat162_rn(e2m1_nibble_to_f32((lo >> 16) & 0xfu) * sc,
-                                     e2m1_nibble_to_f32((lo >> 20) & 0xfu) * sc);
-    dst2[3] = __floats2bfloat162_rn(e2m1_nibble_to_f32((lo >> 24) & 0xfu) * sc,
-                                     e2m1_nibble_to_f32((lo >> 28) & 0xfu) * sc);
-    dst2[4] = __floats2bfloat162_rn(e2m1_nibble_to_f32((hi >>  0) & 0xfu) * sc,
-                                     e2m1_nibble_to_f32((hi >>  4) & 0xfu) * sc);
-    dst2[5] = __floats2bfloat162_rn(e2m1_nibble_to_f32((hi >>  8) & 0xfu) * sc,
-                                     e2m1_nibble_to_f32((hi >> 12) & 0xfu) * sc);
-    dst2[6] = __floats2bfloat162_rn(e2m1_nibble_to_f32((hi >> 16) & 0xfu) * sc,
-                                     e2m1_nibble_to_f32((hi >> 20) & 0xfu) * sc);
-    dst2[7] = __floats2bfloat162_rn(e2m1_nibble_to_f32((hi >> 24) & 0xfu) * sc,
-                                     e2m1_nibble_to_f32((hi >> 28) & 0xfu) * sc);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 f = e2m1x2_to_f32x2(static_cast<uint8_t>(lo >> (i * 8)));
+        dst2[i] = __floats2bfloat162_rn(f.x * sc, f.y * sc);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 f = e2m1x2_to_f32x2(static_cast<uint8_t>(hi >> (i * 8)));
+        dst2[4 + i] = __floats2bfloat162_rn(f.x * sc, f.y * sc);
+    }
 }
 
 inline void launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, int64_t N, cudaStream_t stream) {
@@ -3068,13 +3062,13 @@ __global__ void moe_nvfp4_grouped_gate_up_geglu_kernel(
                 void* dst = &s_x[t][f4 * 4];
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
                 uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
-                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(src));
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(src) : "memory");
 #else
                 *reinterpret_cast<float4*>(dst) = *reinterpret_cast<const float4*>(src);
 #endif
             }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-            asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n");
+            asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
 #endif
             __syncthreads();
 
@@ -3088,9 +3082,11 @@ __global__ void moe_nvfp4_grouped_gate_up_geglu_kernel(
                 float gw0[8], uw0[8];
                 uint32_t glo = gp.x, ulo = up.x;
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    gw0[j] = e2m1_nibble_to_f32((glo >> (j * 4)) & 0xfu) * gbs;
-                    uw0[j] = e2m1_nibble_to_f32((ulo >> (j * 4)) & 0xfu) * ubs;
+                for (int i = 0; i < 4; ++i) {
+                    float2 fg = e2m1x2_to_f32x2(static_cast<uint8_t>(glo >> (i * 8)));
+                    float2 fu = e2m1x2_to_f32x2(static_cast<uint8_t>(ulo >> (i * 8)));
+                    gw0[2 * i + 0] = fg.x * gbs; gw0[2 * i + 1] = fg.y * gbs;
+                    uw0[2 * i + 0] = fu.x * ubs; uw0[2 * i + 1] = fu.y * ubs;
                 }
                 for (int t = 0; t < t_len; ++t) {
                     const float4* xp = reinterpret_cast<const float4*>(&s_x[t][lane * 16]);
@@ -3103,9 +3099,11 @@ __global__ void moe_nvfp4_grouped_gate_up_geglu_kernel(
 
                 uint32_t ghi = gp.y, uhi = up.y;
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    gw0[j] = e2m1_nibble_to_f32((ghi >> (j * 4)) & 0xfu) * gbs;
-                    uw0[j] = e2m1_nibble_to_f32((uhi >> (j * 4)) & 0xfu) * ubs;
+                for (int i = 0; i < 4; ++i) {
+                    float2 fg = e2m1x2_to_f32x2(static_cast<uint8_t>(ghi >> (i * 8)));
+                    float2 fu = e2m1x2_to_f32x2(static_cast<uint8_t>(uhi >> (i * 8)));
+                    gw0[2 * i + 0] = fg.x * gbs; gw0[2 * i + 1] = fg.y * gbs;
+                    uw0[2 * i + 0] = fu.x * ubs; uw0[2 * i + 1] = fu.y * ubs;
                 }
                 for (int t = 0; t < t_len; ++t) {
                     const float4* xp = reinterpret_cast<const float4*>(&s_x[t][lane * 16]);
@@ -3187,13 +3185,13 @@ __global__ void moe_nvfp4_grouped_down_kernel(
                 void* dst = &s_a[t][f4 * 4];
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
                 uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
-                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(src));
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(src) : "memory");
 #else
                 *reinterpret_cast<float4*>(dst) = *reinterpret_cast<const float4*>(src);
 #endif
             }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-            asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n");
+            asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
 #endif
             __syncthreads();
 
@@ -3204,8 +3202,9 @@ __global__ void moe_nvfp4_grouped_down_kernel(
                 float dw0[8];
                 uint32_t lo = dp.x;
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    dw0[j] = e2m1_nibble_to_f32((lo >> (j * 4)) & 0xfu) * bs;
+                for (int i = 0; i < 4; ++i) {
+                    float2 fd = e2m1x2_to_f32x2(static_cast<uint8_t>(lo >> (i * 8)));
+                    dw0[2 * i + 0] = fd.x * bs; dw0[2 * i + 1] = fd.y * bs;
                 }
                 for (int t = 0; t < t_len; ++t) {
                     const float4* ap = reinterpret_cast<const float4*>(&s_a[t][lane * 16]);
@@ -3215,8 +3214,9 @@ __global__ void moe_nvfp4_grouped_down_kernel(
                 }
                 uint32_t hi = dp.y;
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    dw0[j] = e2m1_nibble_to_f32((hi >> (j * 4)) & 0xfu) * bs;
+                for (int i = 0; i < 4; ++i) {
+                    float2 fd = e2m1x2_to_f32x2(static_cast<uint8_t>(hi >> (i * 8)));
+                    dw0[2 * i + 0] = fd.x * bs; dw0[2 * i + 1] = fd.y * bs;
                 }
                 for (int t = 0; t < t_len; ++t) {
                     const float4* ap = reinterpret_cast<const float4*>(&s_a[t][lane * 16]);

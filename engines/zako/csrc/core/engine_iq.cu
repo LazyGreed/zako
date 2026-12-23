@@ -27,6 +27,7 @@
 #include "../include/zako_ipc_uds.hpp"
 #include "../include/zako_think_guard.hpp"
 #include "qwen_batch_ipc.hpp"
+#include "../include/zako_logprobs.cuh"
 #include <cstring>
 #include <cstdint>
 #include <cmath>
@@ -759,6 +760,9 @@ int main(int argc, char** argv) {
             bool emit_think = false;
             int think_tokens_generated = 0;
             int think_budget = Qwen4IQEngine::SamplingParams::default_thinking_token_budget();
+            bool want_logprobs = false;
+            uint8_t top_logprobs = 0;
+            zako_ipc::ZkipUdsClient::TokLogprobEntry last_lp{};
             Qwen4IQEngine::SamplingParams sp;
             std::mt19937_64 rng;
             uint64_t tree_rng_state = 0;
@@ -852,9 +856,10 @@ int main(int argc, char** argv) {
         std::atomic<bool> quit_flag{false};
         zako_ipc::BatchBridge bridge;
         zako_ipc::MuxBatchBridge mux_bridge;
-        auto ipc_token = [&](const std::string& id, uint32_t tok, bool thinking) {
-            if (ipc_mux) mux_bridge.token(id, tok, thinking);
-            else bridge.token(id, tok, thinking);
+        auto ipc_token = [&](const std::string& id, uint32_t tok, bool thinking,
+                             const zako_ipc::ZkipUdsClient::TokLogprobEntry* lp = nullptr) {
+            if (ipc_mux) mux_bridge.token(id, tok, thinking, lp);
+            else bridge.token(id, tok, thinking, lp);
         };
         auto ipc_done = [&](const std::string& id, int count, int cached, double pf, double dec, double avg, bool is_cancelled = false) {
             if (ipc_mux) mux_bridge.done(id, count, cached, pf, dec, avg, is_cancelled);
@@ -944,6 +949,8 @@ int main(int argc, char** argv) {
                 r.sp.repetition_penalty = zako_ipc::sanitize_f32(h.repetition_penalty, 1.0f, 0.1f, 10.0f);
                 r.sp.seed = h.seed;
                 r.think_budget = zako_ipc::clamp_u32_to_i32(h.think_budget);
+                r.want_logprobs = (flags & zako_ipc::FLAG_LOGPROBS) != 0u;
+                r.top_logprobs  = static_cast<uint8_t>(std::min<uint32_t>(h._pad0 & 0xFFu, zako_ipc::MAX_TOP_LOGPROBS));
                 r.start_in_think = (flags & zako_ipc::FLAG_IN_THINK) ? 1 : -1;
                 enqueue(std::move(r), std::max(1, zako_ipc::clamp_u32_to_i32(h.max_new)));
             };
@@ -1129,7 +1136,7 @@ int main(int argc, char** argv) {
             if (!ipc_any) return fmt_proto("TOK %s %lld\n", r.id.c_str(), (long long)r.cur_tok);
             // A speculative step can cross a think boundary before its tokens are emitted.
             r.sp.update_think_state(r.emit_think, r.cur_tok);
-            ipc_token(r.id, r.cur_tok, r.emit_think);
+            ipc_token(r.id, r.cur_tok, r.emit_think, r.want_logprobs ? &r.last_lp : nullptr);
             return {};
         };
         auto finish_cancel = [&](const Req& r) {
@@ -1433,7 +1440,7 @@ int main(int argc, char** argv) {
                     if (pf_interleave_user_set) return pf_interleave_chunk;
                     if (active.empty() && prefilling.size() == 1) return eng.pf_chunk;
                     if (active.size() >= 5) return 256;
-                    if (active.size() >= 3) return 512;
+                    if (active.size() >= 3 || prefilling.size() >= 2) return 512;
                     return 1024;
                 };
                 int pf_budget = std::min(eng.pf_chunk, prefill_cap());
@@ -1536,14 +1543,21 @@ int main(int argc, char** argv) {
                         Req done_pf = std::move(pr);
                         prefilling.pop_front();
                         done_pf.pos = n;
-                        if (done_pf.sp.needs_sampling(done_pf.in_think)) {
+                        if (done_pf.want_logprobs || done_pf.sp.needs_sampling(done_pf.in_think)) {
                             if (h_batch_logits.size() < (size_t)VOCAB_SIZE) h_batch_logits.resize((size_t)VOCAB_SIZE);
                             eng.compute_full_lm_logits(1, h_batch_logits.data());
-                            first_tok = eng.sample_from_full_logits(
-                                h_batch_logits.data(), VOCAB_SIZE,
-                                done_pf.gen_counts, done_pf.recent_set,
-                                done_pf.sp, done_pf.rng, -1, done_pf.in_think
-                            ).first;
+                            if (done_pf.sp.needs_sampling(done_pf.in_think)) {
+                                first_tok = eng.sample_from_full_logits(
+                                    h_batch_logits.data(), VOCAB_SIZE,
+                                    done_pf.gen_counts, done_pf.recent_set,
+                                    done_pf.sp, done_pf.rng, -1, done_pf.in_think
+                                ).first;
+                            }
+                            if (done_pf.want_logprobs) {
+                                zako_logprobs::compute_cpu(
+                                    h_batch_logits.data(), VOCAB_SIZE,
+                                    static_cast<int>(first_tok), done_pf.top_logprobs, done_pf.last_lp);
+                            }
                         }
                         done_pf.cur_tok = first_tok;
                         done_pf.sp.apply_think_budget(done_pf.in_think, done_pf.think_tokens_generated, done_pf.cur_tok);
@@ -1635,7 +1649,7 @@ int main(int argc, char** argv) {
                     (r0.in_think
                         ? (r0.think_tokens_generated + eng.df_verify_T > r0.think_budget)
                         : (r0.think_budget < eng.df_verify_T)));
-                if (hs_allow_df && r0.slot >= 0 && r0.slot < Qwen4IQEngine::MAX_BATCH_SLOTS && eng.slot_df_valid[r0.slot] && pending_empty &&
+                if (hs_allow_df && !r0.want_logprobs && r0.slot >= 0 && r0.slot < Qwen4IQEngine::MAX_BATCH_SLOTS && eng.slot_df_valid[r0.slot] && pending_empty &&
                     df_budget_safe && r0.pos + eng.df_verify_T < max_ctx_limit - 2 && r0.gen_cnt < r0.max_new) {
                     int64_t df_toks[Qwen4IQEngine::MAX_BATCH_SLOTS];
                     int max_acc = std::min(r0.max_new - r0.gen_cnt, max_ctx_limit - 2 - r0.pos);
@@ -1846,10 +1860,10 @@ int main(int argc, char** argv) {
                 bool any_sample = false;
                 bool all_gpu_top32 = eng.w_lm_head.is_s8tc;
                 for (int b = 0; b < B; ++b) {
-                    const bool need = active[b].sp.needs_sampling(active[b].in_think);
+                    const bool need = active[b].want_logprobs || active[b].sp.needs_sampling(active[b].in_think);
                     if (need) {
                         any_sample = true;
-                        if (!Qwen4IQEngine::can_use_gpu_top32(true, eng.w_lm_head.is_s8tc, active[b].sp)) {
+                        if (active[b].want_logprobs || !Qwen4IQEngine::can_use_gpu_top32(true, eng.w_lm_head.is_s8tc, active[b].sp)) {
                             all_gpu_top32 = false;
                         }
                     }
@@ -1895,6 +1909,14 @@ int main(int argc, char** argv) {
                             r.gen_counts, r.recent_set, r.sp, r.rng, -1, r.in_think
                         ).first;
                     }
+                    for (int b = 0; b < B; ++b) {
+                        if (active[b].want_logprobs) {
+                            zako_logprobs::compute_cpu(
+                                h_batch_logits.data() + (size_t)b * (size_t)VOCAB_SIZE,
+                                VOCAB_SIZE, static_cast<int>(out_toks[b]),
+                                active[b].top_logprobs, active[b].last_lp);
+                        }
+                    }
                 } else {
                     eng.forward_batch_decode(B, slots, toks, pos, out_toks);
                 }
@@ -1913,6 +1935,8 @@ int main(int argc, char** argv) {
                 int64_t tok = 0;
                 bool is_done = false;
                 bool in_think = false;
+                bool has_lp = false;
+                zako_ipc::ZkipUdsClient::TokLogprobEntry lp{};
                 int gen_cnt = 0;
                 int cached_tokens = 0;
                 double pf_tps = 0.0;
@@ -1945,6 +1969,8 @@ int main(int argc, char** argv) {
                 er.id = r.id;
                 er.tok = r.cur_tok;
                 er.in_think = r.emit_think = r.in_think;
+                er.has_lp = r.want_logprobs;
+                if (r.want_logprobs) er.lp = r.last_lp;
                 bool hit_stop = false;
                 for (auto st : r.stops) if (r.cur_tok == st) hit_stop = true;
                 if (hit_stop || r.gen_cnt >= r.max_new || r.pos >= max_ctx_limit - 2) {
@@ -1974,10 +2000,10 @@ int main(int argc, char** argv) {
                 bool next_any_sample = false;
                 bool next_all_gpu_top32 = eng.w_lm_head.is_s8tc;
                 for (int b = 0; b < next_B; ++b) {
-                    const bool need = active[b].sp.needs_sampling(active[b].in_think);
+                    const bool need = active[b].want_logprobs || active[b].sp.needs_sampling(active[b].in_think);
                     if (need) {
                         next_any_sample = true;
-                        if (!Qwen4IQEngine::can_use_gpu_top32(true, eng.w_lm_head.is_s8tc, active[b].sp)) {
+                        if (active[b].want_logprobs || !Qwen4IQEngine::can_use_gpu_top32(true, eng.w_lm_head.is_s8tc, active[b].sp)) {
                             next_all_gpu_top32 = false;
                         }
                     }
@@ -2013,7 +2039,7 @@ int main(int argc, char** argv) {
             proto_batch.reserve(emit_recs.size() * 48);
             for (const auto& er : emit_recs) {
                 if (ipc_any) {
-                    ipc_token(er.id, er.tok, er.in_think);
+                    ipc_token(er.id, er.tok, er.in_think, er.has_lp ? &er.lp : nullptr);
                     if (er.is_done) ipc_done(er.id, er.gen_cnt, er.cached_tokens, er.pf_tps, er.dec_tps, er.avg_acc);
                     continue;
                 }

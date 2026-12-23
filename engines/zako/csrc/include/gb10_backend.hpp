@@ -57,11 +57,10 @@ inline UnifiedPlacementPlan build_unified_placement_plan(
         hw_plan.use_unified_memory && hw_plan.skip_pcie_staging) {
         // GB10 (sm_121) coherent unified memory: zero-copy placement, zero PCIe staging buffers,
         // no discrete VRAM/UVA expert split — single unified-pool cap (<= 30 GiB default) governs all resident memory.
-        constexpr uint64_t kGb10MaxUnifiedCapBytes = 30720ULL * kMiB;
         const uint64_t plan_unified_bytes = (ram_cap_bytes > 0)
             ? std::min(vram_cap_bytes, ram_cap_bytes)
             : vram_cap_bytes;
-        const uint64_t unified_cap_bytes = std::min(plan_unified_bytes, kGb10MaxUnifiedCapBytes);
+        const uint64_t unified_cap_bytes = plan_unified_bytes;
 
         plan.zero_copy_resident     = true;
         plan.split_experts_vram_uva = false;

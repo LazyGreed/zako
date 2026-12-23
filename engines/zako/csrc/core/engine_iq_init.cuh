@@ -649,17 +649,36 @@ inline void Qwen4IQEngine::init(
                    (PLE_CACHE_SLOTS * sizeof(PleCacheEntry)) / 1048576.0, ram_cap_mb);
         } else {
             pinned_alloc(&h_ple_uva, ple_bytes, cudaHostAllocMapped, "h_ple_uva");
-            FILE* pf = fopen(ple_gguf_path.c_str(), "rb");
-            fseeko(pf, (int64_t)ple_off, SEEK_SET);
-            size_t done = 0;
-            while (done < ple_bytes) {
-                size_t chunk = std::min<size_t>(ple_bytes - done, 256ULL << 20);
-                size_t got = fread(h_ple_uva + done, 1, chunk, pf);
-                if (got == 0) { fprintf(stderr, "Short PLE read\n"); std::exit(1); }
-                done += got;
+            int pfd = open(ple_gguf_path.c_str(), O_RDONLY);
+            if (pfd < 0) { fprintf(stderr, "Failed to open PLE GGUF: %s\n", ple_gguf_path.c_str()); std::exit(1); }
+#if defined(__linux__)
+            posix_fadvise(pfd, (off_t)ple_off, (off_t)ple_bytes, POSIX_FADV_SEQUENTIAL);
+#endif
+            const size_t n_thr = std::min<size_t>(std::max(1, cpu_cold_threads), 8);
+            const size_t stripe = std::max<size_t>(64ULL << 20, (ple_bytes + n_thr - 1) / n_thr);
+            std::atomic<bool> io_fail{false};
+            std::vector<std::thread> readers;
+            readers.reserve(n_thr);
+            for (size_t t = 0; t < n_thr; ++t) {
+                const size_t beg = t * stripe;
+                if (beg >= ple_bytes) break;
+                const size_t len = std::min(stripe, ple_bytes - beg);
+                readers.emplace_back([&, beg, len]() {
+                    size_t done = 0;
+                    while (done < len) {
+                        const size_t ask = std::min<size_t>(len - done, 64ULL << 20);
+                        ssize_t got = pread(pfd, h_ple_uva + beg + done, ask, (off_t)(ple_off + beg + done));
+                        if (got <= 0) { io_fail.store(true); return; }
+                        done += (size_t)got;
+                    }
+                });
             }
-            posix_fadvise(fileno(pf), (off_t)ple_off, (off_t)ple_bytes, POSIX_FADV_DONTNEED);
-            fclose(pf);
+            for (auto& th : readers) th.join();
+            if (io_fail.load()) { fprintf(stderr, "Short PLE pread\n"); std::exit(1); }
+#if defined(__linux__)
+            posix_fadvise(pfd, (off_t)ple_off, (off_t)ple_bytes, POSIX_FADV_DONTNEED);
+#endif
+            close(pfd);
             void* dev_p = nullptr;
             CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, h_ple_uva, 0));
             d_ple_tbl = reinterpret_cast<const block_iq4_nl*>(dev_p);

@@ -125,28 +125,33 @@ inline HardwareCapabilityPlan build_hardware_capability_plan(const GpuProperties
             plan.max_cpu_threads    = 12;
             plan.use_unified_memory = false;
             plan.skip_pcie_staging  = false;
-            const int pct70         = std::max(1024, (vram_mib * 70) / 100);
-            plan.vram_cap_mb        = (vram_mib <= 16896) ? std::min(11412, pct70) : pct70;
-            plan.default_vram_mb    = (plan.vram_cap_mb >= 10850 && vram_mib <= 16896)
-                                          ? 10850
-                                          : std::max(1024, (plan.vram_cap_mb * 95) / 100);
-            plan.ram_cap_mb         = (ram_mib > 0) ? std::min(10000, std::max(2048, (ram_mib * 65) / 100)) : 10000;
+            const int reserve_mib   = 2048;
+            const int pct88         = std::max(1024, (vram_mib * 88) / 100);
+            const int cap_by_res    = (vram_mib > reserve_mib) ? (vram_mib - reserve_mib) : pct88;
+            plan.vram_cap_mb        = std::min(cap_by_res, pct88);
+            plan.default_vram_mb    = std::max(1024, (plan.vram_cap_mb * 95) / 100);
+            plan.ram_cap_mb         = (ram_mib > 0) ? std::max(2048, (ram_mib * 75) / 100) : 10000;
             plan.kv_tier            = KvTierDefault::Q8_0_TWO_TIER;
             break;
         }
         case BackendProfile::GB10_UNIFIED_MEMORY: {
             // Unified memory (e.g., GB10 Grace-Blackwell sm_121): zero-copy access skips discrete PCIe staging.
-            // Hard shared-host contract: <= 30,720 MiB (30 GiB) combined unified pool, <= 8 CPU threads.
-            static constexpr int kGb10MaxUnifiedCapMb  = 30720; // 30 GiB hard cap
-            static constexpr int kGb10DefaultUnifiedMb = 28672; // 28 GiB default target
+            static constexpr int kGb10OsHeadroomMb = 8192;
             const int unified_mib   = std::max(vram_mib, ram_mib);
-            const int pct75_mib     = std::max(4096, (unified_mib * 75) / 100);
-            const int safe_unified  = std::min(kGb10MaxUnifiedCapMb, pct75_mib);
-            plan.max_cpu_threads    = 8;
+            const int pct80_mib     = std::max(4096, (unified_mib * 80) / 100);
+            const int reserve_cap   = (unified_mib > kGb10OsHeadroomMb) ? (unified_mib - kGb10OsHeadroomMb) : pct80_mib;
+            const int safe_unified  = std::min(pct80_mib, reserve_cap);
+#if defined(_SC_NPROCESSORS_ONLN)
+            const long online_cpus  = sysconf(_SC_NPROCESSORS_ONLN);
+#else
+            const long online_cpus  = 8;
+#endif
+            const int scaled_thr    = static_cast<int>(std::max<long>(8, std::min<long>(20, (online_cpus > 2) ? (online_cpus - 2) : online_cpus)));
+            plan.max_cpu_threads    = scaled_thr;
             plan.use_unified_memory = true;
             plan.skip_pcie_staging  = true;
             plan.vram_cap_mb        = safe_unified;
-            plan.default_vram_mb    = std::min(kGb10DefaultUnifiedMb, std::max(4096, (safe_unified * 95) / 100));
+            plan.default_vram_mb    = std::max(4096, (safe_unified * 95) / 100);
             plan.ram_cap_mb         = safe_unified;
             plan.kv_tier            = KvTierDefault::Q8_0_UNIFIED_ZERO_COPY;
             break;

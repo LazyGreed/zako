@@ -624,6 +624,17 @@ pub fn apply_chat_template_with_options(
     out.push_str("<|im_start|>system\nReasoning effort is set to ");
     out.push_str(qwen_effort);
     out.push('.');
+    let mut start_idx = 0usize;
+    while start_idx < messages.len()
+        && (messages[start_idx].role == "system" || messages[start_idx].role == "developer")
+    {
+        let sys_txt = messages[start_idx].content_text();
+        if !sys_txt.trim().is_empty() {
+            out.push_str("\n\n");
+            out.push_str(sys_txt.trim());
+        }
+        start_idx += 1;
+    }
     if let Some(tool_list) = tools.filter(|t| !t.is_empty()) {
         out.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
         for t in tool_list {
@@ -645,7 +656,7 @@ pub fn apply_chat_template_with_options(
     }
     out.push_str("<|im_end|>\n");
 
-    for msg in messages {
+    for msg in &messages[start_idx..] {
         let role = if msg.role == "developer" {
             "system"
         } else {

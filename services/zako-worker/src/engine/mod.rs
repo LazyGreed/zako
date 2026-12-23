@@ -1164,8 +1164,27 @@ impl EngineHandle {
         }
     }
 
+    #[cfg(unix)]
+    fn signal_process_group(pid: u32, sig: i32) {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        if let Ok(pgid) = i32::try_from(pid) {
+            if pgid > 0 {
+                unsafe {
+                    let _ = kill(-pgid, sig);
+                }
+            }
+        }
+    }
+
     async fn stop(inner: &EngineInner) {
-        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        const QUIT_TIMEOUT: Duration = Duration::from_millis(500);
+        const TERM_TIMEOUT: Duration = Duration::from_millis(1500);
+        const SIGTERM: i32 = 15;
+        const SIGKILL: i32 = 9;
+
+        let _ = tokio::time::timeout(QUIT_TIMEOUT, async {
             let _control_drain = inner.control_inflight.write().await;
             let mut writer = inner.writer.lock().await;
             let req_id = inner.next_req_id.fetch_add(1, Ordering::Relaxed);
@@ -1176,11 +1195,25 @@ impl EngineHandle {
         inner.mark_dead_with_error("engine shut down".to_string());
         let mut child_guard = inner.child.lock().await;
         if let Some(mut child) = child_guard.take() {
-            match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+            let pid = child.id();
+            match tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await {
                 Ok(_) => {}
                 Err(_) => {
-                    let _ = child.start_kill();
-                    let _ = child.wait().await;
+                    #[cfg(unix)]
+                    if let Some(p) = pid {
+                        Self::signal_process_group(p, SIGTERM);
+                    }
+                    match tokio::time::timeout(TERM_TIMEOUT, child.wait()).await {
+                        Ok(_) => {}
+                        Err(_) => {
+                            #[cfg(unix)]
+                            if let Some(p) = pid {
+                                Self::signal_process_group(p, SIGKILL);
+                            }
+                            let _ = child.start_kill();
+                            let _ = child.wait().await;
+                        }
+                    }
                 }
             }
         }
@@ -1247,9 +1280,11 @@ pub fn build_engine_args_in(
         args.push(vision_path.to_string_lossy().into_owned());
     }
 
+    let native_slots = entry.max_slots.clamp(2, 8);
     args.push("--max-seq".to_string());
     if native {
-        args.push((u64::from(entry.max_seq) * 2).to_string());
+        let native_max_seq = (u64::from(entry.max_seq) * u64::from(native_slots)).min(262_144);
+        args.push(native_max_seq.to_string());
         args.push("--ipc-batch".into());
     } else {
         args.push(entry.max_seq.to_string());
@@ -1257,7 +1292,7 @@ pub fn build_engine_args_in(
 
     if !is_lamq14 || entry.max_slots > 1 {
         args.push("--max-slots".to_string());
-        args.push(if native { 2 } else { entry.max_slots }.to_string());
+        args.push(if native { native_slots } else { entry.max_slots }.to_string());
     }
 
     args.push("--kv".to_string());
@@ -1363,6 +1398,8 @@ fn spawn_engine_child(
         cmd.env("BW_PAGED_KV", "0")
             .env("ZAKO_BATCH_FAIR_PREFILL", "1")
             .env("ZAKO_BATCH_INTERACTIVE_PREFILL", "1")
+            .env("ZAKO_BATCH_INTERACTIVE_PREFILL_SLICE_MS", "250")
+            .env("ZAKO_BATCH_INTERACTIVE_PREFILL_DECODE_MS", "150")
             .env_remove("ZAKO_CHUNKED_PREFILL_TOKENS");
     }
     for arg in build_engine_args(engine_bin, entry, uds_path) {
@@ -1372,6 +1409,8 @@ fn spawn_engine_child(
     if !ld_path.is_empty() {
         cmd.env("LD_LIBRARY_PATH", ld_path);
     }
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.kill_on_drop(true);
     let child = cmd.spawn().map_err(|e| {
         WorkerError::Internal(format!(

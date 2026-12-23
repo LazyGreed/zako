@@ -1,3 +1,4 @@
+#include <unistd.h>
 #pragma once
 #include <algorithm>
 #include <cassert>
@@ -67,8 +68,8 @@ struct HardwareProfile {
         } else {
             p.max_ram_cap_mb = 10000; // fallback when host RAM is unspecified
         }
-        p.max_vram_cap_mb = 11412; // <= 70% of 16,303 MiB
-        p.default_vram_mb = 10850;
+        p.max_vram_cap_mb = 14250; // ~87% of 16,303 MiB (2 GiB OS/context headroom)
+        p.default_vram_mb = 13500;
         p.unified_memory  = false;
         p.cyber_lat_ms[0] = 20.0f; p.cyber_lat_ms[1] = 24.0f;
         p.cyber_lat_ms[2] = 27.0f; p.cyber_lat_ms[3] = 30.0f;
@@ -77,14 +78,23 @@ struct HardwareProfile {
         return p;
     }
 
-    static HardwareProfile gb10_30gb() {
+    static HardwareProfile gb10_30gb(size_t host_avail_ram_mb = 0) {
         HardwareProfile p;
         p.tier            = HardwareTier::GB10_30GB;
-        p.name            = "gb10-30gb";
-        p.max_cpu_threads = 8;
-        p.max_ram_cap_mb  = 30720; // <= 30 GiB combined unified pool
-        p.max_vram_cap_mb = 30720; // <= 30 GiB combined unified pool
-        p.default_vram_mb = 28672; // 28 GiB default target
+        p.name            = "gb10-uma";
+#if defined(_SC_NPROCESSORS_ONLN)
+        const long online_cpus = sysconf(_SC_NPROCESSORS_ONLN);
+#else
+        const long online_cpus = 8;
+#endif
+        p.max_cpu_threads = static_cast<int>(std::max<long>(8, std::min<long>(20, (online_cpus > 2) ? (online_cpus - 2) : online_cpus)));
+        const size_t scaled_cap = (host_avail_ram_mb > 8192)
+            ? std::min<size_t>((host_avail_ram_mb * 80) / 100, host_avail_ram_mb - 8192)
+            : 30720;
+        const size_t eff_cap = std::max<size_t>(30720, scaled_cap);
+        p.max_ram_cap_mb  = eff_cap;
+        p.max_vram_cap_mb = eff_cap;
+        p.default_vram_mb = std::max<size_t>(28672, (eff_cap * 95) / 100);
         p.unified_memory  = true;
         p.cyber_lat_ms[0] = 22.0f; p.cyber_lat_ms[1] = 26.0f;
         p.cyber_lat_ms[2] = 30.0f; p.cyber_lat_ms[3] = 34.0f;
@@ -112,7 +122,7 @@ struct HardwareProfile {
     ) {
         if (env_override && env_override[0] != '\0') {
             if (is_gb10_override(env_override)) {
-                return gb10_30gb();
+                return gb10_30gb(host_avail_ram_mb);
             }
             if (contains_ci(env_override, "5070") || contains_ci(env_override, "blackwell") ||
                 contains_ci(env_override, "16gb")) {
@@ -125,7 +135,7 @@ struct HardwareProfile {
         }
         const int sm = sm_major * 10 + sm_minor;
         if (sm >= 121 || integrated) {
-            return gb10_30gb();
+            return gb10_30gb(host_avail_ram_mb);
         }
         return (gpu_total_vram_mb >= 12288) ? rtx5070ti_16gb(host_avail_ram_mb) : rtx3050_6gb();
     }
