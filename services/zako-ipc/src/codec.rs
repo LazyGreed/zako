@@ -968,7 +968,7 @@ mod logprob_tests {
             42,
             0,
             ZkipMessage::EmbedResp {
-                vectors: vec![vec![0.5, -0.5, 0.7071], vec![0.1, 0.2, 0.3]],
+                vectors: vec![vec![0.5, -0.5, 0.75], vec![0.1, 0.2, 0.3]],
                 prompt_tokens: 7,
             },
         );
