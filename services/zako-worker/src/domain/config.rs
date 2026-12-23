@@ -210,6 +210,12 @@ pub struct ModelPoolEntry {
     pub num_kv_heads: Option<u32>,
     #[serde(default)]
     pub head_dim: Option<u32>,
+    /// Optional explicit paged/shared KV pool budget in GiB (overrides static max_slots * max_ctx estimate).
+    #[serde(default)]
+    pub kv_pool_gib: Option<f64>,
+    /// Optional fractional KV pool utilization override in (0.0, 1.0] (defaults to 1.0 static).
+    #[serde(default)]
+    pub kv_pool_utilization: Option<f64>,
 }
 
 fn default_max_seq() -> u32 {
@@ -473,6 +479,8 @@ impl ModelPoolEntry {
                 runtime_overhead_gib: self.runtime_overhead_gib.or(Some(1.5)),
                 base_overhead_gib: self.base_overhead_gib.unwrap_or(0.5),
                 kv_fixed_per_slot_gib: swa_bf16_per_slot_gib,
+                kv_pool_gib: self.kv_pool_gib,
+                kv_pool_utilization: self.kv_pool_utilization,
             }
         } else if self.is_gemma4() {
             ModelResourceConfig {
@@ -487,6 +495,8 @@ impl ModelPoolEntry {
                 runtime_overhead_gib: self.runtime_overhead_gib.or(Some(1.7)),
                 base_overhead_gib: self.base_overhead_gib.unwrap_or(0.5),
                 kv_fixed_per_slot_gib: 0.0,
+                kv_pool_gib: self.kv_pool_gib,
+                kv_pool_utilization: self.kv_pool_utilization,
             }
         } else {
             qwen4_preset_config(self.max_seq, self.kv)
@@ -583,6 +593,10 @@ pub struct ModelResourceConfig {
     pub base_overhead_gib: f64,
     /// Fixed per-slot KV cache in GiB (e.g., BF16 sliding-window layers independent of `max_ctx`).
     pub kv_fixed_per_slot_gib: f64,
+    /// Optional explicit paged/shared KV pool budget in GiB.
+    pub kv_pool_gib: Option<f64>,
+    /// Optional fractional KV pool utilization in (0.0, 1.0].
+    pub kv_pool_utilization: Option<f64>,
 }
 
 /// Output of `calculate_model_resources` matching Python `model_configs.py`.
@@ -620,6 +634,8 @@ pub fn gemma4_hybrid_config(
         runtime_overhead_gib: None,
         base_overhead_gib: GEMMA4_HYBRID_BASE_OVERHEAD_GIB,
         kv_fixed_per_slot_gib: 0.0,
+        kv_pool_gib: None,
+        kv_pool_utilization: None,
     }
 }
 
@@ -637,6 +653,8 @@ pub fn qwen4_preset_config(max_ctx: u32, kv_mode: KvMode) -> ModelResourceConfig
         runtime_overhead_gib: Some(1.1),
         base_overhead_gib: 0.5,
         kv_fixed_per_slot_gib: 0.0,
+        kv_pool_gib: None,
+        kv_pool_utilization: None,
     }
 }
 
@@ -658,7 +676,16 @@ pub fn calculate_model_resources(
         * bytes_per_elem;
     let kv_per_slot_gib =
         (kv_bytes_per_token * (cfg.max_ctx as f64)) / GIB + cfg.kv_fixed_per_slot_gib;
-    let kv_total_gib = kv_per_slot_gib * (cfg.max_slots as f64);
+    let kv_total_gib = match cfg.kv_pool_gib {
+        Some(pool_gib) if pool_gib.is_finite() && pool_gib >= 0.0 => pool_gib,
+        _ => {
+            let util = match cfg.kv_pool_utilization {
+                Some(u) if u.is_finite() && u > 0.0 => u.clamp(0.05, 1.0),
+                _ => 1.0,
+            };
+            kv_per_slot_gib * (cfg.max_slots as f64) * util
+        }
+    };
     let runtime_overhead_gib = cfg
         .runtime_overhead_gib
         .unwrap_or(cfg.base_overhead_gib + 0.15 * (cfg.max_slots as f64));
@@ -912,6 +939,25 @@ mod tests {
         let slots = entry.effective_max_slots(32.0);
         assert!(slots < 16);
         assert!(entry.estimated_memory_gib(slots) <= 32.0 || slots == 1);
+    }
+
+    #[test]
+    fn qwen4_explicit_kv_pool_gib_overrides_static_worst_case() {
+        let mut cfg = qwen4_preset_config(131_072, KvMode::Fp4);
+        cfg.max_slots = 15;
+        let static_res = calculate_model_resources(&cfg, Some(64.0));
+        assert!((static_res.total_memory_gib - 60.2).abs() < 0.15);
+
+        cfg.kv_pool_gib = Some(10.0);
+        let pooled_res = calculate_model_resources(&cfg, Some(64.0));
+        assert!((pooled_res.kv_total_gib - 10.0).abs() < 1e-4);
+        assert!(pooled_res.total_memory_gib < 35.0);
+        assert_eq!(pooled_res.fits_host, Some(true));
+
+        cfg.kv_pool_gib = Some(f64::NAN);
+        cfg.kv_pool_utilization = Some(0.5);
+        let util_res = calculate_model_resources(&cfg, Some(64.0));
+        assert!((util_res.kv_total_gib - static_res.kv_total_gib * 0.5).abs() < 1e-3);
     }
 
     #[test]

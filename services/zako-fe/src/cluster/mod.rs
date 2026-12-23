@@ -266,6 +266,21 @@ impl ClusterNode {
         0.0
     }
 
+    pub(super) fn is_model_loaded(&self, model: &str) -> Option<bool> {
+        let meta = self.model_metadata.get(model).or_else(|| {
+            self.model_metadata
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(model))
+                .map(|(_, v)| v)
+        })?;
+        if let Some(loaded) = meta.get("engine_loaded").and_then(Value::as_bool) {
+            return Some(loaded);
+        }
+        meta.get("engine_state")
+            .and_then(Value::as_str)
+            .map(|st| matches!(st, "ready" | "loaded" | "warm"))
+    }
+
     pub(super) fn model_load_score(&self, model: &str, gw_model_in_flight: usize, total_leases: usize) -> f64 {
         let max_slots = self.model_max_slots(model).max(1) as f64;
         let in_flight = self.model_in_flight(model, gw_model_in_flight, total_leases) as f64;
@@ -274,7 +289,13 @@ impl ClusterNode {
         let kv = self.kv_pressure();
         // Shed traffic gently as KV/VRAM climbs; add steeper penalty above 85% pressure.
         let kv_penalty = 0.25 * kv + if kv >= 0.85 { 0.50 } else { 0.0 };
-        slot_util + kv_penalty
+        // Prefer already-warm workers over unloaded/cold workers when both are eligible.
+        let cold_penalty = if self.is_model_loaded(model) == Some(false) {
+            10.0
+        } else {
+            0.0
+        };
+        slot_util + kv_penalty + cold_penalty
     }
 
     pub fn status_str(&self) -> &'static str {

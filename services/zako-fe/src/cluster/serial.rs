@@ -441,6 +441,12 @@ impl ClusterInner {
                 warm.clone()
             } else {
                 let mut pool_nodes = nodes.clone();
+                if pool_nodes
+                    .iter()
+                    .any(|n| n.is_model_loaded(&w.model) == Some(true))
+                {
+                    pool_nodes.retain(|n| n.is_model_loaded(&w.model) == Some(true));
+                }
                 if pool_nodes.iter().any(|n| n.active_requests == 0) {
                     pool_nodes.retain(|n| n.active_requests == 0);
                 }

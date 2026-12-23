@@ -343,6 +343,8 @@ fn make_entry(
         num_layers: Some(8),
         num_kv_heads: Some(4),
         head_dim: Some(512),
+        kv_pool_gib: None,
+        kv_pool_utilization: None,
     }
 }
 
