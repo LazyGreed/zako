@@ -3,13 +3,21 @@
   const Z = window.ZakoAdmin;
   if (!Z || Z._loaded.requests) return;
   Z._loaded.requests = true;
-  const { state, el, clearNode, apiRequest, fmtInt, fmtTimeAgo, showToast, openConfirmModal } = Z;
+  const { state, el, clearNode, apiRequest, fmtInt, fmtCompact, fmtTimeAgo, showToast, openConfirmModal } = Z;
 
   let initialized = false;
   let refreshInFlight = false;
   let filterTimer = null;
   let selectedId = null;
+  let selectedEntry = null;
+  let rawMode = false;
+  let statusFilter = "";
+  let currentPage = 1;
+  let pageSize = 25;
   let lastData = { active_count: 0, active: [], items: [] };
+  const knownUsers = new Set();
+  const knownKeys = new Set();
+  const knownModels = new Set();
 
   function getFilters() {
     const val = (id) => {
@@ -21,14 +29,19 @@
       user: val("req-filter-user"),
       key: val("req-filter-key"),
       model: val("req-filter-model"),
-      status: val("req-filter-status"),
+      status: statusFilter,
     };
+  }
+
+  function hasActiveFilters() {
+    const f = getFilters();
+    return Boolean(f.q || f.user || f.key || f.model || f.status);
   }
 
   function buildQuery() {
     const f = getFilters();
     const params = new URLSearchParams();
-    params.set("limit", "150");
+    params.set("limit", "200");
     if (f.q) params.set("q", f.q);
     if (f.user) params.set("user", f.user);
     if (f.key) params.set("key", f.key);
@@ -41,6 +54,12 @@
     if (!ts) return "—";
     const d = new Date(Number(ts) > 1e12 ? Number(ts) : Number(ts) * 1000);
     return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString();
+  }
+
+  function fmtClockTime(ts) {
+    if (!ts) return "—";
+    const d = new Date(Number(ts) > 1e12 ? Number(ts) : Number(ts) * 1000);
+    return Number.isNaN(d.getTime()) ? "—" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   }
 
   function fmtRelative(ts) {
@@ -59,6 +78,17 @@
     return Math.round(ms) + " ms";
   }
 
+  function fmtBytes(n) {
+    const num = Number(n || 0);
+    if (num < 1024) return num + " B";
+    return (num / 1024).toFixed(1) + " KiB";
+  }
+
+  function fmtPrefix(p) {
+    if (!p) return "";
+    return /[.…]$/.test(p) ? p : p + "…";
+  }
+
   function statusBadge(row) {
     if (row.status === "in_flight") {
       return el("span", { className: "badge req-badge-live" }, [
@@ -73,11 +103,81 @@
     return el("span", { className: "badge badge-danger" }, label);
   }
 
+  function syncSelectOptions(selectId, valuesSet, defaultLabel) {
+    const sel = document.getElementById(selectId);
+    if (!sel) return;
+    const prev = sel.value;
+    const sorted = Array.from(valuesSet).filter(Boolean).sort((a, b) => a.localeCompare(b));
+    clearNode(sel);
+    sel.appendChild(el("option", { value: "" }, defaultLabel));
+    sorted.forEach((v) => {
+      sel.appendChild(el("option", { value: v }, v));
+    });
+    if (prev && sorted.includes(prev)) sel.value = prev;
+  }
+
+  function harvestFilterOptions(rows) {
+    rows.forEach((r) => {
+      if (r.username) knownUsers.add(r.username);
+      if (r.key_name) knownKeys.add(r.key_name);
+      if (r.model) knownModels.add(r.model);
+    });
+    syncSelectOptions("req-filter-user", knownUsers, "All users");
+    syncSelectOptions("req-filter-key", knownKeys, "All API keys");
+    syncSelectOptions("req-filter-model", knownModels, "All models");
+  }
+
+  function allRows() {
+    const active = Array.isArray(lastData.active) ? lastData.active : [];
+    const items = Array.isArray(lastData.items) ? lastData.items : [];
+    return active.concat(items);
+  }
+
+  function renderKpis(active, items, activeCount) {
+    const setTxt = (id, val) => {
+      const node = document.getElementById(id);
+      if (node) node.textContent = String(val);
+    };
+    const liveCard = document.getElementById("req-kpi-live-card");
+    if (liveCard) liveCard.classList.toggle("kpi-accent", activeCount > 0);
+    setTxt("req-kpi-live", fmtInt(activeCount));
+    setTxt("req-kpi-live-sub", activeCount > 0 ? "Active streams & completions" : "Cluster idle");
+
+    let okCount = 0;
+    let errCount = 0;
+    let totalIn = 0;
+    let totalOut = 0;
+    let latSum = 0;
+    let latN = 0;
+    items.forEach((r) => {
+      if (r.status === "ok") okCount++;
+      else if (r.status !== "in_flight") errCount++;
+      totalIn += Number(r.prompt_tokens || 0);
+      totalOut += Number(r.completion_tokens || 0);
+      const ms = Number(r.latency_ms || 0);
+      if (ms > 0) {
+        latSum += ms;
+        latN++;
+      }
+    });
+    setTxt("req-kpi-total", fmtInt(items.length));
+    setTxt("req-kpi-total-sub", fmtInt(okCount) + " ok · " + fmtInt(errCount) + " error");
+    const fmtTok = typeof fmtCompact === "function" ? fmtCompact : fmtInt;
+    setTxt("req-kpi-tokens", fmtTok(totalIn + totalOut));
+    setTxt("req-kpi-tokens-sub", fmtTok(totalIn) + " in · " + fmtTok(totalOut) + " out");
+    if (latN > 0) {
+      const avg = latSum / latN;
+      setTxt("req-kpi-latency", avg >= 1000 ? (avg / 1000).toFixed(2) + "s" : Math.round(avg) + " ms");
+    } else {
+      setTxt("req-kpi-latency", "—");
+    }
+  }
+
   function formatKeyCell(row) {
     const wrap = el("div", { className: "req-cell-stack" });
     if (row.key_name || row.key_prefix) {
-      if (row.key_name) wrap.appendChild(el("span", { className: "req-primary" }, row.key_name));
-      if (row.key_prefix) wrap.appendChild(el("code", { className: "req-mono-sub" }, /[.…]$/.test(row.key_prefix) ? row.key_prefix : row.key_prefix + "…"));
+      if (row.key_name) wrap.appendChild(el("span", { className: "req-primary req-trunc", title: row.key_name }, row.key_name));
+      if (row.key_prefix) wrap.appendChild(el("code", { className: "req-mono-sub req-trunc" }, fmtPrefix(row.key_prefix)));
     } else if (row.key_id) {
       wrap.appendChild(el("code", { className: "req-mono-sub" }, row.key_id));
     } else {
@@ -88,23 +188,19 @@
 
   function formatCallerCell(row) {
     const wrap = el("div", { className: "req-cell-stack" });
-    wrap.appendChild(el("span", { className: "req-primary" }, row.username || row.user_id || "anonymous"));
-    if (row.auth_method) {
-      wrap.appendChild(el("span", { className: "req-muted" }, row.auth_method));
-    }
+    wrap.appendChild(el("span", { className: "req-primary req-trunc" }, row.username || row.user_id || "anonymous"));
+    if (row.auth_method) wrap.appendChild(el("span", { className: "req-muted" }, row.auth_method));
     return wrap;
   }
 
   function formatModelCell(row) {
     const wrap = el("div", { className: "req-cell-stack" });
-    wrap.appendChild(el("code", { className: "req-model-code" }, row.model || "—"));
+    wrap.appendChild(el("code", { className: "req-model-code req-trunc", title: row.model || "" }, row.model || "—"));
     const metaParts = [];
     if (row.node) metaParts.push(row.node);
     if (row.stream) metaParts.push("SSE");
     if (row.endpoint && row.endpoint !== "/v1/chat/completions") metaParts.push(row.endpoint);
-    if (metaParts.length) {
-      wrap.appendChild(el("span", { className: "req-muted" }, metaParts.join(" · ")));
-    }
+    if (metaParts.length) wrap.appendChild(el("span", { className: "req-muted req-trunc" }, metaParts.join(" · ")));
     return wrap;
   }
 
@@ -116,7 +212,7 @@
     if (resText) {
       wrap.appendChild(el("div", { className: "req-preview-reply" }, "→ " + resText));
     } else if (row.status === "in_flight") {
-      wrap.appendChild(el("div", { className: "req-preview-reply" }, "→ streaming…"));
+      wrap.appendChild(el("div", { className: "req-preview-reply req-streaming-txt" }, "→ streaming…"));
     }
     return wrap;
   }
@@ -125,11 +221,16 @@
     const tbody = document.getElementById("requests-tbody");
     const countMeta = document.getElementById("requests-count-meta");
     const navPill = document.getElementById("nav-count-requests");
+    const resetBtn = document.getElementById("req-filter-reset");
     if (!tbody) return;
+
+    if (resetBtn) resetBtn.hidden = !hasActiveFilters();
 
     const active = Array.isArray(lastData.active) ? lastData.active : [];
     const items = Array.isArray(lastData.items) ? lastData.items : [];
     const activeCount = Number(lastData.active_count || active.length || 0);
+
+    renderKpis(active, items, activeCount);
 
     if (navPill) {
       navPill.textContent = String(activeCount > 0 ? activeCount : items.length);
@@ -140,16 +241,29 @@
     }
 
     const rows = active.concat(items);
+    const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
+    if (currentPage > totalPages) currentPage = totalPages;
+    if (currentPage < 1) currentPage = 1;
+
+    const start = (currentPage - 1) * pageSize;
+    const pageRows = rows.slice(start, start + pageSize);
+
+    const prevBtn = document.getElementById("req-page-prev");
+    const nextBtn = document.getElementById("req-page-next");
+    const pageInfo = document.getElementById("req-page-info");
+    if (prevBtn) prevBtn.disabled = currentPage <= 1;
+    if (nextBtn) nextBtn.disabled = currentPage >= totalPages;
+    if (pageInfo) pageInfo.textContent = currentPage + " / " + totalPages;
+
     clearNode(tbody);
-    if (!rows.length) {
+    if (!pageRows.length) {
       const tr = el("tr");
-      const td = el("td", { colSpan: "7", className: "table-empty" }, "No matching requests logged yet.");
-      tr.appendChild(td);
+      tr.appendChild(el("td", { colSpan: "7", className: "table-empty" }, "No matching requests logged yet."));
       tbody.appendChild(tr);
       return;
     }
 
-    rows.forEach((row) => {
+    pageRows.forEach((row) => {
       const tr = el("tr", {
         className: "req-row" + (row.status === "in_flight" ? " is-live" : "") + (selectedId === row.id ? " is-selected" : ""),
         tabIndex: 0,
@@ -162,7 +276,10 @@
         }
       });
 
-      const tdTime = el("td", { title: fmtExactTime(row.created_at) }, fmtRelative(row.created_at));
+      const tdTime = el("td", { title: fmtExactTime(row.created_at) }, el("div", { className: "req-cell-stack" }, [
+        el("span", { className: "req-primary req-mono-time" }, fmtClockTime(row.created_at)),
+        el("span", { className: "req-muted" }, fmtRelative(row.created_at)),
+      ]));
       const tdCaller = el("td", {}, formatCallerCell(row));
       const tdKey = el("td", {}, formatKeyCell(row));
       const tdModel = el("td", {}, formatModelCell(row));
@@ -172,7 +289,7 @@
         ? (fmtInt(row.prompt_tokens || 0) + " → " + fmtInt(row.completion_tokens || 0))
         : "—";
       const tdMetrics = el("td", {}, el("div", { className: "req-cell-stack" }, [
-        el("span", { className: "req-primary" }, tokText),
+        el("span", { className: "req-primary req-mono-time" }, tokText),
         el("span", { className: "req-muted" }, fmtLatency(row)),
       ]));
       const tdPreview = el("td", { className: "req-preview-col" }, formatPreviewCell(row));
@@ -182,35 +299,100 @@
     });
   }
 
-  function renderInspector(entry) {
-    const panel = document.getElementById("request-inspector");
-    if (!panel) return;
-    if (!entry) {
-      panel.hidden = true;
+  function parseRoleBlocks(text) {
+    if (!text) return [];
+    const re = /^\[(system|user|assistant|tool|developer|reasoning|error)\]\s*/gim;
+    const matches = [];
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      matches.push({ role: m[1].toLowerCase(), idx: m.index, end: m.index + m[0].length });
+    }
+    if (!matches.length) return [];
+    const blocks = [];
+    for (let i = 0; i < matches.length; i++) {
+      const start = matches[i].end;
+      const stop = i + 1 < matches.length ? matches[i + 1].idx : text.length;
+      const body = text.slice(start, stop).trim();
+      blocks.push({ role: matches[i].role, body });
+    }
+    return blocks;
+  }
+
+  function renderContentPane(containerId, text, emptyMsg) {
+    const box = document.getElementById(containerId);
+    if (!box) return;
+    clearNode(box);
+    if (!text) {
+      box.appendChild(el("div", { className: "req-empty-pane" }, emptyMsg));
       return;
     }
-    panel.hidden = false;
+    if (rawMode) {
+      box.appendChild(el("pre", { className: "req-content-pre" }, text));
+      return;
+    }
+    const blocks = parseRoleBlocks(text);
+    if (!blocks.length) {
+      box.appendChild(el("pre", { className: "req-content-pre" }, text));
+      return;
+    }
+    const list = el("div", { className: "req-msg-list" });
+    blocks.forEach((b) => {
+      list.appendChild(el("div", { className: "req-msg-block req-role-" + b.role }, [
+        el("div", { className: "req-msg-role" }, b.role),
+        el("pre", { className: "req-msg-body" }, b.body || "(empty)"),
+      ]));
+    });
+    box.appendChild(list);
+  }
+
+  function renderInspector(entry) {
+    const overlay = document.getElementById("request-drawer-overlay");
+    if (!overlay) return;
+    selectedEntry = entry || null;
+    if (!entry) {
+      overlay.hidden = true;
+      document.body.classList.remove("req-drawer-open");
+      return;
+    }
+    overlay.hidden = false;
+    document.body.classList.add("req-drawer-open");
 
     const title = document.getElementById("req-insp-title");
+    const idEl = document.getElementById("req-insp-id");
+    const statusSlot = document.getElementById("req-insp-status-slot");
     const meta = document.getElementById("req-insp-meta");
-    const reqPre = document.getElementById("req-insp-request");
-    const resPre = document.getElementById("req-insp-response");
+    const modeBtn = document.getElementById("req-insp-mode");
+    const reqSize = document.getElementById("req-insp-req-size");
+    const resSize = document.getElementById("req-insp-res-size");
 
-    if (title) {
-      const who = entry.username || entry.user_id || "anonymous";
-      title.textContent = who + " · " + (entry.model || "unknown");
+    if (title) title.textContent = (entry.username || entry.user_id || "anonymous") + " · " + (entry.model || "unknown");
+    if (idEl) idEl.textContent = entry.id || "";
+    if (statusSlot) {
+      clearNode(statusSlot);
+      statusSlot.appendChild(statusBadge(entry));
     }
+    if (modeBtn) modeBtn.textContent = rawMode ? "Formatted" : "Raw";
+
+    const rows = allRows();
+    const pos = rows.findIndex((r) => r.id === entry.id);
+    const prevBtn = document.getElementById("req-insp-prev");
+    const nextBtn = document.getElementById("req-insp-next");
+    if (prevBtn) prevBtn.disabled = pos <= 0;
+    if (nextBtn) nextBtn.disabled = pos < 0 || pos >= rows.length - 1;
+
     if (meta) {
       clearNode(meta);
+      const keyVal = entry.key_name
+        ? (entry.key_name + (entry.key_prefix ? " (" + fmtPrefix(entry.key_prefix) + ")" : ""))
+        : (fmtPrefix(entry.key_prefix) || entry.auth_method || "session");
       const chips = [
-        ["Status", entry.status + (entry.http_status ? " (" + entry.http_status + ")" : "")],
-        ["Key", entry.key_name ? (entry.key_name + (entry.key_prefix ? " [" + (/[.…]$/.test(entry.key_prefix) ? entry.key_prefix : entry.key_prefix + "…") + "]" : "")) : (entry.key_prefix || entry.auth_method || "session")],
+        ["API Key", keyVal],
         ["Endpoint", entry.endpoint || "—"],
         ["Node", entry.node || "—"],
         ["Mode", entry.stream ? "Streaming (SSE)" : "Non-streaming"],
         ["Tokens", fmtInt(entry.prompt_tokens || 0) + " in / " + fmtInt(entry.completion_tokens || 0) + " out"],
         ["Latency", fmtLatency(entry)],
-        ["Time", fmtExactTime(entry.created_at)],
+        ["Timestamp", fmtExactTime(entry.created_at)],
       ];
       chips.forEach(([k, v]) => {
         meta.appendChild(el("div", { className: "req-meta-chip" }, [
@@ -219,11 +401,24 @@
         ]));
       });
     }
-    if (reqPre) reqPre.textContent = entry.request_content || "(empty request content)";
-    if (resPre) {
-      resPre.textContent = entry.response_content
-        || (entry.status === "in_flight" ? "(streaming in progress — refresh or wait for completion…)" : "(empty response content)");
-    }
+
+    const reqText = entry.request_content || "";
+    const resText = entry.response_content || "";
+    if (reqSize) reqSize.textContent = fmtBytes(reqText.length);
+    if (resSize) resSize.textContent = fmtBytes(resText.length);
+
+    renderContentPane("req-insp-request-view", reqText, "(empty request content)");
+    renderContentPane(
+      "req-insp-response-view",
+      resText,
+      entry.status === "in_flight" ? "Streaming in progress — waiting for completion…" : "(empty response content)",
+    );
+  }
+
+  function closeInspector() {
+    selectedId = null;
+    renderInspector(null);
+    renderRequestsTable();
   }
 
   async function selectRequest(id) {
@@ -237,16 +432,26 @@
     }
   }
 
+  function stepInspector(delta) {
+    if (!selectedId) return;
+    const rows = allRows();
+    const pos = rows.findIndex((r) => r.id === selectedId);
+    if (pos < 0) return;
+    const next = rows[pos + delta];
+    if (next) selectRequest(next.id);
+  }
+
   async function refreshRequests(silent) {
     if (!state.authenticated || refreshInFlight) return;
     refreshInFlight = true;
     try {
       const data = await apiRequest("GET", buildQuery());
       lastData = data || { active_count: 0, active: [], items: [] };
+      harvestFilterOptions(allRows());
       renderRequestsTable();
       if (selectedId) {
         const stillLive = (lastData.active || []).some((r) => r.id === selectedId);
-        if (stillLive) {
+        if (stillLive || (selectedEntry && selectedEntry.status === "in_flight")) {
           const entry = await apiRequest("GET", "/admin/api/requests/" + encodeURIComponent(selectedId));
           if (selectedId === entry.id) renderInspector(entry);
         }
@@ -259,14 +464,14 @@
   }
 
   function scheduleFilterRefresh() {
+    currentPage = 1;
     if (filterTimer) window.clearTimeout(filterTimer);
-    filterTimer = window.setTimeout(() => refreshRequests(true), 180);
+    filterTimer = window.setTimeout(() => refreshRequests(true), 160);
   }
 
-  function copyPre(id, label) {
-    const node = document.getElementById(id);
-    if (!node || !navigator.clipboard) return;
-    navigator.clipboard.writeText(node.textContent || "").then(
+  function copyText(text, label) {
+    if (!navigator.clipboard) return;
+    navigator.clipboard.writeText(text || "").then(
       () => showToast(label + " copied.", "ok"),
       () => showToast("Copy failed.", "error"),
     );
@@ -276,12 +481,54 @@
     if (initialized) return;
     initialized = true;
 
-    ["req-filter-q", "req-filter-user", "req-filter-key", "req-filter-model"].forEach((id) => {
-      const inp = document.getElementById(id);
-      if (inp) inp.addEventListener("input", scheduleFilterRefresh);
+    const searchInp = document.getElementById("req-filter-q");
+    if (searchInp) searchInp.addEventListener("input", scheduleFilterRefresh);
+
+    ["req-filter-user", "req-filter-key", "req-filter-model"].forEach((id) => {
+      const sel = document.getElementById(id);
+      if (sel) sel.addEventListener("change", () => { currentPage = 1; refreshRequests(false); });
     });
-    const statusSel = document.getElementById("req-filter-status");
-    if (statusSel) statusSel.addEventListener("change", () => refreshRequests(false));
+
+    const tabs = document.getElementById("req-status-tabs");
+    if (tabs) {
+      tabs.addEventListener("click", (e) => {
+        const btn = e.target.closest(".req-seg-btn");
+        if (!btn) return;
+        statusFilter = btn.dataset.status || "";
+        tabs.querySelectorAll(".req-seg-btn").forEach((b) => b.classList.toggle("is-active", b === btn));
+        currentPage = 1;
+        refreshRequests(false);
+      });
+    }
+
+    const resetBtn = document.getElementById("req-filter-reset");
+    if (resetBtn) {
+      resetBtn.addEventListener("click", () => {
+        statusFilter = "";
+        ["req-filter-q", "req-filter-user", "req-filter-key", "req-filter-model"].forEach((id) => {
+          const node = document.getElementById(id);
+          if (node) node.value = "";
+        });
+        if (tabs) {
+          tabs.querySelectorAll(".req-seg-btn").forEach((b) => b.classList.toggle("is-active", (b.dataset.status || "") === ""));
+        }
+        currentPage = 1;
+        refreshRequests(false);
+      });
+    }
+
+    const pageSizeSel = document.getElementById("req-page-size");
+    if (pageSizeSel) {
+      pageSizeSel.addEventListener("change", () => {
+        pageSize = Math.max(10, Number(pageSizeSel.value) || 25);
+        currentPage = 1;
+        renderRequestsTable();
+      });
+    }
+    const prevPage = document.getElementById("req-page-prev");
+    if (prevPage) prevPage.addEventListener("click", () => { currentPage--; renderRequestsTable(); });
+    const nextPage = document.getElementById("req-page-next");
+    if (nextPage) nextPage.addEventListener("click", () => { currentPage++; renderRequestsTable(); });
 
     const refreshBtn = document.getElementById("req-refresh-btn");
     if (refreshBtn) refreshBtn.addEventListener("click", () => refreshRequests(false));
@@ -296,8 +543,7 @@
           onConfirm: async () => {
             try {
               const res = await apiRequest("DELETE", "/admin/api/requests");
-              selectedId = null;
-              renderInspector(null);
+              closeInspector();
               showToast("Cleared " + fmtInt((res && res.cleared) || 0) + " logged requests.", "ok");
               await refreshRequests(true);
             } catch (err) {
@@ -308,19 +554,46 @@
       });
     }
 
+    const overlay = document.getElementById("request-drawer-overlay");
+    if (overlay) {
+      overlay.addEventListener("click", (e) => {
+        if (e.target === overlay) closeInspector();
+      });
+    }
     const closeBtn = document.getElementById("req-insp-close");
-    if (closeBtn) {
-      closeBtn.addEventListener("click", () => {
-        selectedId = null;
-        renderInspector(null);
-        renderRequestsTable();
+    if (closeBtn) closeBtn.addEventListener("click", closeInspector);
+
+    const prevInsp = document.getElementById("req-insp-prev");
+    if (prevInsp) prevInsp.addEventListener("click", () => stepInspector(-1));
+    const nextInsp = document.getElementById("req-insp-next");
+    if (nextInsp) nextInsp.addEventListener("click", () => stepInspector(1));
+
+    const modeBtn = document.getElementById("req-insp-mode");
+    if (modeBtn) {
+      modeBtn.addEventListener("click", () => {
+        rawMode = !rawMode;
+        if (selectedEntry) renderInspector(selectedEntry);
       });
     }
 
     const copyReq = document.getElementById("req-insp-copy-req");
-    if (copyReq) copyReq.addEventListener("click", () => copyPre("req-insp-request", "Request content"));
+    if (copyReq) copyReq.addEventListener("click", () => copyText(selectedEntry && selectedEntry.request_content, "Request content"));
     const copyRes = document.getElementById("req-insp-copy-res");
-    if (copyRes) copyRes.addEventListener("click", () => copyPre("req-insp-response", "Response content"));
+    if (copyRes) copyRes.addEventListener("click", () => copyText(selectedEntry && selectedEntry.response_content, "Response content"));
+
+    document.addEventListener("keydown", (e) => {
+      if (!selectedId) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeInspector();
+      } else if (e.key === "ArrowUp" && !e.target.matches("input,select,textarea")) {
+        e.preventDefault();
+        stepInspector(-1);
+      } else if (e.key === "ArrowDown" && !e.target.matches("input,select,textarea")) {
+        e.preventDefault();
+        stepInspector(1);
+      }
+    });
   }
 
   Object.assign(Z, { initRequests, refreshRequests });

@@ -1005,74 +1005,140 @@
               <h2 id="requests-heading" class="workspace-title">Live &amp; Recent Requests</h2>
             </div>
             <div class="workspace-actions">
-              <span id="requests-count-meta" class="req-count-meta">0 in flight · 0 recent</span>
               <button id="req-refresh-btn" class="btn-outline btn-sm" type="button">Refresh</button>
               <button id="req-clear-btn" class="btn-outline btn-sm" type="button">Clear history</button>
             </div>
           </div>
 
-          <div class="sub-card">
-            <div class="req-filter-bar">
-              <input id="req-filter-q" class="field-input req-filter-wide" type="search" placeholder="Search prompt, response, user, key, model…" aria-label="Search requests" />
-              <input id="req-filter-user" class="field-input" type="search" placeholder="User" aria-label="Filter by user" />
-              <input id="req-filter-key" class="field-input" type="search" placeholder="Key name or prefix" aria-label="Filter by API key" />
-              <input id="req-filter-model" class="field-input" type="search" placeholder="Model" aria-label="Filter by model" />
-              <select id="req-filter-status" class="field-input" aria-label="Filter by status">
-                <option value="">All statuses</option>
-                <option value="in_flight">In flight</option>
-                <option value="ok">OK</option>
-                <option value="error">Error</option>
+          <div class="kpi-grid kpi-grid-primary req-kpi-grid">
+            <div id="req-kpi-live-card" class="kpi-card">
+              <span class="kpi-label">In Flight</span>
+              <span id="req-kpi-live" class="kpi-value">0</span>
+              <span id="req-kpi-live-sub" class="kpi-sub">Active streams &amp; completions</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Logged (Filtered)</span>
+              <span id="req-kpi-total" class="kpi-value">0</span>
+              <span id="req-kpi-total-sub" class="kpi-sub">0 ok · 0 error</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Tokens (Window)</span>
+              <span id="req-kpi-tokens" class="kpi-value">0</span>
+              <span id="req-kpi-tokens-sub" class="kpi-sub">0 in · 0 out</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Avg Latency</span>
+              <span id="req-kpi-latency" class="kpi-value">—</span>
+              <span id="req-kpi-latency-sub" class="kpi-sub">Completed requests</span>
+            </div>
+          </div>
+
+          <div class="req-toolbar">
+            <div class="req-toolbar-top">
+              <div id="req-status-tabs" class="req-seg-group" role="group" aria-label="Filter by status">
+                <button type="button" class="req-seg-btn is-active" data-status="">All</button>
+                <button type="button" class="req-seg-btn" data-status="in_flight">In flight</button>
+                <button type="button" class="req-seg-btn" data-status="ok">OK</button>
+                <button type="button" class="req-seg-btn" data-status="error">Error</button>
+              </div>
+              <div class="req-search-wrap">
+                <input id="req-filter-q" class="req-input req-search-input" type="search" placeholder="Search prompt, response, user, key, model…" aria-label="Search requests" />
+              </div>
+            </div>
+            <div class="req-toolbar-filters">
+              <select id="req-filter-user" class="req-select" aria-label="Filter by user">
+                <option value="">All users</option>
               </select>
+              <select id="req-filter-key" class="req-select" aria-label="Filter by API key">
+                <option value="">All API keys</option>
+              </select>
+              <select id="req-filter-model" class="req-select" aria-label="Filter by model">
+                <option value="">All models</option>
+              </select>
+              <button id="req-filter-reset" class="btn-outline btn-sm" type="button" hidden>Reset</button>
             </div>
           </div>
 
-          <div id="request-inspector" class="sub-card req-inspector" hidden>
-            <div class="sub-card-head">
-              <div>
-                <h3 id="req-insp-title" class="sub-title">Request inspector</h3>
+          <div class="req-table-card">
+            <div class="req-table-bar">
+              <div class="req-table-bar-left">
+                <h3 class="sub-title">Traffic log</h3>
+                <span id="requests-count-meta" class="req-count-meta">0 in flight · 0 recent</span>
               </div>
-              <button id="req-insp-close" class="btn-outline btn-sm" type="button">Close</button>
-            </div>
-            <div id="req-insp-meta" class="req-meta-grid"></div>
-            <div class="req-inspector-grid">
-              <div class="req-pane">
-                <div class="req-pane-head">
-                  <span class="req-pane-label">Request content</span>
-                  <button id="req-insp-copy-req" class="btn-outline btn-sm" type="button">Copy</button>
+              <div class="req-table-bar-right">
+                <span class="req-muted req-hint-desktop">Click row to inspect</span>
+                <select id="req-page-size" class="req-select req-select-sm" aria-label="Rows per page">
+                  <option value="25" selected>25 / page</option>
+                  <option value="50">50 / page</option>
+                  <option value="100">100 / page</option>
+                </select>
+                <div class="req-pager">
+                  <button id="req-page-prev" class="btn-outline btn-sm" type="button" disabled>Prev</button>
+                  <span id="req-page-info" class="req-count-meta">1 / 1</span>
+                  <button id="req-page-next" class="btn-outline btn-sm" type="button" disabled>Next</button>
                 </div>
-                <pre id="req-insp-request" class="req-content-pre"></pre>
-              </div>
-              <div class="req-pane">
-                <div class="req-pane-head">
-                  <span class="req-pane-label">Response / reasoning</span>
-                  <button id="req-insp-copy-res" class="btn-outline btn-sm" type="button">Copy</button>
-                </div>
-                <pre id="req-insp-response" class="req-content-pre"></pre>
               </div>
             </div>
-          </div>
-
-          <div class="sub-card">
-            <div class="sub-card-head">
-              <div><h3 class="sub-title">Traffic log</h3></div>
-              <span class="req-muted">Click any row to inspect full prompt &amp; response</span>
-            </div>
-            <div class="table-wrap">
-              <table id="requests-table" class="data-table">
+            <div class="table-wrap req-table-wrap">
+              <table id="requests-table" class="data-table req-table">
                 <thead>
                   <tr>
-                    <th scope="col">Time</th>
-                    <th scope="col">Caller</th>
-                    <th scope="col">API Key</th>
-                    <th scope="col">Model / Node</th>
-                    <th scope="col">Status</th>
-                    <th scope="col">Tokens / Latency</th>
-                    <th scope="col">Contents</th>
+                    <th scope="col" class="req-col-time">Time</th>
+                    <th scope="col" class="req-col-caller">Caller</th>
+                    <th scope="col" class="req-col-key">API Key</th>
+                    <th scope="col" class="req-col-model">Model / Node</th>
+                    <th scope="col" class="req-col-status">Status</th>
+                    <th scope="col" class="req-col-metrics">Tokens / Latency</th>
+                    <th scope="col" class="req-col-contents">Contents</th>
                   </tr>
                 </thead>
                 <tbody id="requests-tbody"></tbody>
               </table>
             </div>
+          </div>
+
+          <!-- SLIDE-OVER REQUEST INSPECTOR DRAWER -->
+          <div id="request-drawer-overlay" class="req-drawer-overlay" hidden>
+            <aside id="request-inspector" class="req-drawer" role="dialog" aria-modal="true" aria-labelledby="req-insp-title">
+              <div class="req-drawer-head">
+                <div class="req-drawer-title-wrap">
+                  <div class="req-drawer-kicker">
+                    <span id="req-insp-status-slot"></span>
+                    <code id="req-insp-id" class="req-mono-sub"></code>
+                  </div>
+                  <h3 id="req-insp-title" class="req-drawer-title">Request inspector</h3>
+                </div>
+                <div class="req-drawer-actions">
+                  <button id="req-insp-prev" class="btn-outline btn-sm" type="button" title="Previous request (↑)">↑</button>
+                  <button id="req-insp-next" class="btn-outline btn-sm" type="button" title="Next request (↓)">↓</button>
+                  <button id="req-insp-mode" class="btn-outline btn-sm" type="button">Raw</button>
+                  <button id="req-insp-close" class="btn-outline btn-sm" type="button" aria-label="Close inspector">Close</button>
+                </div>
+              </div>
+              <div id="req-insp-meta" class="req-meta-grid"></div>
+              <div class="req-drawer-body">
+                <div class="req-pane">
+                  <div class="req-pane-head">
+                    <div class="req-pane-title-group">
+                      <span class="req-pane-label">Request</span>
+                      <span id="req-insp-req-size" class="req-count-meta"></span>
+                    </div>
+                    <button id="req-insp-copy-req" class="btn-outline btn-sm" type="button">Copy</button>
+                  </div>
+                  <div id="req-insp-request-view" class="req-pane-content"></div>
+                </div>
+                <div class="req-pane">
+                  <div class="req-pane-head">
+                    <div class="req-pane-title-group">
+                      <span class="req-pane-label">Response / Reasoning</span>
+                      <span id="req-insp-res-size" class="req-count-meta"></span>
+                    </div>
+                    <button id="req-insp-copy-res" class="btn-outline btn-sm" type="button">Copy</button>
+                  </div>
+                  <div id="req-insp-response-view" class="req-pane-content"></div>
+                </div>
+              </div>
+            </aside>
           </div>
         </section>
 
