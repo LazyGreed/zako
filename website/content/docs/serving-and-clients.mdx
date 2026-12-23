@@ -48,12 +48,12 @@ export ZAKO_WORKER_SECRET="$(openssl rand -hex 24)"
 - `ZAKO_FE_MAX_BODY_BYTES` / `ZAKO_MAX_BODY_BYTES` (CLI `--max-body-bytes`, default `64 MiB`, bounds `1 MiB..=512 MiB`): Maximum HTTP request body size on `zako-fe` and `zako-worker` for large multimodal payloads.
 - `ZAKO_VIT_CACHE_MB` (default `128` MiB, `0` disables): `zako-core` host-RAM LRU cache for Qwen4 ViT image embeddings keyed by 128-bit image content hash to skip redundant vision encoding on repeated or straddling images.
 - `ZAKO_FFMPEG_TIMEOUT_SECS` (default `45`), `ZAKO_VIDEO_MAX_PNG_BYTES` (default `256 MiB`), `ZAKO_MM_SCRATCH_DIR` (falls back to `TMPDIR`, `/dev/shm`, or system temp dir): `zako-mm` video frame extraction timeout, total extracted PNG byte cap, and scratch directory.
-- `ZAKO_FE_SESSION_TTL_SECS` (`--session-ttl-secs`, default `300`), `ZAKO_FE_MAX_ACTIVE_SESSIONS` (`--max-active-sessions`, default `0` = auto `max_slots`), `ZAKO_FE_SESSION_QUEUE_TIMEOUT_MS` (`--session-queue-timeout-ms`, default `2000`), `ZAKO_FE_PREFIX_HIT_RATE_MIN` (`--prefix-hit-rate-min`, default `0.30`), `ZAKO_FE_PREFIX_HIT_MIN_SAMPLES` (default `4`): `zako-fe` multi-turn session admission cap, strict sticky routing, and prefix-cache hit-rate collapse guard.
+- `ZAKO_FE_SESSION_TTL_SECS` (`--session-ttl-secs`, default `300`), `ZAKO_FE_MAX_ACTIVE_SESSIONS` (`--max-active-sessions`, default `0` = auto `max_slots`), `ZAKO_FE_SESSION_QUEUE_TIMEOUT_MS` (`--session-queue-timeout-ms`, default `30000`), `ZAKO_FE_PREFIX_HIT_RATE_MIN` (`--prefix-hit-rate-min`, default `0.30`), `ZAKO_FE_PREFIX_HIT_MIN_SAMPLES` (default `4`): `zako-fe` multi-turn session admission cap, strict sticky routing, and prefix-cache hit-rate collapse guard.
 - `ZAKO_BATCH_INVARIANT=1`: Deterministic debug mode for cross-batch parity audits.
 
 ### Idle Timeout & Rolling Restart
 
-Configure `lazy_load: true` and `idle_timeout_sec` (e.g. `1800`s) per model in `pool.json` so idle weights unload cleanly without manual intervention. Before restarting a worker:
+Configure `lazy_load: true`, `idle_timeout_sec` (e.g. `1800`s), and optional `kv_pool_gib` / `kv_pool_utilization` (for paged/shared KV pool accounting) per model in `pool.json` so idle weights unload cleanly and memory estimates match paged allocation. Before restarting a worker:
 1. Hold routing to the target node in `/admin` (or verify another healthy worker serves the model).
 2. Wait for `active_requests == 0` via `GET /health` (non-waking).
 3. Restart `zako-worker.service` (`systemctl --user restart zako-worker.service`) and confirm `/health` reports `status=ok`.
@@ -77,7 +77,7 @@ print(resp.choices[0].message.content)
 
 ### Routing & Prefix Affinity
 
-`zako-fe` routes requests across healthy workers using warm-prefix KV-holding tie-breaks and strict sticky session routing (`cluster/serial.rs`, `cluster/session.rs`), keeping multi-turn conversations and shared system prompts pinned to the worker whose radix/prefix cache already holds the KV pages. Concurrent keyed sessions per node/model are bounded by `ZAKO_FE_MAX_ACTIVE_SESSIONS` (`0` = auto `max_slots`, TTL `ZAKO_FE_SESSION_TTL_SECS`, queue wait `ZAKO_FE_SESSION_QUEUE_TIMEOUT_MS`); if the rolling follow-up prefix hit ratio drops below `ZAKO_FE_PREFIX_HIT_RATE_MIN` (after `ZAKO_FE_PREFIX_HIT_MIN_SAMPLES` samples), new session admission pauses until cache pressure recovers (exposed via `zako_fe_active_sessions`, `zako_fe_session_gate_paused`, and `zako_fe_prefix_hit_ratio` on `GET /metrics`).
+`zako-fe` routes requests across healthy workers by preferring already-loaded (warm) workers over cold/unloaded nodes, combined with warm-prefix KV-holding tie-breaks and strict sticky session routing (`cluster/serial.rs`, `cluster/session.rs`), keeping multi-turn conversations and shared system prompts pinned to the worker whose radix/prefix cache already holds the KV pages. Concurrent keyed sessions per node/model are bounded by `ZAKO_FE_MAX_ACTIVE_SESSIONS` (`0` = auto `max_slots`, TTL `ZAKO_FE_SESSION_TTL_SECS`, queue wait `ZAKO_FE_SESSION_QUEUE_TIMEOUT_MS`); if the rolling follow-up prefix hit ratio drops below `ZAKO_FE_PREFIX_HIT_RATE_MIN` (after `ZAKO_FE_PREFIX_HIT_MIN_SAMPLES` samples), new session admission pauses until cache pressure recovers (exposed via `zako_fe_active_sessions`, `zako_fe_session_gate_paused`, and `zako_fe_prefix_hit_ratio` on `GET /metrics`).
 
 ### Multimodal & Vision Contract
 
