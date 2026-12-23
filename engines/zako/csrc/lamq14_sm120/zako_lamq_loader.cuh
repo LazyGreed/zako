@@ -475,8 +475,7 @@
                     CUDA_CHECK(cudaMemcpy(slot_caches[si].d_vram_page_tbl, init_tbl.data(),
                                           init_tbl.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
                 }
-                prefix_cache_enabled = false;
-                fprintf(stderr, "[zako-lamq] multi-slot SHARED-KV: max_slots=%d slot_max_seq=%d (shared_vram_pool=%d tok / %d pages, uva_backing=%d/slot) host_kv_cap_mib=%d (contiguous prefix_cache disabled)\n",
+                fprintf(stderr, "[zako-lamq] multi-slot SHARED-KV: max_slots=%d slot_max_seq=%d (shared_vram_pool=%d tok / %d pages, uva_backing=%d/slot) host_kv_cap_mib=%d (page-table-aware prefix_cache enabled)\n",
                         max_slots, slot_caches[0].max_seq, pool_vram_tok, shared_kv_pool.total_pages, slot_uva_full, host_kv_cap_mib);
             } else {
                 const int slot_uva_tok = std::min(std::max(0, max_seq - slot_vram_tok), max_uva_tok) & ~3;

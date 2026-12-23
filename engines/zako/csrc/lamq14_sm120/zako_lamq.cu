@@ -827,6 +827,7 @@ int main(int argc, char** argv) {
                     eng.sync_bound_slot();
                     const auto tp1 = std::chrono::steady_clock::now();
                     if (tok < 0) {
+                        eng.release_kv_pages_for_slot(free_si);
                         if (!client.send_err(hdr.req_id, 6u, "prefill_failed")) running = false;
                         continue;
                     }

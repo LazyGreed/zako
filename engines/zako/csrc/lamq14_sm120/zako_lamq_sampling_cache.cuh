@@ -664,7 +664,7 @@
     }
 
     int find_best_prefix_slot(const std::vector<int64_t>& prompt_ids) const {
-        if (!prefix_cache_enabled || cache.d_vram_page_tbl != nullptr) return -1;
+        if (!prefix_cache_enabled) return -1;
         int total = (int)prompt_ids.size();
         int best_idx = -1;
         int best_len = 0;
@@ -704,7 +704,7 @@
     }
 
     void save_prefix_snapshot(const int64_t* toks, int plen, int matched_idx = -1) {
-        if (!prefix_cache_enabled || cache.d_vram_page_tbl != nullptr || !prefix_cache_fits(plen)) return;
+        if (!prefix_cache_enabled || !prefix_cache_fits(plen)) return;
         CUDA_CHECK(cudaStreamSynchronize(stream));
         const size_t need = prefix_cache_entry_bytes(plen);
         const size_t max_slots = prefix_cache_max_slots();
@@ -822,26 +822,62 @@
                 dst.v_q8[f][h].resize((size_t)plen * bpt);
                 dst.k_sc[f][h].resize((size_t)plen * 8);
                 dst.v_sc[f][h].resize((size_t)plen * 8);
-                if (vram_cnt > 0) {
-                    CUDA_CHECK(cudaMemcpy(dst.k_q8[f][h].data() + (size_t)vram_start * bpt,
-                        cache.k_q8[f] + ((size_t)h * cache.kv_vram_cap + vram_start) * bpt, (size_t)vram_cnt * bpt, cudaMemcpyDeviceToHost));
-                    CUDA_CHECK(cudaMemcpy(dst.v_q8[f][h].data() + (size_t)vram_start * bpt,
-                        cache.v_q8[f] + ((size_t)h * cache.kv_vram_cap + vram_start) * bpt, (size_t)vram_cnt * bpt, cudaMemcpyDeviceToHost));
-                    CUDA_CHECK(cudaMemcpy(dst.k_sc[f][h].data() + (size_t)vram_start * 8,
-                        cache.k_sc[f] + ((size_t)h * cache.kv_vram_cap + vram_start) * 8, (size_t)vram_cnt * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
-                    CUDA_CHECK(cudaMemcpy(dst.v_sc[f][h].data() + (size_t)vram_start * 8,
-                        cache.v_sc[f] + ((size_t)h * cache.kv_vram_cap + vram_start) * 8, (size_t)vram_cnt * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
-                }
-                if (uva_cnt > 0) {
-                    int uva_src_off = uva_start - cache.kv_vram_cap;
-                    std::memcpy(dst.k_q8[f][h].data() + (size_t)uva_start * bpt,
-                        cache.k_q8_uva[f] + ((size_t)h * cache.kv_uva_cap + uva_src_off) * bpt, (size_t)uva_cnt * bpt);
-                    std::memcpy(dst.v_q8[f][h].data() + (size_t)uva_start * bpt,
-                        cache.v_q8_uva[f] + ((size_t)h * cache.kv_uva_cap + uva_src_off) * bpt, (size_t)uva_cnt * bpt);
-                    std::memcpy(dst.k_sc[f][h].data() + (size_t)uva_start * 8,
-                        cache.k_sc_uva[f] + ((size_t)h * cache.kv_uva_cap + uva_src_off) * 8, (size_t)uva_cnt * 8 * sizeof(__half));
-                    std::memcpy(dst.v_sc[f][h].data() + (size_t)uva_start * 8,
-                        cache.v_sc_uva[f] + ((size_t)h * cache.kv_uva_cap + uva_src_off) * 8, (size_t)uva_cnt * 8 * sizeof(__half));
+                if (cache.d_vram_page_tbl != nullptr && shared_kv_pool.total_pages > 0 &&
+                    bound_slot >= 0 && bound_slot < (int)shared_kv_pool.page_tables.size()) {
+                    const auto& tbl = shared_kv_pool.page_tables[bound_slot];
+                    const int pshift = cache.kv_page_shift;
+                    const int ptok = 1 << pshift;
+                    const int lp0 = copy_start >> pshift;
+                    const int lp1 = (plen - 1) >> pshift;
+                    for (int lp = lp0; lp <= lp1; ++lp) {
+                        const int tok0 = std::max(copy_start, lp << pshift);
+                        const int tok1 = std::min(plen, (lp + 1) << pshift);
+                        const int cnt = tok1 - tok0;
+                        if (cnt <= 0) continue;
+                        const int pp = (lp >= 0 && lp < (int)tbl.size()) ? tbl[lp] : -1;
+                        if (pp >= 0) {
+                            const int v_off = (pp << pshift) + (tok0 - (lp << pshift));
+                            CUDA_CHECK(cudaMemcpy(dst.k_q8[f][h].data() + (size_t)tok0 * bpt,
+                                cache.k_q8[f] + ((size_t)h * cache.kv_vram_cap + v_off) * bpt, (size_t)cnt * bpt, cudaMemcpyDeviceToHost));
+                            CUDA_CHECK(cudaMemcpy(dst.v_q8[f][h].data() + (size_t)tok0 * bpt,
+                                cache.v_q8[f] + ((size_t)h * cache.kv_vram_cap + v_off) * bpt, (size_t)cnt * bpt, cudaMemcpyDeviceToHost));
+                            CUDA_CHECK(cudaMemcpy(dst.k_sc[f][h].data() + (size_t)tok0 * 8,
+                                cache.k_sc[f] + ((size_t)h * cache.kv_vram_cap + v_off) * 8, (size_t)cnt * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
+                            CUDA_CHECK(cudaMemcpy(dst.v_sc[f][h].data() + (size_t)tok0 * 8,
+                                cache.v_sc[f] + ((size_t)h * cache.kv_vram_cap + v_off) * 8, (size_t)cnt * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
+                        } else {
+                            std::memcpy(dst.k_q8[f][h].data() + (size_t)tok0 * bpt,
+                                cache.k_q8_uva[f] + ((size_t)h * cache.kv_uva_cap + tok0) * bpt, (size_t)cnt * bpt);
+                            std::memcpy(dst.v_q8[f][h].data() + (size_t)tok0 * bpt,
+                                cache.v_q8_uva[f] + ((size_t)h * cache.kv_uva_cap + tok0) * bpt, (size_t)cnt * bpt);
+                            std::memcpy(dst.k_sc[f][h].data() + (size_t)tok0 * 8,
+                                cache.k_sc_uva[f] + ((size_t)h * cache.kv_uva_cap + tok0) * 8, (size_t)cnt * 8 * sizeof(__half));
+                            std::memcpy(dst.v_sc[f][h].data() + (size_t)tok0 * 8,
+                                cache.v_sc_uva[f] + ((size_t)h * cache.kv_uva_cap + tok0) * 8, (size_t)cnt * 8 * sizeof(__half));
+                        }
+                    }
+                } else {
+                    if (vram_cnt > 0) {
+                        CUDA_CHECK(cudaMemcpy(dst.k_q8[f][h].data() + (size_t)vram_start * bpt,
+                            cache.k_q8[f] + ((size_t)h * cache.kv_vram_cap + vram_start) * bpt, (size_t)vram_cnt * bpt, cudaMemcpyDeviceToHost));
+                        CUDA_CHECK(cudaMemcpy(dst.v_q8[f][h].data() + (size_t)vram_start * bpt,
+                            cache.v_q8[f] + ((size_t)h * cache.kv_vram_cap + vram_start) * bpt, (size_t)vram_cnt * bpt, cudaMemcpyDeviceToHost));
+                        CUDA_CHECK(cudaMemcpy(dst.k_sc[f][h].data() + (size_t)vram_start * 8,
+                            cache.k_sc[f] + ((size_t)h * cache.kv_vram_cap + vram_start) * 8, (size_t)vram_cnt * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
+                        CUDA_CHECK(cudaMemcpy(dst.v_sc[f][h].data() + (size_t)vram_start * 8,
+                            cache.v_sc[f] + ((size_t)h * cache.kv_vram_cap + vram_start) * 8, (size_t)vram_cnt * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
+                    }
+                    if (uva_cnt > 0) {
+                        int uva_src_off = uva_start - cache.kv_vram_cap;
+                        std::memcpy(dst.k_q8[f][h].data() + (size_t)uva_start * bpt,
+                            cache.k_q8_uva[f] + ((size_t)h * cache.kv_uva_cap + uva_src_off) * bpt, (size_t)uva_cnt * bpt);
+                        std::memcpy(dst.v_q8[f][h].data() + (size_t)uva_start * bpt,
+                            cache.v_q8_uva[f] + ((size_t)h * cache.kv_uva_cap + uva_src_off) * bpt, (size_t)uva_cnt * bpt);
+                        std::memcpy(dst.k_sc[f][h].data() + (size_t)uva_start * 8,
+                            cache.k_sc_uva[f] + ((size_t)h * cache.kv_uva_cap + uva_src_off) * 8, (size_t)uva_cnt * 8 * sizeof(__half));
+                        std::memcpy(dst.v_sc[f][h].data() + (size_t)uva_start * 8,
+                            cache.v_sc_uva[f] + ((size_t)h * cache.kv_uva_cap + uva_src_off) * 8, (size_t)uva_cnt * 8 * sizeof(__half));
+                    }
                 }
             }
             CUDA_CHECK(cudaMemcpy(dst.qsa_k_raw[f].data(), cache.qsa_k_raw[f], 128 * 128 * 2, cudaMemcpyDeviceToHost));
@@ -870,9 +906,15 @@
         PrefixCache& pc = prefix_cache_pool[idx];
         pc.last_used = ++prefix_cache_lru_clock;
         int plen = pc.prefix_len;
+        const bool paged_shared = (cache.d_vram_page_tbl != nullptr && shared_kv_pool.total_pages > 0 &&
+                                   bound_slot >= 0 && bound_slot < (int)shared_kv_pool.page_tables.size());
+        if (paged_shared) {
+            ensure_kv_pages_for_slot(bound_slot, 0, plen);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
         int vram_len = std::min(plen, cache.kv_vram_cap);
         int uva_len  = std::max(0, plen - cache.kv_vram_cap);
-        if (uva_len > 0) CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (!paged_shared && uva_len > 0) CUDA_CHECK(cudaStreamSynchronize(stream));
         ple_cpu.set_ctx(pc.ple_p1, pc.ple_p2);
         CUDA_CHECK(cudaMemcpyAsync(cache.ple_conv, pc.ple_conv.data(), 9 * CH * 2, cudaMemcpyHostToDevice, stream));
         float* gdn_stage[2] = {nullptr, nullptr};
@@ -915,25 +957,58 @@
         int n_grp = (plen + 3) / 4;
         for (int f = 0; f < 10; ++f) {
             for (int h = 0; h < 2; ++h) {
-                if (vram_len > 0) {
-                    CUDA_CHECK(cudaMemcpyAsync(cache.k_q8[f] + (size_t)h * cache.kv_vram_cap * bpt,
-                        pc.k_q8[f][h].data(), (size_t)vram_len * bpt, cudaMemcpyHostToDevice, stream));
-                    CUDA_CHECK(cudaMemcpyAsync(cache.v_q8[f] + (size_t)h * cache.kv_vram_cap * bpt,
-                        pc.v_q8[f][h].data(), (size_t)vram_len * bpt, cudaMemcpyHostToDevice, stream));
-                    CUDA_CHECK(cudaMemcpyAsync(cache.k_sc[f] + (size_t)h * cache.kv_vram_cap * 8,
-                        pc.k_sc[f][h].data(), (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
-                    CUDA_CHECK(cudaMemcpyAsync(cache.v_sc[f] + (size_t)h * cache.kv_vram_cap * 8,
-                        pc.v_sc[f][h].data(), (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
-                }
-                if (uva_len > 0) {
-                    std::memcpy(cache.k_q8_uva[f] + (size_t)h * cache.kv_uva_cap * bpt,
-                        pc.k_q8[f][h].data() + (size_t)vram_len * bpt, (size_t)uva_len * bpt);
-                    std::memcpy(cache.v_q8_uva[f] + (size_t)h * cache.kv_uva_cap * bpt,
-                        pc.v_q8[f][h].data() + (size_t)vram_len * bpt, (size_t)uva_len * bpt);
-                    std::memcpy(cache.k_sc_uva[f] + (size_t)h * cache.kv_uva_cap * 8,
-                        pc.k_sc[f][h].data() + (size_t)vram_len * 8, (size_t)uva_len * 8 * sizeof(__half));
-                    std::memcpy(cache.v_sc_uva[f] + (size_t)h * cache.kv_uva_cap * 8,
-                        pc.v_sc[f][h].data() + (size_t)vram_len * 8, (size_t)uva_len * 8 * sizeof(__half));
+                if (paged_shared) {
+                    const auto& tbl = shared_kv_pool.page_tables[bound_slot];
+                    const int pshift = cache.kv_page_shift;
+                    const int lp1 = (plen - 1) >> pshift;
+                    for (int lp = 0; lp <= lp1; ++lp) {
+                        const int tok0 = lp << pshift;
+                        const int tok1 = std::min(plen, (lp + 1) << pshift);
+                        const int cnt = tok1 - tok0;
+                        if (cnt <= 0) continue;
+                        const int pp = (lp >= 0 && lp < (int)tbl.size()) ? tbl[lp] : -1;
+                        if (pp >= 0) {
+                            const int v_off = pp << pshift;
+                            CUDA_CHECK(cudaMemcpyAsync(cache.k_q8[f] + ((size_t)h * cache.kv_vram_cap + v_off) * bpt,
+                                pc.k_q8[f][h].data() + (size_t)tok0 * bpt, (size_t)cnt * bpt, cudaMemcpyHostToDevice, stream));
+                            CUDA_CHECK(cudaMemcpyAsync(cache.v_q8[f] + ((size_t)h * cache.kv_vram_cap + v_off) * bpt,
+                                pc.v_q8[f][h].data() + (size_t)tok0 * bpt, (size_t)cnt * bpt, cudaMemcpyHostToDevice, stream));
+                            CUDA_CHECK(cudaMemcpyAsync(cache.k_sc[f] + ((size_t)h * cache.kv_vram_cap + v_off) * 8,
+                                pc.k_sc[f][h].data() + (size_t)tok0 * 8, (size_t)cnt * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
+                            CUDA_CHECK(cudaMemcpyAsync(cache.v_sc[f] + ((size_t)h * cache.kv_vram_cap + v_off) * 8,
+                                pc.v_sc[f][h].data() + (size_t)tok0 * 8, (size_t)cnt * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
+                        } else {
+                            std::memcpy(cache.k_q8_uva[f] + ((size_t)h * cache.kv_uva_cap + tok0) * bpt,
+                                pc.k_q8[f][h].data() + (size_t)tok0 * bpt, (size_t)cnt * bpt);
+                            std::memcpy(cache.v_q8_uva[f] + ((size_t)h * cache.kv_uva_cap + tok0) * bpt,
+                                pc.v_q8[f][h].data() + (size_t)tok0 * bpt, (size_t)cnt * bpt);
+                            std::memcpy(cache.k_sc_uva[f] + ((size_t)h * cache.kv_uva_cap + tok0) * 8,
+                                pc.k_sc[f][h].data() + (size_t)tok0 * 8, (size_t)cnt * 8 * sizeof(__half));
+                            std::memcpy(cache.v_sc_uva[f] + ((size_t)h * cache.kv_uva_cap + tok0) * 8,
+                                pc.v_sc[f][h].data() + (size_t)tok0 * 8, (size_t)cnt * 8 * sizeof(__half));
+                        }
+                    }
+                } else {
+                    if (vram_len > 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(cache.k_q8[f] + (size_t)h * cache.kv_vram_cap * bpt,
+                            pc.k_q8[f][h].data(), (size_t)vram_len * bpt, cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(cache.v_q8[f] + (size_t)h * cache.kv_vram_cap * bpt,
+                            pc.v_q8[f][h].data(), (size_t)vram_len * bpt, cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(cache.k_sc[f] + (size_t)h * cache.kv_vram_cap * 8,
+                            pc.k_sc[f][h].data(), (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(cache.v_sc[f] + (size_t)h * cache.kv_vram_cap * 8,
+                            pc.v_sc[f][h].data(), (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
+                    }
+                    if (uva_len > 0) {
+                        std::memcpy(cache.k_q8_uva[f] + (size_t)h * cache.kv_uva_cap * bpt,
+                            pc.k_q8[f][h].data() + (size_t)vram_len * bpt, (size_t)uva_len * bpt);
+                        std::memcpy(cache.v_q8_uva[f] + (size_t)h * cache.kv_uva_cap * bpt,
+                            pc.v_q8[f][h].data() + (size_t)vram_len * bpt, (size_t)uva_len * bpt);
+                        std::memcpy(cache.k_sc_uva[f] + (size_t)h * cache.kv_uva_cap * 8,
+                            pc.k_sc[f][h].data() + (size_t)vram_len * 8, (size_t)uva_len * 8 * sizeof(__half));
+                        std::memcpy(cache.v_sc_uva[f] + (size_t)h * cache.kv_uva_cap * 8,
+                            pc.v_sc[f][h].data() + (size_t)vram_len * 8, (size_t)uva_len * 8 * sizeof(__half));
+                    }
                 }
             }
             CUDA_CHECK(cudaMemcpyAsync(cache.qsa_k_raw[f], pc.qsa_k_raw[f].data(), 128 * 128 * 2, cudaMemcpyHostToDevice, stream));
