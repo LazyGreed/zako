@@ -77,6 +77,21 @@ pub async fn handle_anthropic_count_tokens(
     json_response(StatusCode::OK, json!({ "input_tokens": input_tokens }).to_string())
 }
 
+fn scoped_memory_id(ctx: Option<&AuthContext>, raw_id: &str) -> String {
+    match ctx {
+        Some(c) if !c.user_id.is_empty() => {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(c.user_id.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(raw_id.as_bytes());
+            let digest = hasher.finalize();
+            format!("t_{}", hex::encode(&digest[..16]))
+        }
+        _ => raw_id.to_owned(),
+    }
+}
+
 pub async fn handle_memory_api(
     state: Arc<FeState>,
     method: Method,
@@ -84,11 +99,14 @@ pub async fn handle_memory_api(
     orig_headers: HeaderMap,
     body_bytes: Bytes,
 ) -> Response<RespBody> {
-    if let Some(ref auth) = state.auth {
-        if let Err(err) = authenticate_request(auth, &orig_headers, AuthRequirements::default()) {
-            return auth_err_response(err);
+    let auth_ctx = if let Some(ref auth) = state.auth {
+        match authenticate_request(auth, &orig_headers, AuthRequirements::default()) {
+            Ok(ctx) => Some(ctx),
+            Err(err) => return auth_err_response(err),
         }
-    }
+    } else {
+        None
+    };
     let Some(ref reg) = state.memory else {
         return json_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -106,11 +124,12 @@ pub async fn handle_memory_api(
             error_envelope(e.to_string(), "invalid_request_error", Some("id"), "invalid_memory_id"),
         );
     }
+    let storage_id = scoped_memory_id(auth_ctx.as_ref(), &memory_id);
     let reg = Arc::clone(reg);
     match method {
         Method::GET => {
             let res = tokio::task::spawn_blocking(move || {
-                let lock = reg.get_or_open(&memory_id)?;
+                let lock = reg.get_or_open(&storage_id)?;
                 let snap = lock.read().unwrap_or_else(|e| e.into_inner()).snapshot();
                 Ok::<_, zako_mem::MemError>(snap)
             })
@@ -119,7 +138,7 @@ pub async fn handle_memory_api(
                 Ok(Ok(snap)) => json_response(
                     StatusCode::OK,
                     json!({
-                        "id": snap.id,
+                        "id": memory_id,
                         "rev": snap.rev,
                         "budget_bytes": snap.budget_bytes,
                         "records": snap.records,
@@ -187,7 +206,7 @@ pub async fn handle_memory_api(
                 })
                 .unwrap_or_default();
             let res = tokio::task::spawn_blocking(move || {
-                let lock = reg.get_or_open(&memory_id)?;
+                let lock = reg.get_or_open(&storage_id)?;
                 let mut store = lock.write().unwrap_or_else(|e| e.into_inner());
                 let prev_rev = store.rev();
                 let rec = zako_mem::MemoryRecord::new(key, text, trust, zone, pinned, entities, 0);
@@ -233,7 +252,7 @@ pub async fn handle_memory_api(
                 );
             };
             let res = tokio::task::spawn_blocking(move || {
-                let lock = reg.get_or_open(&memory_id)?;
+                let lock = reg.get_or_open(&storage_id)?;
                 let mut store = lock.write().unwrap_or_else(|e| e.into_inner());
                 let prev_rev = store.rev();
                 let deleted = store.delete_record(record_id)?;
@@ -940,7 +959,7 @@ pub async fn handle_inference(
             (Some(reg), Some(val)) => {
                 if let Some(query) = zako_mem::assemble::extract_latest_user_query(val) {
                     let reg = Arc::clone(reg);
-                    let mid = raw_mid.to_owned();
+                    let mid = scoped_memory_id(ctx.as_ref(), raw_mid);
                     let recalled = tokio::task::spawn_blocking(move || {
                         reg.recall(&mid, &query, &zako_mem::RetrievalParams::default())
                     })
@@ -3043,4 +3062,112 @@ mod tests {
             other => panic!("expected keep-alive at event boundary, got {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn memory_api_isolates_tenants_by_user_id() {
+        let dir = std::env::temp_dir().join(format!("zako_mem_tenant_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("access.db");
+        let mem_dir = dir.join("mem");
+        let store = Arc::new(crate::storage::AccessStore::open(&db_path).unwrap());
+
+        let now = super::unix_now_f64();
+        for (uid, uname) in [("u_tenant_a", "alice"), ("u_tenant_b", "bob")] {
+            store
+                .insert_user(&crate::storage::schema::UserRecord {
+                    id: uid.into(),
+                    username: uname.into(),
+                    role: "user".into(),
+                    enabled: true,
+                    created_at: now,
+                    allowed_models: "*".into(),
+                    max_ctx: None,
+                    max_tokens: None,
+                    max_rpm: None,
+                    max_concurrent: None,
+                    total_requests: 0,
+                    total_prompt_tokens: 0,
+                    total_completion_tokens: 0,
+                    last_seen_at: None,
+                    email: None,
+                    password_hash: None,
+                    must_change_password: false,
+                    total_errors: 0,
+                    total_latency_ms: 0.0,
+                    max_latency_ms: 0.0,
+                    totp_secret: None,
+                    totp_enabled: false,
+                    totp_pending_secret: None,
+                    totp_last_step: -1,
+                })
+                .unwrap();
+        }
+        let key_a = "zako_tenant_a_secret_key_0001";
+        let key_b = "zako_tenant_b_secret_key_0002";
+        for (kid, uid, raw) in [("k_a", "u_tenant_a", key_a), ("k_b", "u_tenant_b", key_b)] {
+            store
+                .insert_api_key(&crate::storage::schema::ApiKeyRecord {
+                    id: kid.into(),
+                    user_id: uid.into(),
+                    key_hash: { use sha2::{Digest, Sha256}; hex::encode(Sha256::digest(raw.as_bytes())) },
+                    key_prefix: format!("{}...", &raw[..12]),
+                    name: kid.into(),
+                    enabled: true,
+                    created_at: now,
+                    expires_at: None,
+                    last_used_at: None,
+                    total_requests: 0,
+                    total_prompt_tokens: 0,
+                    total_completion_tokens: 0,
+                    total_errors: 0,
+                    total_latency_ms: 0.0,
+                    max_latency_ms: 0.0,
+                    policy_json: None,
+                })
+                .unwrap();
+        }
+
+        let mut fe = FeState::new(crate::config::FeConfig::default());
+        let secret = fe.session_secret_bytes();
+        fe.auth = Some(Arc::new(crate::auth::Authenticator::new(
+            Arc::clone(&store),
+            secret,
+            None,
+            None,
+        )));
+        fe.store = Some(Arc::clone(&store));
+        fe.memory = Some(Arc::new(zako_mem::MemoryRegistry::open(&mem_dir, 4096)));
+        let state = Arc::new(fe);
+
+        let hdrs = |k: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("authorization", format!("Bearer {k}").parse().unwrap());
+            h
+        };
+
+        // Alice commits a record under memory_id "shared_notes"
+        let post_body = Bytes::from(
+            json!({ "key": "secret", "text": "alice only fact", "trust": "user", "zone": "user_rules" }).to_string(),
+        );
+        let r_post = handle_memory_api(state.clone(), Method::POST, "shared_notes".into(), hdrs(key_a), post_body).await;
+        assert_eq!(r_post.status(), StatusCode::OK);
+
+        // Alice sees her record and public id "shared_notes"
+        let r_get_a = handle_memory_api(state.clone(), Method::GET, "shared_notes".into(), hdrs(key_a), Bytes::new()).await;
+        assert_eq!(r_get_a.status(), StatusCode::OK);
+        let j_a: Value = serde_json::from_slice(&r_get_a.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j_a["id"], "shared_notes");
+        assert_eq!(j_a["records"].as_array().unwrap().len(), 1);
+
+        // Bob calling the same memory_id "shared_notes" gets his own empty isolated store
+        let r_get_b = handle_memory_api(state.clone(), Method::GET, "shared_notes".into(), hdrs(key_b), Bytes::new()).await;
+        assert_eq!(r_get_b.status(), StatusCode::OK);
+        let j_b: Value = serde_json::from_slice(&r_get_b.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j_b["id"], "shared_notes");
+        assert_eq!(j_b["records"].as_array().unwrap().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

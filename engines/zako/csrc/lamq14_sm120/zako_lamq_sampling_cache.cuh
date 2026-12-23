@@ -703,6 +703,15 @@
         }
     }
 
+    bool uva_slice_valid(int f, int tok0, int cnt) const {
+        if (cnt <= 0) return true;
+        if (f < 0 || f >= 10 || tok0 < 0 || cache.kv_uva_cap <= 0 || tok0 > cache.kv_uva_cap - cnt) {
+            return false;
+        }
+        return cache.k_q8_uva[f] != nullptr && cache.v_q8_uva[f] != nullptr &&
+               cache.k_sc_uva[f] != nullptr && cache.v_sc_uva[f] != nullptr;
+    }
+
     void save_prefix_snapshot(const int64_t* toks, int plen, int matched_idx = -1) {
         if (!prefix_cache_enabled || !prefix_cache_fits(plen)) return;
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -846,6 +855,10 @@
                             CUDA_CHECK(cudaMemcpy(dst.v_sc[f][h].data() + (size_t)tok0 * 8,
                                 cache.v_sc[f] + ((size_t)h * cache.kv_vram_cap + v_off) * 8, (size_t)cnt * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
                         } else {
+                            if (!uva_slice_valid(f, tok0, cnt)) {
+                                dst.valid = false;
+                                return;
+                            }
                             std::memcpy(dst.k_q8[f][h].data() + (size_t)tok0 * bpt,
                                 cache.k_q8_uva[f] + ((size_t)h * cache.kv_uva_cap + tok0) * bpt, (size_t)cnt * bpt);
                             std::memcpy(dst.v_q8[f][h].data() + (size_t)tok0 * bpt,
@@ -869,6 +882,10 @@
                     }
                     if (uva_cnt > 0) {
                         int uva_src_off = uva_start - cache.kv_vram_cap;
+                        if (!uva_slice_valid(f, uva_src_off, uva_cnt)) {
+                            dst.valid = false;
+                            return;
+                        }
                         std::memcpy(dst.k_q8[f][h].data() + (size_t)uva_start * bpt,
                             cache.k_q8_uva[f] + ((size_t)h * cache.kv_uva_cap + uva_src_off) * bpt, (size_t)uva_cnt * bpt);
                         std::memcpy(dst.v_q8[f][h].data() + (size_t)uva_start * bpt,
@@ -902,7 +919,7 @@
         dst.valid = true;
     }
 
-    void restore_prefix_snapshot(int idx) {
+    bool restore_prefix_snapshot(int idx) {
         PrefixCache& pc = prefix_cache_pool[idx];
         pc.last_used = ++prefix_cache_lru_clock;
         int plen = pc.prefix_len;
@@ -978,6 +995,12 @@
                             CUDA_CHECK(cudaMemcpyAsync(cache.v_sc[f] + ((size_t)h * cache.kv_vram_cap + v_off) * 8,
                                 pc.v_sc[f][h].data() + (size_t)tok0 * 8, (size_t)cnt * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
                         } else {
+                            if (!uva_slice_valid(f, tok0, cnt)) {
+                                cache.reset(stream);
+                                ple_cpu.reset_ctx();
+                                dflash.reset(stream);
+                                return false;
+                            }
                             std::memcpy(cache.k_q8_uva[f] + ((size_t)h * cache.kv_uva_cap + tok0) * bpt,
                                 pc.k_q8[f][h].data() + (size_t)tok0 * bpt, (size_t)cnt * bpt);
                             std::memcpy(cache.v_q8_uva[f] + ((size_t)h * cache.kv_uva_cap + tok0) * bpt,
@@ -1000,6 +1023,12 @@
                             pc.v_sc[f][h].data(), (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
                     }
                     if (uva_len > 0) {
+                        if (!uva_slice_valid(f, 0, uva_len)) {
+                            cache.reset(stream);
+                            ple_cpu.reset_ctx();
+                            dflash.reset(stream);
+                            return false;
+                        }
                         std::memcpy(cache.k_q8_uva[f] + (size_t)h * cache.kv_uva_cap * bpt,
                             pc.k_q8[f][h].data() + (size_t)vram_len * bpt, (size_t)uva_len * bpt);
                         std::memcpy(cache.v_q8_uva[f] + (size_t)h * cache.kv_uva_cap * bpt,
@@ -1032,6 +1061,7 @@
         }
         cache.seen_tokens = plen;
         prefix_cache_hits++;
+        return true;
     }
 
     struct PrefillState {
@@ -1067,13 +1097,13 @@
         last_cached_tokens = 0;
 
         ps.matched_idx = prefix_cache_enabled ? find_best_prefix_slot(ps.prompt_ids) : -1;
-        if (ps.matched_idx >= 0) {
-            restore_prefix_snapshot(ps.matched_idx);
+        if (ps.matched_idx >= 0 && restore_prefix_snapshot(ps.matched_idx)) {
             ps.start_off = cache.seen_tokens;
             ps.cached_tokens = static_cast<uint32_t>(std::min(ps.start_off, ps.total));
             last_cached_tokens = ps.cached_tokens;
             ps.cache_hit = true;
         } else {
+            ps.matched_idx = -1;
             cache.reset(stream);
             ple_cpu.reset_ctx();
             dflash.reset(stream);

@@ -1327,7 +1327,8 @@ struct DFlash2Assistant {
     __nv_bfloat16** d_v_cache_ptrs = nullptr; // [kNumLayers * kMaxDraftBatch]
 
     // Device buffers for batched materialize_context_batch
-    float*          d_feat_pack    = nullptr; // [kMaxDraftTokens, 5 * kD]
+    int             mat_cap_       = 0;
+    float*          d_feat_pack    = nullptr; // [mat_cap_, 5 * kD]
     int*            d_mat_src_rows = nullptr; // [kMaxDraftTokens]
     int*            d_mat_pos      = nullptr; // [kMaxDraftTokens]
     __nv_bfloat16** d_mat_k_ptrs   = nullptr; // [kNumLayers * kMaxDraftTokens]
@@ -1581,8 +1582,9 @@ struct DFlash2Assistant {
         d_anchors      = gpu_alloc<int32_t>(kMaxDraftBatch);
         d_k_cache_ptrs = gpu_alloc<__nv_bfloat16*>(kNumLayers * kMaxDraftBatch);
         d_v_cache_ptrs = gpu_alloc<__nv_bfloat16*>(kNumLayers * kMaxDraftBatch);
-        d_feat_pack    = gpu_alloc<float>(static_cast<size_t>(kMaxDraftTokens) * 5 * kD);
         int mat_cap    = std::max(chunk_cap, kMaxDraftTokens);
+        mat_cap_       = mat_cap;
+        d_feat_pack    = gpu_alloc<float>(static_cast<size_t>(mat_cap) * 5 * kD);
         d_mat_src_rows = gpu_alloc<int>(mat_cap);
         d_mat_pos      = gpu_alloc<int>(mat_cap);
         d_mat_k_ptrs   = gpu_alloc<__nv_bfloat16*>(kNumLayers * mat_cap);
@@ -1654,6 +1656,22 @@ struct DFlash2Assistant {
 
     void reset_context() { reset_context_slot(0); }
 
+    void advance_slot_frontier(int slot, int pos_start, int count) {
+        if (slot_ctx_frontier[slot] == 0) {
+            slot_ctx_valid_start[slot] = pos_start;
+        }
+        int next_frontier = pos_start + count;
+        slot_ctx_frontier[slot] = next_frontier;
+        int ring_min = std::max(0, next_frontier - kRingCap);
+        if (slot_ctx_valid_start[slot] < ring_min) {
+            slot_ctx_valid_start[slot] = ring_min;
+        }
+        if (slot == 0) {
+            ctx_frontier    = slot_ctx_frontier[0];
+            ctx_valid_start = slot_ctx_valid_start[0];
+        }
+    }
+
     static void linear_bf16(
         cublasHandle_t cublas, cudaStream_t stream,
         const float* X, const __nv_bfloat16* W_bf16, __nv_bfloat16* x_bf16_buf,
@@ -1680,7 +1698,6 @@ struct DFlash2Assistant {
     {
         if (!loaded || count <= 0) return;
         ensure_slot(slot);
-        if (slot_ctx_frontier[slot] == 0) slot_ctx_valid_start[slot] = pos_start;
         auto ctx_lin = [&](const float* X, const DFlash2Nvfp4& w, float* Y, bool reuse_x = false) {
             if (count >= 2 && fp4_lt) {
                 int m_pad = (count + 15) & ~15;
@@ -1710,11 +1727,7 @@ struct DFlash2Assistant {
             launch_dflash2_write_ctx_kv(
                 d_ctx_k, d_ctx_v, slot_k_caches[slot][l], slot_v_caches[slot][l], count, kKVDim, pos_start, kRingCap, stream);
         }
-        slot_ctx_frontier[slot] = pos_start + count;
-        if (slot == 0) {
-            ctx_frontier = slot_ctx_frontier[0];
-            ctx_valid_start = slot_ctx_valid_start[0];
-        }
+        advance_slot_frontier(slot, pos_start, count);
     }
 
     void materialize_context_batch(
@@ -1731,6 +1744,16 @@ struct DFlash2Assistant {
             if (h_counts[s] > 0) total_C += h_counts[s];
         }
         if (total_C <= 0) return;
+        if (total_C > mat_cap_) {
+            std::fprintf(stderr, "[dflash2] materialize_context_batch: total_C=%d exceeds mat_cap=%d; falling back per-slot\n",
+                         total_C, mat_cap_);
+            for (int s = 0; s < S; ++s) {
+                if (h_counts[s] > 0) {
+                    materialize_context_slot(h_slots[s], h_counts[s], h_pos_starts[s], stream, fp4_lt, h_feat_offsets[s]);
+                }
+            }
+            return;
+        }
 
         std::vector<int> h_src_rows(total_C);
         std::vector<int> h_pos(total_C);
@@ -1744,7 +1767,6 @@ struct DFlash2Assistant {
             int cnt = h_counts[s];
             if (cnt <= 0) continue;
             ensure_slot(sid);
-            if (slot_ctx_frontier[sid] == 0) slot_ctx_valid_start[sid] = h_pos_starts[s];
             for (int j = 0; j < cnt; ++j) {
                 int srow = h_feat_offsets[s] + j;
                 if (srow != cursor) contiguous_from_zero = false;
@@ -1752,11 +1774,7 @@ struct DFlash2Assistant {
                 h_pos[cursor]      = h_pos_starts[s] + j;
                 cursor++;
             }
-            slot_ctx_frontier[sid] = h_pos_starts[s] + cnt;
-            if (sid == 0) {
-                ctx_frontier    = slot_ctx_frontier[0];
-                ctx_valid_start = slot_ctx_valid_start[0];
-            }
+            advance_slot_frontier(sid, h_pos_starts[s], cnt);
         }
         // CUDA-graphed bucketed fast path for decode-sized batches (total_C <= 64, m_pad in {16, 32, 48, 64})
         if (total_C <= 64 && fp4_lt && fp4_lt->ready) {
