@@ -739,7 +739,77 @@ struct DFlash2LayerWeights {
 
     DFlash2Nvfp4 q_proj, k_proj, v_proj, o_proj;
     DFlash2Nvfp4 mlp_gate, mlp_up, mlp_down;
+    DFlash2Nvfp4 qkv_fused, kv_fused, mlp_gu_fused;
 };
+
+__global__ void dflash2_split_qkv_kernel(
+    const float* __restrict__ qkv,
+    float* __restrict__ q,
+    float* __restrict__ k,
+    float* __restrict__ v,
+    int M, int q_dim, int kv_dim,
+    float sq, float sk, float sv)
+{
+    const int tot = q_dim + 2 * kv_dim;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total = static_cast<int64_t>(M) * tot;
+    if (idx >= total) return;
+    int m = static_cast<int>(idx / tot);
+    int c = static_cast<int>(idx % tot);
+    float val = qkv[idx];
+    if (c < q_dim) {
+        q[static_cast<int64_t>(m) * q_dim + c] = val * sq;
+    } else if (c < q_dim + kv_dim) {
+        k[static_cast<int64_t>(m) * kv_dim + (c - q_dim)] = val * sk;
+    } else {
+        v[static_cast<int64_t>(m) * kv_dim + (c - q_dim - kv_dim)] = val * sv;
+    }
+}
+
+inline void launch_dflash2_split_qkv(
+    const float* qkv, float* q, float* k, float* v,
+    int M, int q_dim, int kv_dim,
+    float sq, float sk, float sv, cudaStream_t stream)
+{
+    int64_t total = static_cast<int64_t>(M) * (q_dim + 2 * kv_dim);
+    int threads = 256;
+    int blocks = static_cast<int>((total + threads - 1) / threads);
+    dflash2_split_qkv_kernel<<<blocks, threads, 0, stream>>>(
+        qkv, q, k, v, M, q_dim, kv_dim, sq, sk, sv);
+}
+
+__global__ void dflash2_split_kv_kernel(
+    const float* __restrict__ kv,
+    float* __restrict__ k,
+    float* __restrict__ v,
+    int M, int kv_dim,
+    float sk, float sv)
+{
+    const int tot = 2 * kv_dim;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total = static_cast<int64_t>(M) * tot;
+    if (idx >= total) return;
+    int m = static_cast<int>(idx / tot);
+    int c = static_cast<int>(idx % tot);
+    float val = kv[idx];
+    if (c < kv_dim) {
+        k[static_cast<int64_t>(m) * kv_dim + c] = val * sk;
+    } else {
+        v[static_cast<int64_t>(m) * kv_dim + (c - kv_dim)] = val * sv;
+    }
+}
+
+inline void launch_dflash2_split_kv(
+    const float* kv, float* k, float* v,
+    int M, int kv_dim,
+    float sk, float sv, cudaStream_t stream)
+{
+    int64_t total = static_cast<int64_t>(M) * (2 * kv_dim);
+    int threads = 256;
+    int blocks = static_cast<int>((total + threads - 1) / threads);
+    dflash2_split_kv_kernel<<<blocks, threads, 0, stream>>>(
+        kv, k, v, M, kv_dim, sk, sv);
+}
 
 
 // Gather selected feature rows [total_C] from d_target_feats into contiguous [total_C, feat_dim]
@@ -1030,8 +1100,11 @@ struct DFlash2Assistant {
     float*         d_attn_out     = nullptr; // [16, 4096]
     float*         d_sub_out      = nullptr; // [16, 6656]
     float*         d_sub_fin      = nullptr; // [16, 6656]
-    float*         d_mlp_gate     = nullptr; // [16, 19968]
-    float*         d_mlp_up       = nullptr; // [16, 19968]
+    float*         d_mlp_gate     = nullptr; // [kMaxDraftTokens, 19968]
+    float*         d_mlp_up       = nullptr; // [kMaxDraftTokens, 19968]
+    float*         d_qkv          = nullptr; // [kMaxDraftTokens, kQDim + 2*kKVDim]
+    float*         d_ctx_kv       = nullptr; // [mat_cap, 2*kKVDim]
+    float*         d_mlp_gu       = nullptr; // [kMaxDraftTokens, 2*kI]
     float*         d_proj_h       = nullptr; // [15, 256]
     int32_t*       d_top_ids      = nullptr; // [15, 16]
     float*         d_top_vals     = nullptr; // [15, 16]
@@ -1245,8 +1318,48 @@ struct DFlash2Assistant {
         d_mat_count    = gpu_alloc<int>(1);
 
         if (fp4_lt && fp4_lt->ready) {
+            size_t free_vram = 0, total_vram = 0;
+            bool enable_fuse = (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess &&
+                                free_vram > (4ULL << 30) &&
+                                BlackwellFp4Lt::can_swizzle_inplace(kQDim + 2 * kKVDim, kD) &&
+                                BlackwellFp4Lt::can_swizzle_inplace(2 * kKVDim, kD) &&
+                                BlackwellFp4Lt::can_swizzle_inplace(2 * kI, kD));
+            if (const char* ef = std::getenv("ZAKO_GLIMMER_FUSE_PROJ"); ef && ef[0] == '0') {
+                enable_fuse = false;
+            }
+            if (enable_fuse) {
+                d_qkv    = gpu_alloc<float>(static_cast<size_t>(kMaxDraftTokens) * (kQDim + 2 * kKVDim));
+                d_ctx_kv = gpu_alloc<float>(static_cast<size_t>(mat_cap) * (2 * kKVDim));
+                d_mlp_gu = gpu_alloc<float>(static_cast<size_t>(kMaxDraftTokens) * (2 * kI));
+                auto concat_df2 = [&](const std::vector<const DFlash2Nvfp4*>& parts) -> DFlash2Nvfp4 {
+                    DFlash2Nvfp4 out{};
+                    out.K = parts[0]->K;
+                    out.scale2 = 1.0f;
+                    for (const auto* p : parts) out.N += p->N;
+                    size_t w_bytes = static_cast<size_t>(out.N) * (out.K >> 1);
+                    size_t s_bytes = static_cast<size_t>(out.N) * (out.K >> 4);
+                    out.w_packed = gpu_alloc<uint8_t>(w_bytes);
+                    out.w_scale  = gpu_alloc<uint8_t>(s_bytes);
+                    size_t w_off = 0, s_off = 0;
+                    for (const auto* p : parts) {
+                        size_t pw = static_cast<size_t>(p->N) * (p->K >> 1);
+                        size_t ps = static_cast<size_t>(p->N) * (p->K >> 4);
+                        DFLASH2_CUDA_CHECK(cudaMemcpyAsync(out.w_packed + w_off, p->w_packed, pw, cudaMemcpyDeviceToDevice, stream));
+                        DFLASH2_CUDA_CHECK(cudaMemcpyAsync(out.w_scale  + s_off, p->w_scale,  ps, cudaMemcpyDeviceToDevice, stream));
+                        w_off += pw;
+                        s_off += ps;
+                    }
+                    return out;
+                };
+                for (int l = 0; l < kNumLayers; ++l) {
+                    auto& lw = layers[l];
+                    lw.qkv_fused    = concat_df2({&lw.q_proj, &lw.k_proj, &lw.v_proj});
+                    lw.kv_fused     = concat_df2({&lw.k_proj, &lw.v_proj});
+                    lw.mlp_gu_fused = concat_df2({&lw.mlp_gate, &lw.mlp_up});
+                }
+            }
             auto swiz = [&](DFlash2Nvfp4& w) {
-                if (BlackwellFp4Lt::can_swizzle_inplace(w.N, w.K)) {
+                if (w.w_packed && BlackwellFp4Lt::can_swizzle_inplace(w.N, w.K)) {
                     fp4_lt->swizzle_inplace(w.w_scale, w.N, w.K, stream);
                     w.swizzled = true;
                 }
@@ -1255,6 +1368,7 @@ struct DFlash2Assistant {
             for (int l = 0; l < kNumLayers; ++l) {
                 swiz(layers[l].q_proj); swiz(layers[l].k_proj); swiz(layers[l].v_proj); swiz(layers[l].o_proj);
                 swiz(layers[l].mlp_gate); swiz(layers[l].mlp_up); swiz(layers[l].mlp_down);
+                swiz(layers[l].qkv_fused); swiz(layers[l].kv_fused); swiz(layers[l].mlp_gu_fused);
             }
             cudaStreamSynchronize(stream);
         }
@@ -1312,8 +1426,13 @@ struct DFlash2Assistant {
         // 3. Per-layer K/V context projections + RoPE on K
         for (int l = 0; l < kNumLayers; ++l) {
             const auto& lw = layers[l];
-            ctx_lin(d_ctx, lw.k_proj, d_ctx_k, false);
-            ctx_lin(d_ctx, lw.v_proj, d_ctx_v, true);
+            if (count >= 2 && lw.kv_fused.w_packed != nullptr && d_ctx_kv != nullptr) {
+                ctx_lin(d_ctx, lw.kv_fused, d_ctx_kv, false);
+                launch_dflash2_split_kv(d_ctx_kv, d_ctx_k, d_ctx_v, count, kKVDim, lw.k_proj.scale2, lw.v_proj.scale2, stream);
+            } else {
+                ctx_lin(d_ctx, lw.k_proj, d_ctx_k, false);
+                ctx_lin(d_ctx, lw.v_proj, d_ctx_v, true);
+            }
             launch_dflash2_head_rmsnorm_rope(
                 d_ctx_k, lw.k_norm, count, kKVHeads, kHeadDim, pos_start, 500000.0f, 1e-5f, stream);
             launch_dflash2_write_ctx_kv(
@@ -1406,8 +1525,13 @@ struct DFlash2Assistant {
                 launch_dflash2_rmsnorm(d_ctx, hidden_norm, d_ctx, m_pad, kD, 1e-5f, stream);
                 for (int l = 0; l < kNumLayers; ++l) {
                     const auto& lw = layers[l];
-                    ctx_lin_pad(d_ctx, lw.k_proj, d_ctx_k, false);
-                    ctx_lin_pad(d_ctx, lw.v_proj, d_ctx_v, true);
+                    if (lw.kv_fused.w_packed != nullptr && d_ctx_kv != nullptr) {
+                        ctx_lin_pad(d_ctx, lw.kv_fused, d_ctx_kv, false);
+                        launch_dflash2_split_kv(d_ctx_kv, d_ctx_k, d_ctx_v, m_pad, kKVDim, lw.k_proj.scale2, lw.v_proj.scale2, stream);
+                    } else {
+                        ctx_lin_pad(d_ctx, lw.k_proj, d_ctx_k, false);
+                        ctx_lin_pad(d_ctx, lw.v_proj, d_ctx_v, true);
+                    }
                     launch_dflash2_head_rmsnorm_rope_per_tok_guarded(
                         d_ctx_k, lw.k_norm, d_mat_pos, d_mat_count, m_pad, kKVHeads, kHeadDim, 500000.0f, 1e-5f, stream);
                     launch_dflash2_write_ctx_kv_batch_guarded(
@@ -1485,8 +1609,13 @@ struct DFlash2Assistant {
         launch_dflash2_rmsnorm(d_ctx, hidden_norm, d_ctx, total_C, kD, 1e-5f, stream);
         for (int l = 0; l < kNumLayers; ++l) {
             const auto& lw = layers[l];
-            ctx_lin(d_ctx, lw.k_proj, d_ctx_k, false);
-            ctx_lin(d_ctx, lw.v_proj, d_ctx_v, true);
+            if (total_C >= 2 && lw.kv_fused.w_packed != nullptr && d_ctx_kv != nullptr) {
+                ctx_lin(d_ctx, lw.kv_fused, d_ctx_kv, false);
+                launch_dflash2_split_kv(d_ctx_kv, d_ctx_k, d_ctx_v, total_C, kKVDim, lw.k_proj.scale2, lw.v_proj.scale2, stream);
+            } else {
+                ctx_lin(d_ctx, lw.k_proj, d_ctx_k, false);
+                ctx_lin(d_ctx, lw.v_proj, d_ctx_v, true);
+            }
             launch_dflash2_head_rmsnorm_rope_per_tok(
                 d_ctx_k, lw.k_norm, d_mat_pos, total_C, kKVHeads, kHeadDim, 500000.0f, 1e-5f, stream);
             launch_dflash2_write_ctx_kv_batch(
@@ -1576,9 +1705,16 @@ struct DFlash2Assistant {
                 launch_dflash2_grouped_dynamic_conv(
                     d_h_ln, d_conv_k, lw.attn_conv_base, d_h_prep, total_B, kD, kConvGroupSize, 0, stream);
 
-                draft_lin(d_h_prep, lw.q_proj, d_q, total_B, false);
-                draft_lin(d_h_prep, lw.k_proj, d_k, total_B, true);
-                draft_lin(d_h_prep, lw.v_proj, d_v, total_B, true);
+                if (total_B >= 2 && lw.qkv_fused.w_packed != nullptr && d_qkv != nullptr) {
+                    draft_lin(d_h_prep, lw.qkv_fused, d_qkv, total_B, false);
+                    launch_dflash2_split_qkv(
+                        d_qkv, d_q, d_k, d_v, total_B, kQDim, kKVDim,
+                        lw.q_proj.scale2, lw.k_proj.scale2, lw.v_proj.scale2, stream);
+                } else {
+                    draft_lin(d_h_prep, lw.q_proj, d_q, total_B, false);
+                    draft_lin(d_h_prep, lw.k_proj, d_k, total_B, true);
+                    draft_lin(d_h_prep, lw.v_proj, d_v, total_B, true);
+                }
 
                 launch_dflash2_head_rmsnorm_rope_batch(d_q, lw.q_norm, d_pos_Fs, total_B, kBlockSize, kQHeads,  kHeadDim, 500000.0f, 1e-5f, stream);
                 launch_dflash2_head_rmsnorm_rope_batch(d_k, lw.k_norm, d_pos_Fs, total_B, kBlockSize, kKVHeads, kHeadDim, 500000.0f, 1e-5f, stream);
@@ -1598,9 +1734,14 @@ struct DFlash2Assistant {
                 launch_dflash2_grouped_dynamic_conv(
                     d_h_ln, d_conv_k, lw.mlp_conv_base, d_h_prep, total_B, kD, kConvGroupSize, 0, stream);
 
-                draft_lin(d_h_prep, lw.mlp_gate, d_mlp_gate, total_B, false);
-                draft_lin(d_h_prep, lw.mlp_up, d_mlp_up, total_B, true);
-                launch_glimmer_swiglu(d_mlp_gate, d_mlp_up, d_mlp_gate, static_cast<int64_t>(total_B) * kI, stream);
+                if (total_B >= 2 && lw.mlp_gu_fused.w_packed != nullptr && d_mlp_gu != nullptr) {
+                    draft_lin(d_h_prep, lw.mlp_gu_fused, d_mlp_gu, total_B, false);
+                    launch_glimmer_swiglu_fused(d_mlp_gu, d_mlp_gate, total_B, kI, lw.mlp_gate.scale2, lw.mlp_up.scale2, stream);
+                } else {
+                    draft_lin(d_h_prep, lw.mlp_gate, d_mlp_gate, total_B, false);
+                    draft_lin(d_h_prep, lw.mlp_up, d_mlp_up, total_B, true);
+                    launch_glimmer_swiglu(d_mlp_gate, d_mlp_up, d_mlp_gate, static_cast<int64_t>(total_B) * kI, stream);
+                }
                 draft_lin(d_mlp_gate, lw.mlp_down, d_sub_out, total_B);
                 launch_dflash2_grouped_dynamic_conv(
                     d_sub_out, d_conv_k, lw.mlp_conv_base, d_sub_fin, total_B, kD, kConvGroupSize, 1, stream);

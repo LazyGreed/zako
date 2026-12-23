@@ -149,10 +149,53 @@ inline bool Gemma4Engine::gemm_nvfp4_lt_blackwell(const ActT* X, const DeviceLin
         cublasLtMatmulPreferenceCreate(&pref);
         size_t ws = kLtWsBytes;
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
-        cublasLtMatmulHeuristicResult_t heur{};
+        constexpr int kMaxHeur = 12;
+        cublasLtMatmulHeuristicResult_t heurs[kMaxHeur]{};
         int ret = 0;
-        if (cublasLtMatmulAlgoGetHeuristic(cublas_lt, lt_nvfp4_op_desc, aDesc, bDesc, cDesc, cDesc, pref, 1, &heur, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
-            algo = heur.algo;
+        if (cublasLtMatmulAlgoGetHeuristic(cublas_lt, lt_nvfp4_op_desc, aDesc, bDesc, cDesc, cDesc, pref, kMaxHeur, heurs, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
+            int best_idx = 0;
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (ret > 1 && B_mult16 <= 128 &&
+                cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                cap_st == cudaStreamCaptureStatusNone) {
+                float alpha_t = w.inv_global_scale, beta_t = 0.0f;
+                cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+                if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
+                    float best_ms = 1e30f;
+                    for (int hi = 0; hi < ret; ++hi) {
+                        if (cublasLtMatmul(cublas_lt, lt_nvfp4_op_desc, &alpha_t,
+                                w.weight_packed, aDesc, d_x_fp4, bDesc, &beta_t,
+                                Y, cDesc, Y, cDesc,
+                                &heurs[hi].algo, d_lt_ws, kLtWsBytes, stream) != CUBLAS_STATUS_SUCCESS) {
+                            continue;
+                        }
+                        cudaEventRecord(ev0, stream);
+                        bool ok_run = true;
+                        for (int r = 0; r < 3; ++r) {
+                            if (cublasLtMatmul(cublas_lt, lt_nvfp4_op_desc, &alpha_t,
+                                    w.weight_packed, aDesc, d_x_fp4, bDesc, &beta_t,
+                                    Y, cDesc, Y, cDesc,
+                                    &heurs[hi].algo, d_lt_ws, kLtWsBytes, stream) != CUBLAS_STATUS_SUCCESS) {
+                                ok_run = false;
+                                break;
+                            }
+                        }
+                        cudaEventRecord(ev1, stream);
+                        if (!ok_run) continue;
+                        if (cudaEventSynchronize(ev1) == cudaSuccess) {
+                            float ms = 0.0f;
+                            cudaEventElapsedTime(&ms, ev0, ev1);
+                            if (ms < best_ms) {
+                                best_ms = ms;
+                                best_idx = hi;
+                            }
+                        }
+                    }
+                    cudaEventDestroy(ev0);
+                    cudaEventDestroy(ev1);
+                }
+            }
+            algo = heurs[best_idx].algo;
             lt_nvfp4_algo_cache.emplace(key, algo);
             have_algo = true;
         }

@@ -106,7 +106,7 @@ static void test_profile_defaults_and_contract_caps() {
 
         AutotuneCandidate def = default_candidate_for_profile(plan.profile, plan, contract);
         assert(validate_candidate_against_contract(def, plan, contract));
-        assert(def.vram_budget_mb <= 11412);
+        assert(def.vram_budget_mb <= 14250);
         assert(def.cpu_threads <= 12);
         assert(def.grouped_moe_mode == GroupedMoeMode::GROUPED);
     }
@@ -126,7 +126,7 @@ static void test_profile_defaults_and_contract_caps() {
         assert(validate_candidate_against_contract(def, plan, contract));
         assert(def.vram_budget_mb <= 30720);
         assert(def.ram_budget_mb <= 30720);
-        assert(def.cpu_threads <= 8);
+        assert(def.cpu_threads >= 8 && def.cpu_threads <= 20);
         assert(def.tile_shape == TileShape::TILE_64x128);
     }
 

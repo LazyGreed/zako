@@ -2692,8 +2692,13 @@ public:
             }
 
             if (all_spec_eligible && all_primed) {
-                // Adaptive lossless verify window: K_eff=16 for S<=4 (B<=64), K_eff=8 for S=5..8 (B<=64)
-                const int B = (S >= 5) ? 8 : DFlash2Assistant::kBlockSize;
+                // Adaptive lossless verify window maximizing K_eff while keeping total_B = S*B <= 64:
+                // S=1..4: K_eff=16 (16..64), S=5: 12 (60), S=6: 10 (60), S=7: 9 (63), S=8: 8 (64)
+                int B = std::min(DFlash2Assistant::kBlockSize, std::max(2, 64 / S));
+                if (const char* ke = std::getenv("ZAKO_GLIMMER_DFLASH_KEFF"); ke && ke[0]) {
+                    int v = std::atoi(ke);
+                    if (v >= 2 && v <= DFlash2Assistant::kBlockSize) B = v;
+                }
                 const int total_B = S * B;
                 int h_slots[DFlash2Assistant::kMaxDraftBatch];
                 int32_t h_anchors[DFlash2Assistant::kMaxDraftBatch];

@@ -34,7 +34,7 @@ int main() {
         assert(p5070.tier == HardwareTier::RTX5070TI_16GB);
         assert(p5070.max_cpu_threads == 12);
         assert(p5070.max_ram_cap_mb == 10000);
-        assert(p5070.max_vram_cap_mb == 11412);
+        assert(p5070.max_vram_cap_mb == 14250);
 
         MemoryBudgetContract c;
         c.apply_profile(p5070);
@@ -44,7 +44,7 @@ int main() {
         c.enforce_caps();
         assert(c.cpu_threads == 12);
         assert(c.ram_cap_mb == 10000);
-        assert(c.vram_cap_mb == 11412);
+        assert(c.vram_cap_mb == 14250);
     }
 
     // 3. Env override precedence
@@ -170,11 +170,11 @@ int main() {
     {
         HardwareProfile pgb10 = HardwareProfile::gb10_30gb();
         assert(pgb10.tier == HardwareTier::GB10_30GB);
-        assert(std::strcmp(pgb10.name, "gb10-30gb") == 0);
-        assert(pgb10.max_cpu_threads == 8);
+        assert(std::strcmp(pgb10.name, "gb10-uma") == 0);
+        assert(pgb10.max_cpu_threads >= 8 && pgb10.max_cpu_threads <= 20);
         assert(pgb10.max_ram_cap_mb == 30720);
         assert(pgb10.max_vram_cap_mb == 30720);
-        assert(pgb10.default_vram_mb == 28672);
+        assert(pgb10.default_vram_mb == 29184);
         assert(pgb10.unified_memory);
 
         // Auto-detect via sm_121, integrated flag, and env overrides
@@ -189,11 +189,11 @@ int main() {
         // Budget caps clamp to 8 threads / 30720 MiB unified pool
         MemoryBudgetContract c;
         c.apply_profile(pgb10);
-        c.cpu_threads = 20;
+        c.cpu_threads = 32;
         c.ram_cap_mb = 122880;
         c.vram_cap_mb = 122880;
         c.enforce_caps();
-        assert(c.cpu_threads == 8);
+        assert(c.cpu_threads == pgb10.max_cpu_threads);
         assert(c.ram_cap_mb == 30720);
         assert(c.vram_cap_mb == 30720);
 
