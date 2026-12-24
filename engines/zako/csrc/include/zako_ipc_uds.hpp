@@ -34,6 +34,7 @@ constexpr uint32_t FLAG_HAS_VIS_SHM = 1u << 1;
 constexpr uint32_t FLAG_HAS_GRAMMAR = 1u << 2;
 constexpr uint32_t FLAG_IN_THINK    = 1u << 3;
 constexpr uint32_t FLAG_LOGPROBS    = 1u << 4;
+constexpr uint32_t FLAG_DISABLE_LORA = 1u << 5;
 constexpr uint8_t  MAX_TOP_LOGPROBS = 20u;
 
 // Opcodes (u16)

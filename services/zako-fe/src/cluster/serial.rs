@@ -1311,6 +1311,14 @@ impl NodeLease {
             );
         }
     }
+
+    pub(crate) fn observe_ttft_ms(&self, ttft_ms: f64) {
+        if let Some(ref model_key) = self.session_model {
+            self.cluster.record_node_ttft(&self.node_name, model_key, ttft_ms);
+        } else if let Some(ref m) = self.serial_model {
+            self.cluster.record_node_ttft(&self.node_name, m, ttft_ms);
+        }
+    }
 }
 
 impl Drop for NodeLease {

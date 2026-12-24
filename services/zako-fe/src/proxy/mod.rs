@@ -1281,7 +1281,9 @@ pub async fn handle_inference(
                         .with_request_log(req_guard.take());
                         return out_builder.body(body.boxed()).expect("valid sse response");
                     }
-                    state.metrics.observe_upstream_ttft(upstream_started.elapsed());
+                    let ttft = upstream_started.elapsed();
+                    state.metrics.observe_upstream_ttft(ttft);
+                    lease.observe_ttft_ms(ttft.as_secs_f64() * 1000.0);
                     let body_bytes = match collect_with_timeout(upstream_resp.into_body(), upstream_timeout).await {
                         Ok(b) => b,
                         Err(err) => {
@@ -1374,7 +1376,9 @@ pub async fn handle_inference(
                     return b.body(body.boxed()).expect("valid translated sse response");
                 }
 
-                state.metrics.observe_upstream_ttft(upstream_started.elapsed());
+                let ttft = upstream_started.elapsed();
+                state.metrics.observe_upstream_ttft(ttft);
+                lease.observe_ttft_ms(ttft.as_secs_f64() * 1000.0);
                 let raw = match collect_with_timeout(upstream_resp.into_body(), upstream_timeout).await {
                     Ok(b) => b,
                     Err(err) => {

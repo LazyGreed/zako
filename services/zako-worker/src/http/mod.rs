@@ -191,14 +191,20 @@ fn format_response_format_hint(rf: Option<&serde_json::Value>) -> Option<String>
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if kind != "json_schema" {
-        return None;
+    match kind.as_str() {
+        "json_object" => Some(
+            "Respond with ONLY a single valid JSON object. Do not include markdown fences or extra commentary."
+                .to_string(),
+        ),
+        "json_schema" => {
+            let schema = obj.get("json_schema")?.get("schema")?;
+            let schema_json = serde_json::to_string(schema).ok()?;
+            Some(format!(
+                "Respond with ONLY a single valid JSON object conforming strictly to this JSON Schema. Match every property name, required field, enum value, and JSON type exactly (for example, `number` and `integer` values must be unquoted JSON numbers, not strings; `boolean` must be true/false). Do not include markdown fences or extra commentary.\nSchema: {schema_json}"
+            ))
+        }
+        _ => None,
     }
-    let schema = obj.get("json_schema")?.get("schema")?;
-    let schema_json = serde_json::to_string(schema).ok()?;
-    Some(format!(
-        "Respond with ONLY a single valid JSON object conforming strictly to this JSON Schema. Match every property name, required field, enum value, and JSON type exactly (for example, `number` and `integer` values must be unquoted JSON numbers, not strings; `boolean` must be true/false). Do not include markdown fences or extra commentary.\nSchema: {schema_json}"
-    ))
 }
 
 fn unix_now() -> u64 {
@@ -1274,7 +1280,8 @@ pub fn resolve_think_budget_for_model(
             Some("low") => 2048,
             Some("medium") => 8192,
             Some("high") => 16384,
-            Some("xhigh") | None => 0, // unlimited before headroom clamp; default xhigh
+            Some("xhigh") => 0, // unlimited before headroom clamp
+            None => 384,        // bounded default CoT so 15-31 tok/s stays under 30s client timeouts
             Some("off") => 0,
             Some(_) => 16384,
         },
@@ -2198,6 +2205,9 @@ async fn handle_chat_completions(
     };
     if want_logprobs {
         extra_flags |= zako_ipc::FLAG_LOGPROBS;
+    }
+    if eff_reasoning_effort == Some("off") {
+        extra_flags |= zako_ipc::FLAG_DISABLE_LORA;
     }
     let mut shm_guards: Vec<Box<dyn std::any::Any + Send + Sync>> = Vec::new();
     if let Some(v) = mm.vis_handle.take() {
@@ -3919,7 +3929,10 @@ mod tests {
     #[test]
     fn format_response_format_hint_includes_json_schema_types() {
         assert!(format_response_format_hint(None).is_none());
-        assert!(format_response_format_hint(Some(&serde_json::json!({"type": "json_object"}))).is_none());
+        let obj_hint = format_response_format_hint(Some(&serde_json::json!({"type": "json_object"})))
+            .expect("json_object should emit fence-free JSON hint");
+        assert!(obj_hint.contains("valid JSON object"));
+        assert!(obj_hint.contains("Do not include markdown fences"));
         let rf = serde_json::json!({
             "type": "json_schema",
             "json_schema": {

@@ -155,14 +155,14 @@ inline bool Gemma4Engine::gemm_nvfp4_lt_blackwell(const ActT* X, const DeviceLin
         if (cublasLtMatmulAlgoGetHeuristic(cublas_lt, lt_nvfp4_op_desc, aDesc, bDesc, cDesc, cDesc, pref, kMaxHeur, heurs, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
             int best_idx = 0;
             cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-            if (ret > 1 && B_mult16 <= 128 &&
+            if (ret > 1 && B_mult16 > 32 && B_mult16 <= 128 &&
                 cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
                 cap_st == cudaStreamCaptureStatusNone) {
                 float alpha_t = w.inv_global_scale, beta_t = 0.0f;
                 cudaEvent_t ev0 = nullptr, ev1 = nullptr;
                 if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
                     float best_ms = 1e30f;
-                    for (int hi = 0; hi < ret; ++hi) {
+                    for (int hi = 0; hi < std::min(ret, 4); ++hi) {
                         if (cublasLtMatmul(cublas_lt, lt_nvfp4_op_desc, &alpha_t,
                                 w.weight_packed, aDesc, d_x_fp4, bDesc, &beta_t,
                                 Y, cDesc, Y, cDesc,

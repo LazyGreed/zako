@@ -315,6 +315,8 @@ impl ClusterNode {
         let in_flight = self.model_in_flight(model, gw_model_in_flight, total_leases) as f64;
         let w = self.weight.max(0.01);
         let slot_util = in_flight / (max_slots * w);
+        // Convex queue pressure: linear at low C (C=1-2), ramps steeply above 50% util (C=4-8).
+        let load_cost = slot_util + 0.50 * (slot_util - 0.5).max(0.0).powi(2);
         let kv = self.kv_pressure();
         // Shed traffic gently as KV/VRAM climbs; add steeper penalty above 85% pressure.
         let kv_penalty = 0.25 * kv + if kv >= 0.85 { 0.50 } else { 0.0 };
@@ -324,7 +326,7 @@ impl ClusterNode {
         } else {
             0.0
         };
-        slot_util + kv_penalty + cold_penalty
+        load_cost + kv_penalty + cold_penalty
     }
 
     pub fn status_str(&self) -> &'static str {
@@ -571,6 +573,7 @@ struct ClusterInner {
     warm_reconcile: HashMap<(String, String), WarmReconcileRecord>,
     warm_suppressed: HashSet<(String, String)>,
     prefix_blocks: BTreeMap<String, NodePrefixBlocks>,
+    ewma_ttft_ms: HashMap<(String, String), f64>,
 }
 
 impl ClusterInner {
@@ -616,6 +619,7 @@ impl ClusterState {
                 warm_reconcile: HashMap::new(),
                 warm_suppressed: HashSet::new(),
                 prefix_blocks: BTreeMap::new(),
+                ewma_ttft_ms: HashMap::new(),
             })),
             rr_cursor: Arc::new(AtomicUsize::new(0)),
             serial_models: Arc::new(serial::parse_models(
@@ -632,6 +636,24 @@ impl ClusterState {
         if let Ok(mut inner) = self.update() {
             inner.sessions.config = config;
         }
+    }
+
+    /// Update per-(node, model) EWMA TTFT (ms) for Handoff-inspired latency-cost routing.
+    pub fn record_node_ttft(&self, node_name: &str, model: &str, ttft_ms: f64) {
+        if !ttft_ms.is_finite() || ttft_ms <= 0.0 {
+            return;
+        }
+        let Ok(mut inner) = self.inner.write() else {
+            return;
+        };
+        let model_key = inner
+            .nodes
+            .get(node_name)
+            .and_then(|n| n.normalized_model_key(model))
+            .unwrap_or_else(|| model.to_string());
+        let key = (node_name.to_string(), model_key);
+        let entry = inner.ewma_ttft_ms.entry(key).or_insert(ttft_ms);
+        *entry = 0.25 * ttft_ms + 0.75 * *entry;
     }
 
     pub fn record_prefix_cache_usage(
@@ -1513,10 +1535,32 @@ impl ClusterState {
                     Some(h) => (h as usize) % candidates.len(),
                     None => self.rr_cursor.fetch_add(1, Ordering::Relaxed) % candidates.len(),
                 };
+                let lookup_ttft = |n: &ClusterNode| -> Option<f64> {
+                    if model_str.is_empty() {
+                        return None;
+                    }
+                    let mk = n
+                        .normalized_model_key(model_str)
+                        .unwrap_or_else(|| model_str.to_string());
+                    inner.ewma_ttft_ms.get(&(n.name.clone(), mk)).copied()
+                };
+                let min_ttft = candidates
+                    .iter()
+                    .filter_map(|n| lookup_ttft(n))
+                    .filter(|t| *t > 1.0)
+                    .fold(f64::INFINITY, f64::min);
                 let mut best: Option<(&ClusterNode, f64, usize)> = None;
                 for offset in 0..candidates.len() {
                     let cand = candidates[(start + offset) % candidates.len()];
-                    let score = util_score(cand);
+                    let mut score = util_score(cand);
+                    if min_ttft.is_finite() {
+                        if let Some(t) = lookup_ttft(cand) {
+                            score += 0.35 * ((t / min_ttft) - 1.0).clamp(0.0, 1.0);
+                        }
+                    }
+                    if affinity_hash.is_some() && offset == 0 && util_score(cand) < 0.75 && cand.kv_pressure() < 0.85 {
+                        score -= 0.25;
+                    }
                     let free = free_slots(cand);
                     match best {
                         None => best = Some((cand, score, free)),

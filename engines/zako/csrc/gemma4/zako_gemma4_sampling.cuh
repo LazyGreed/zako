@@ -827,15 +827,18 @@ inline void sample_batch_slots(
         }
     }
 
-    std::vector<int32_t> h_am(static_cast<size_t>(B), 0);
     const size_t tk_stride = static_cast<size_t>(kTopKMax);
-    if (any_gpu_topk) {
-        const size_t tk_total = static_cast<size_t>(B) * tk_stride;
-        if (eng.h_topk_vals.size() < tk_total) {
-            eng.h_topk_vals.resize(tk_total);
-            eng.h_topk_idxs.resize(tk_total);
-        }
+    if (B > eng.h_sample_pin_cap) {
+        if (eng.h_am_pinned) cudaFreeHost(eng.h_am_pinned);
+        if (eng.h_topk_vals_pinned) cudaFreeHost(eng.h_topk_vals_pinned);
+        if (eng.h_topk_idxs_pinned) cudaFreeHost(eng.h_topk_idxs_pinned);
+        const int new_cap = std::max(B, 32);
+        CUDA_CHECK(cudaHostAlloc(&eng.h_am_pinned, static_cast<size_t>(new_cap) * sizeof(int32_t), cudaHostAllocDefault));
+        CUDA_CHECK(cudaHostAlloc(&eng.h_topk_vals_pinned, static_cast<size_t>(new_cap) * tk_stride * sizeof(float), cudaHostAllocDefault));
+        CUDA_CHECK(cudaHostAlloc(&eng.h_topk_idxs_pinned, static_cast<size_t>(new_cap) * tk_stride * sizeof(int32_t), cudaHostAllocDefault));
+        eng.h_sample_pin_cap = new_cap;
     }
+    int32_t* h_am = eng.h_am_pinned;
 
     // Phase A: enqueue all GPU work for non-grammar slots without syncing
     for (int b = 0; b < B; ++b) {
@@ -886,16 +889,16 @@ inline void sample_batch_slots(
 
     if (any_greedy) {
         CUDA_CHECK(cudaMemcpyAsync(
-            h_am.data(), d_am_out, static_cast<size_t>(B) * sizeof(int32_t),
+            h_am, d_am_out, static_cast<size_t>(B) * sizeof(int32_t),
             cudaMemcpyDeviceToHost, eng.stream));
     }
     if (any_gpu_topk) {
         const size_t tk_total = static_cast<size_t>(B) * tk_stride;
         CUDA_CHECK(cudaMemcpyAsync(
-            eng.h_topk_vals.data(), d_tk_out_v, tk_total * sizeof(float),
+            eng.h_topk_vals_pinned, d_tk_out_v, tk_total * sizeof(float),
             cudaMemcpyDeviceToHost, eng.stream));
         CUDA_CHECK(cudaMemcpyAsync(
-            eng.h_topk_idxs.data(), d_tk_out_i, tk_total * sizeof(int32_t),
+            eng.h_topk_idxs_pinned, d_tk_out_i, tk_total * sizeof(int32_t),
             cudaMemcpyDeviceToHost, eng.stream));
     }
 

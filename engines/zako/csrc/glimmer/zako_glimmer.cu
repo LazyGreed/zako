@@ -2874,9 +2874,14 @@ public:
             }
 
             if (all_spec_eligible && all_primed) {
-                // Adaptive lossless verify window maximizing K_eff while keeping total_B = S*B <= 64:
-                // S=1..4: K_eff=16 (16..64), S=5: 12 (60), S=6: 10 (60), S=7: 9 (63), S=8: 8 (64)
-                int B = std::min(DFlash2Assistant::kBlockSize, std::max(2, 64 / S));
+                // FuseSpec-inspired adaptive verify window: cap K_eff by batch budget (S*B <= 64)
+                // AND verified acceptance EMA across CUDA-Graph-safe tiers {4, 8, 12, 16}.
+                static float spec_acc_ema = 3.0f;
+                int max_B = std::min(DFlash2Assistant::kBlockSize, std::max(4, 64 / S));
+                int tier_B = (spec_acc_ema < 1.5f) ? 4
+                           : (spec_acc_ema < 3.5f) ? 8
+                           : (spec_acc_ema < 6.5f) ? 12 : 16;
+                int B = std::min(max_B, tier_B);
                 if (const char* ke = std::getenv("ZAKO_GLIMMER_DFLASH_KEFF"); ke && ke[0]) {
                     int v = std::atoi(ke);
                     if (v >= 2 && v <= DFlash2Assistant::kBlockSize) B = v;
@@ -3127,7 +3132,11 @@ public:
                 if (mat_n > 0) {
                     assistant.materialize_context_batch(mat_n, mat_slots, mat_counts, mat_pos, mat_offs, stream, &fp4_lt);
                 }
-                spec_cutoff.observe_spec(S, static_cast<float>(sum_accepted_draft) / static_cast<float>(S));
+                {
+                    const float mean_acc = static_cast<float>(sum_accepted_draft) / static_cast<float>(S);
+                    spec_acc_ema = 0.25f * mean_acc + 0.75f * spec_acc_ema;
+                    spec_cutoff.observe_spec(S, mean_acc);
+                }
                 active = std::move(next_active);
             } else {
                 int B = static_cast<int>(active.size());

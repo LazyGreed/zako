@@ -24,6 +24,7 @@ pub const GRAMMAR_MODE_TOOL_CALL_GEMMA4: u8 = 3;
 pub const GRAMMAR_MODE_TOOL_CALL_QWEN: u8 = 4;
 pub const FLAG_IN_THINK: u32 = 1 << 3;
 pub const FLAG_LOGPROBS: u32 = 1 << 4;
+pub const FLAG_DISABLE_LORA: u32 = 1 << 5;
 pub const MAX_TOP_LOGPROBS: u8 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

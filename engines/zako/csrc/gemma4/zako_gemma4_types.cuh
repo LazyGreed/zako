@@ -542,6 +542,10 @@ public:
     int32_t*       d_topk_out_idxs    = nullptr; // [logits_batch_cap * kTopKMax]
     std::vector<float>   h_topk_vals;
     std::vector<int32_t> h_topk_idxs;
+    int32_t* h_am_pinned = nullptr;
+    float*   h_topk_vals_pinned = nullptr;
+    int32_t* h_topk_idxs_pinned = nullptr;
+    int      h_sample_pin_cap = 0;
     int32_t*       d_pen_ids          = nullptr; // [pen_cap]
     int32_t*       d_pen_cnts         = nullptr; // [pen_cap]
     int32_t*       d_draft_ids        = nullptr; // [logits_batch_cap]
@@ -561,7 +565,7 @@ public:
     uint8_t*       d_lm_head_q4    = nullptr;
     __half*        d_lm_head_scale = nullptr;
     // cuBLAS BF16 TensorCore Tiled FlashAttention scratch (~52 MB)
-    static constexpr int kFaQBlk = 256;
+    static constexpr int kFaQBlk = 512;
     static constexpr int kFaKBlk = 1024;
     __nv_bfloat16* d_fa_q_bf16 = nullptr;
     __nv_bfloat16* d_fa_k_bf16 = nullptr;

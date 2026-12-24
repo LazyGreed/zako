@@ -274,6 +274,101 @@
                     run_dense_bf16out(L.v_proj, d_h_in, d_v_raw, T);
                     run_bf16_linear(L.d_idx_qk_w, d_h_in, d_bf16_d2, 640, H, T);
 
+                    bool can_batch_fa = (T <= 16);
+                    bool batch_fp4_kv = false;
+                    int uniform_max_groups = 0;
+                    int max_active_groups = 0;
+                    int max_sp_b = 0;
+                    if (can_batch_fa) {
+                        const EngineCache& sc0 = slot_caches[batch_slots[0]];
+                        batch_fp4_kv = (sc0.kv_mode == 3);
+                        uniform_max_groups = sc0.max_groups;
+                        for (int b = 0; b < T; ++b) {
+                            const EngineCache& sc = slot_caches[batch_slots[b]];
+                            if ((sc.kv_mode == 3) != batch_fp4_kv || sc.max_groups != uniform_max_groups) {
+                                can_batch_fa = false;
+                                break;
+                            }
+                            int sp_b = batch_pos[b];
+                            int ag = std::min(sc.max_groups, (sp_b + 1 + 3) / 4);
+                            if (ag > max_active_groups) max_active_groups = ag;
+                            if (sp_b > max_sp_b) max_sp_b = sp_b;
+                        }
+                    }
+
+                    if (can_batch_fa) {
+                        FaBatchPtrs16 fa_kv{};
+                        FaIdxBatchPtrs16 fa_idx{};
+                        for (int b = 0; b < T; ++b) {
+                            EngineCache& sc = slot_caches[batch_slots[b]];
+                            int sp_b = batch_pos[b];
+                            h_pos_pin[b] = sp_b;
+                            fa_kv.slot[b] = {
+                                sc.k_q8[fi], sc.k_sc[fi], sc.v_q8[fi], sc.v_sc[fi],
+                                sc.k_q8_uva_dev[fi], sc.k_sc_uva_dev[fi], sc.v_q8_uva_dev[fi], sc.v_sc_uva_dev[fi],
+                                sc.d_vram_page_tbl, sp_b, sc.kv_vram_cap, sc.kv_uva_cap,
+                                sc.kv_page_shift, sc.kv_max_log_pages
+                            };
+                            fa_idx.slot[b] = {sc.qsa_k_raw[fi], sc.qsa_k_cmp[fi], sp_b, sc.max_groups};
+                        }
+                        CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)T * sizeof(int), cudaMemcpyHostToDevice, stream));
+
+                        // Pass 1 (batched): Q norm+RoPE + KV write in 2 launches instead of 2*T
+                        qwen4_q_norm_rope_sm120_kernel<<<T * 16, 256, 0, stream>>>(
+                            d_bf16_b, L.d_q_norm, d_cos_tbl, d_sin_tbl, d_pos_t1, 0,
+                            d_q, d_gate, T, EPS);
+                        if (batch_fp4_kv) {
+                            qwen4_kv_write_q8_batch_sm120_kernel<true><<<dim3(2, T), 256, 0, stream>>>(
+                                d_k_raw, d_v_raw, L.d_k_norm, fa_kv, T, EPS);
+                        } else {
+                            qwen4_kv_write_q8_batch_sm120_kernel<false><<<dim3(2, T), 256, 0, stream>>>(
+                                d_k_raw, d_v_raw, L.d_k_norm, fa_kv, T, EPS);
+                        }
+
+                        // Pass 2 (batched): QSA indexer + compress + score + top-512 + split-K attend + reduce
+                        qwen4_indexer_prep_sm120_kernel<<<T * 4, 128, 0, stream>>>(
+                            d_bf16_d2, L.d_idx_q_norm, L.d_idx_k_norm, d_cos_tbl, d_sin_tbl, d_pos_t1, 0,
+                            d_bf16_c, nullptr, nullptr, T, 128, EPS);
+                        qwen4_indexer_compress_batch_sm120_kernel<<<T, 128, 0, stream>>>(
+                            d_bf16_d2, L.d_idx_k_norm, fa_idx, T, 128, EPS);
+                        if (max_active_groups > 512) {
+                            int gx = std::min((max_active_groups + 3) / 4, 256);
+                            dim3 sg(std::max(1, gx), T);
+                            qwen4_qsa_score_groups_batch_sm120_kernel<<<sg, 128, 0, stream>>>(
+                                d_bf16_c, fa_idx, d_qsa_scores, T, uniform_max_groups);
+                        }
+                        {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+                            if (max_active_groups > 512) {
+                                cudaLaunchConfig_t lcfg{};
+                                lcfg.gridDim = dim3(T);
+                                lcfg.blockDim = dim3(256);
+                                lcfg.stream = stream;
+                                cudaLaunchAttribute lattr{};
+                                lattr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                                lattr.val.programmaticStreamSerializationAllowed = 1;
+                                lcfg.attrs = &lattr;
+                                lcfg.numAttrs = 1;
+                                cudaLaunchKernelEx(&lcfg, qwen4_qsa_topk512_sm120_kernel,
+                                    d_qsa_scores, (const int*)d_pos_t1, 0, d_qsa_top_g, d_qsa_top_c, T, uniform_max_groups);
+                            } else
+#endif
+                            {
+                                qwen4_qsa_topk512_sm120_kernel<<<T, 256, 0, stream>>>(
+                                    d_qsa_scores, d_pos_t1, 0, d_qsa_top_g, d_qsa_top_c, T, uniform_max_groups);
+                            }
+                        }
+                        const int n_sp = qsa_choose_splits(max_sp_b, T);
+                        if (batch_fp4_kv) {
+                            qwen4_qsa_attend_gqa8_splitk_batch_kernel<true><<<dim3(2, n_sp, T), 128, 0, stream>>>(
+                                d_q, fa_kv, d_qsa_top_g, d_qsa_top_c, d_qsa_pm, d_qsa_pl, d_qsa_po, T, n_sp);
+                        } else {
+                            qwen4_qsa_attend_gqa8_splitk_batch_kernel<false><<<dim3(2, n_sp, T), 128, 0, stream>>>(
+                                d_q, fa_kv, d_qsa_top_g, d_qsa_top_c, d_qsa_pm, d_qsa_pl, d_qsa_po, T, n_sp);
+                        }
+                        qwen4_qsa_splitk_reduce_kernel<<<dim3(16, T), 256, 0, stream>>>(
+                            d_qsa_pm, d_qsa_pl, d_qsa_po, d_gate, d_bf16_d, T, n_sp);
+                    } else {
                     // Pass 1: Q norm+RoPE and KV write for all B slots (consumes d_k_raw/d_v_raw before d_bf16_c is reused)
                     for (int b = 0; b < T; ++b) {
                         EngineCache& sc = slot_caches[batch_slots[b]];
@@ -350,6 +445,7 @@
                         }
                         qwen4_qsa_splitk_reduce_kernel<<<dim3(16, 1), 256, 0, stream>>>(
                             d_qsa_pm, d_qsa_pl, d_qsa_po, d_gate + (size_t)b * 4096, d_bf16_d + (size_t)b * 4096, 1, n_sp);
+                    }
                     }
                 } else if (T == 1 && can_run_t1_on_stream2(L.k_proj) && can_run_t1_on_stream2(L.v_proj)) {
                     // Dual-stream FA: overlap k_proj + v_proj + idx_qk on stream2 behind q_proj + q_norm_rope on stream!

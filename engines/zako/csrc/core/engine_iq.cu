@@ -645,6 +645,7 @@ int main(int argc, char** argv) {
             sp.seed                  = areq.hdr.seed;
             sp.thinking_token_budget = zako_ipc::clamp_u32_to_i32(areq.hdr.think_budget);
             sp.start_in_think        = (hdr.flags & zako_ipc::FLAG_IN_THINK) ? 1 : -1;
+            eng.shexp_lora.set_runtime_enabled((hdr.flags & zako_ipc::FLAG_DISABLE_LORA) == 0u, eng.stream);
 
             std::string eff_mode = mode;
             if (areq.hdr.mode_id == 1)      eff_mode = "nospec";

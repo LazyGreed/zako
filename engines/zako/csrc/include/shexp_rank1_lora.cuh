@@ -27,8 +27,10 @@ __global__ void shexp_rank1_act_add_kernel(
     const float* __restrict__ a,            // [512]
     const float* __restrict__ b,            // [2048]
     OutT* __restrict__ out,                 // [T, 2048]
-    float scale
+    const float* __restrict__ d_scale
 ) {
+    const float scale = *d_scale;
+    if (scale == 0.0f) return;
     const int t   = blockIdx.x;
     const int tid = threadIdx.x; // 0..255
     const __nv_bfloat16* x = act + (size_t)t * kInDim;
@@ -74,8 +76,10 @@ __global__ void shexp_rank1_swiglu_add_f32_kernel(
     const float* __restrict__ a,            // [512]
     const float* __restrict__ b,            // [2048]
     float* __restrict__ out,                // [T, 2048]
-    float scale
+    const float* __restrict__ d_scale
 ) {
+    const float scale = *d_scale;
+    if (scale == 0.0f) return;
     const int t   = blockIdx.x;
     const int tid = threadIdx.x; // 0..255
     const __nv_bfloat16* g = gate + (size_t)t * kInDim;
@@ -115,18 +119,31 @@ __global__ void shexp_rank1_swiglu_add_f32_kernel(
 
 struct ShExpRank1Lora {
     float*   d_a_slab   = nullptr; // [kMaxLayers, kInDim]
-    float*   d_b_slab   = nullptr; // [kMaxLayers, kOutDim]
-    uint64_t layer_mask = 0;
-    float    alpha      = 1.0f;
-    float    eff_scale  = 0.0f;
-    int      num_layers = 0;
+    float*   d_b_slab      = nullptr; // [kMaxLayers, kOutDim]
+    float*   d_eff_scale   = nullptr; // [1] device scalar for CUDA-Graph-safe toggle
+    uint64_t layer_mask    = 0;
+    float    alpha         = 1.0f;
+    float    eff_scale     = 0.0f;
+    float    cur_eff_scale = 0.0f;
+    int      num_layers    = 0;
 
     void release() {
-        if (d_a_slab) { cudaFree(d_a_slab); d_a_slab = nullptr; }
-        if (d_b_slab) { cudaFree(d_b_slab); d_b_slab = nullptr; }
-        layer_mask = 0;
-        eff_scale  = 0.0f;
-        num_layers = 0;
+        if (d_a_slab)    { cudaFree(d_a_slab);    d_a_slab    = nullptr; }
+        if (d_b_slab)    { cudaFree(d_b_slab);    d_b_slab    = nullptr; }
+        if (d_eff_scale) { cudaFree(d_eff_scale); d_eff_scale = nullptr; }
+        layer_mask    = 0;
+        eff_scale     = 0.0f;
+        cur_eff_scale = 0.0f;
+        num_layers    = 0;
+    }
+
+    // CUDA-Graph-safe runtime enable/disable (no graph recapture needed).
+    void set_runtime_enabled(bool enabled, cudaStream_t stream) {
+        if (!d_eff_scale || !active()) return;
+        const float target = enabled ? eff_scale : 0.0f;
+        if (target == cur_eff_scale) return;
+        cur_eff_scale = target;
+        cudaMemcpyAsync(d_eff_scale, &cur_eff_scale, sizeof(float), cudaMemcpyHostToDevice, stream);
     }
 
     bool active() const { return layer_mask != 0 && eff_scale != 0.0f; }
@@ -281,12 +298,15 @@ struct ShExpRank1Lora {
         eff_scale = scale * alpha;
 
         if (cudaMalloc(&d_a_slab, h_a.size() * sizeof(float)) != cudaSuccess ||
-            cudaMalloc(&d_b_slab, h_b.size() * sizeof(float)) != cudaSuccess) {
+            cudaMalloc(&d_b_slab, h_b.size() * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_eff_scale, sizeof(float)) != cudaSuccess) {
             release();
             return false;
         }
+        cur_eff_scale = eff_scale;
         cudaMemcpy(d_a_slab, h_a.data(), h_a.size() * sizeof(float), cudaMemcpyHostToDevice);
         cudaMemcpy(d_b_slab, h_b.data(), h_b.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_eff_scale, &cur_eff_scale, sizeof(float), cudaMemcpyHostToDevice);
 
         fprintf(stderr, "[shexp-lora] Loaded %d rank-1 ffn_down_shexp layers (alpha=%.2f, scale=%.2f, eff=%.2f) from %s\n",
                 num_layers, alpha, scale, eff_scale, path.c_str());
@@ -296,19 +316,19 @@ struct ShExpRank1Lora {
     void apply_act_bf16_to_bf16(int l, const __nv_bfloat16* act, __nv_bfloat16* out, int T, cudaStream_t stream) const {
         if (!has_layer(l) || T <= 0) return;
         shexp_rank1_act_add_kernel<__nv_bfloat16><<<T, 256, 0, stream>>>(
-            act, d_a_slab + (size_t)l * kInDim, d_b_slab + (size_t)l * kOutDim, out, eff_scale);
+            act, d_a_slab + (size_t)l * kInDim, d_b_slab + (size_t)l * kOutDim, out, d_eff_scale);
     }
 
     void apply_act_bf16_to_f32(int l, const __nv_bfloat16* act, float* out, int T, cudaStream_t stream) const {
         if (!has_layer(l) || T <= 0) return;
         shexp_rank1_act_add_kernel<float><<<T, 256, 0, stream>>>(
-            act, d_a_slab + (size_t)l * kInDim, d_b_slab + (size_t)l * kOutDim, out, eff_scale);
+            act, d_a_slab + (size_t)l * kInDim, d_b_slab + (size_t)l * kOutDim, out, d_eff_scale);
     }
 
     void apply_swiglu_bf16_to_f32(int l, const __nv_bfloat16* gate, const __nv_bfloat16* up, float* out, int T, cudaStream_t stream) const {
         if (!has_layer(l) || T <= 0) return;
         shexp_rank1_swiglu_add_f32_kernel<<<T, 256, 0, stream>>>(
-            gate, up, d_a_slab + (size_t)l * kInDim, d_b_slab + (size_t)l * kOutDim, out, eff_scale);
+            gate, up, d_a_slab + (size_t)l * kInDim, d_b_slab + (size_t)l * kOutDim, out, d_eff_scale);
     }
 };
 
