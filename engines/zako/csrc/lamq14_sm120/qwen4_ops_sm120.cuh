@@ -190,6 +190,41 @@ __global__ void qwen4_gdn_conv1d_t1_sm120_kernel(
     conv_out[c] = __float2bfloat16(silu_f32(acc));
 }
 
+struct GdnBatchPtrs {
+    void* p[16];
+};
+
+__global__ void qwen4_gdn_conv1d_t1_batch_sm120_kernel(
+    GdnBatchPtrs conv_states,               // T x [3, 8192] bf16 (updated in place)
+    const __nv_bfloat16* __restrict__ qkv,  // [T, 8192] bf16
+    const __nv_bfloat16* __restrict__ w,    // [8192, 4] bf16
+    __nv_bfloat16* __restrict__ conv_out,   // [T, 8192] bf16
+    int C
+) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (c >= C) return;
+    __nv_bfloat16* conv_state = static_cast<__nv_bfloat16*>(conv_states.p[b]);
+    const __nv_bfloat16* qkv_b = qkv + (size_t)b * C;
+    __nv_bfloat16* out_b = conv_out + (size_t)b * C;
+
+    float s0 = __bfloat162float(conv_state[0 * C + c]);
+    float s1 = __bfloat162float(conv_state[1 * C + c]);
+    float s2 = __bfloat162float(conv_state[2 * C + c]);
+    float x3 = __bfloat162float(qkv_b[c]);
+
+    uint2 w4 = reinterpret_cast<const uint2*>(w + c * 4)[0];
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&w4);
+    float2 wf0 = __bfloat1622float2(w2[0]);
+    float2 wf1 = __bfloat1622float2(w2[1]);
+    float acc = s0 * wf0.x + s1 * wf0.y + s2 * wf1.x + x3 * wf1.y;
+
+    conv_state[0 * C + c] = __float2bfloat16(s1);
+    conv_state[1 * C + c] = __float2bfloat16(s2);
+    conv_state[2 * C + c] = __float2bfloat16(x3);
+    out_b[c] = __float2bfloat16(silu_f32(acc));
+}
+
 // 32 blocks (1 per v_head), 128 threads/block (1 per val_head_dim j = 0..127)
 // conv_out: [8192] = [q: 2048, k: 2048, v: 4096]
 // z_raw: [4096] bf16, b_p: [32] bf16, a_p: [32] bf16
@@ -364,6 +399,92 @@ __global__ void qwen4_gdn_recurrence_reg_t1_4split_sm120_kernel(
     __syncthreads();
     if (rg == 0) {
         out_raw[hv * 128 + j] = __float2bfloat16(s_op[0][c] + s_op[1][c] + s_op[2][c] + s_op[3][c]);
+    }
+}
+
+// Batched T<=16 GDN recurrence: Grid dim3(4, 32, T), Block 128.
+__global__ void qwen4_gdn_recurrence_reg_t1_4split_batch_sm120_kernel(
+    const __nv_bfloat16* __restrict__ conv_out, // [T, 8192]
+    const __nv_bfloat16* __restrict__ b_p,      // [T, 32]
+    const __nv_bfloat16* __restrict__ a_p,      // [T, 32]
+    const float* __restrict__ A_exp_neg,        // [32]
+    const float* __restrict__ dt_bias,          // [32]
+    GdnBatchPtrs S_ptrs,                        // T x [32, 128, 128] (IN-PLACE)
+    __nv_bfloat16* __restrict__ out_raw         // [T, 4096]
+) {
+    int bx  = blockIdx.x;
+    int hv  = blockIdx.y;
+    int b   = blockIdx.z;
+    int hk  = hv >> 1;
+    int tid = threadIdx.x;
+    int c   = tid & 31;
+    int rg  = tid >> 5;
+    int j   = bx * 32 + c;
+
+    const __nv_bfloat16* conv_b = conv_out + (size_t)b * 8192;
+    const __nv_bfloat16* bp_b   = b_p + (size_t)b * 32;
+    const __nv_bfloat16* ap_b   = a_p + (size_t)b * 32;
+    float* S                    = static_cast<float*>(S_ptrs.p[b]);
+    __nv_bfloat16* out_b        = out_raw + (size_t)b * 4096;
+
+    __shared__ float s_red2[2][4];
+    __shared__ float s_bg[2];
+    __shared__ float s_vp[4][33];
+    __shared__ float s_op[4][33];
+
+    float qv = __bfloat162float(conv_b[hk * 128 + tid]);
+    float kv = __bfloat162float(conv_b[2048 + hk * 128 + tid]);
+    if (tid == 0) {
+        s_bg[0] = sigmoid_f32(__bfloat162float(bp_b[hv]));
+        s_bg[1] = expf(A_exp_neg[hv] * softplus_f32(__bfloat162float(ap_b[hv]) + dt_bias[hv]));
+    }
+    float q2 = qv * qv, k2 = kv * kv;
+    #pragma unroll
+    for (int s = 16; s > 0; s >>= 1) {
+        q2 += __shfl_down_sync(0xffffffffu, q2, s);
+        k2 += __shfl_down_sync(0xffffffffu, k2, s);
+    }
+    if (c == 0) { s_red2[0][rg] = q2; s_red2[1][rg] = k2; }
+    __syncthreads();
+
+    float q_sum = s_red2[0][0] + s_red2[0][1] + s_red2[0][2] + s_red2[0][3];
+    float k_sum = s_red2[1][0] + s_red2[1][1] + s_red2[1][2] + s_red2[1][3];
+    float q_norm = qv * rsqrtf(q_sum + 1e-6f) * 0.08838834764831845f;
+    float k_norm = kv * rsqrtf(k_sum + 1e-6f);
+    float bt = s_bg[0];
+    float gt = s_bg[1];
+    float vt = __bfloat162float(conv_b[4096 + hv * 128 + j]);
+
+    float* Sh = S + (int64_t)hv * 128 * 128;
+    float s_reg[32];
+    int row0 = rg * 32;
+    float vp_part = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        float kr = __shfl_sync(0xffffffffu, k_norm, r);
+        float sij = Sh[(row0 + r) * 128 + j] * gt;
+        s_reg[r] = sij;
+        vp_part = fmaf(sij, kr, vp_part);
+    }
+    s_vp[rg][c] = vp_part;
+    __syncthreads();
+
+    float v_pred = s_vp[0][c] + s_vp[1][c] + s_vp[2][c] + s_vp[3][c];
+    float delta_j = (vt - v_pred) * bt;
+
+    float out_part = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        float kr = __shfl_sync(0xffffffffu, k_norm, r);
+        float qr = __shfl_sync(0xffffffffu, q_norm, r);
+        float sij = fmaf(kr, delta_j, s_reg[r]);
+        Sh[(row0 + r) * 128 + j] = sij;
+        out_part = fmaf(sij, qr, out_part);
+    }
+    s_op[rg][c] = out_part;
+    __syncthreads();
+    if (rg == 0) {
+        out_b[hv * 128 + j] = __float2bfloat16(s_op[0][c] + s_op[1][c] + s_op[2][c] + s_op[3][c]);
     }
 }
 

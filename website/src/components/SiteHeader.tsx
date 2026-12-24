@@ -31,7 +31,7 @@ export function SiteHeader() {
               zako
             </span>
             <span className="border border-rules bg-paper-alt px-1.5 py-0.5 font-mono text-[11px] uppercase tracking-[0.12em] text-graphite">
-              v0.2.24
+              v0.2.25
             </span>
           </Link>
 

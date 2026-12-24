@@ -2638,8 +2638,7 @@ public:
                     bool   use_df;
                 };
                 std::vector<PfPiece> pieces;
-                const int pf_budget_init = active.empty() ? chunk_cap : std::min(chunk_cap, 256);
-                int budget = pf_budget_init;
+                int budget = chunk_cap;
                 for (size_t idx : order) {
                     if (budget <= 0) break;
                     auto& ps = prefilling[idx];
@@ -2653,7 +2652,7 @@ public:
                     PfPiece pc{};
                     pc.pf_idx    = idx;
                     pc.chunk_len = B;
-                    pc.row_off   = pf_budget_init - budget;
+                    pc.row_off   = chunk_cap - budget;
                     pc.is_last   = (ps.prefill_pos + B == n_tok);
                     pc.use_df    = ps.dflash_capture && assistant.loaded &&
                                    (ps.prefill_pos + B > n_tok - DFlash2Assistant::kRingCap);

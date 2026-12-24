@@ -207,14 +207,27 @@
                     }
                     else {
                         if (is_batch_decode) {
-                            for (int b = 0; b < T; ++b) {
-                                EngineCache& sc = slot_caches[batch_slots[b]];
-                                qwen4_gdn_conv1d_t1_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
-                                    sc.gdn_conv[li], d_bf16_b + (size_t)b * CH, L.d_conv_w, d_bf16_a + (size_t)b * CH, CH);
-                                qwen4_gdn_recurrence_reg_t1_4split_sm120_kernel<<<dim3(4, 32), 128, 0, stream>>>(
-                                    d_bf16_a + (size_t)b * CH, d_b_p + (size_t)b * 32, d_a_p + (size_t)b * 32,
-                                    L.d_A_exp_neg, L.d_dt_bias,
-                                    sc.gdn_rec[li], d_bf16_b + (size_t)b * 4096);
+                            if (T <= 16) {
+                                GdnBatchPtrs conv_ptrs{}, rec_ptrs{};
+                                for (int b = 0; b < T; ++b) {
+                                    EngineCache& sc = slot_caches[batch_slots[b]];
+                                    conv_ptrs.p[b] = sc.gdn_conv[li];
+                                    rec_ptrs.p[b]  = sc.gdn_rec[li];
+                                }
+                                qwen4_gdn_conv1d_t1_batch_sm120_kernel<<<dim3((CH + 255) / 256, T), 256, 0, stream>>>(
+                                    conv_ptrs, d_bf16_b, L.d_conv_w, d_bf16_a, CH);
+                                qwen4_gdn_recurrence_reg_t1_4split_batch_sm120_kernel<<<dim3(4, 32, T), 128, 0, stream>>>(
+                                    d_bf16_a, d_b_p, d_a_p, L.d_A_exp_neg, L.d_dt_bias, rec_ptrs, d_bf16_b);
+                            } else {
+                                for (int b = 0; b < T; ++b) {
+                                    EngineCache& sc = slot_caches[batch_slots[b]];
+                                    qwen4_gdn_conv1d_t1_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
+                                        sc.gdn_conv[li], d_bf16_b + (size_t)b * CH, L.d_conv_w, d_bf16_a + (size_t)b * CH, CH);
+                                    qwen4_gdn_recurrence_reg_t1_4split_sm120_kernel<<<dim3(4, 32), 128, 0, stream>>>(
+                                        d_bf16_a + (size_t)b * CH, d_b_p + (size_t)b * 32, d_a_p + (size_t)b * 32,
+                                        L.d_A_exp_neg, L.d_dt_bias,
+                                        sc.gdn_rec[li], d_bf16_b + (size_t)b * 4096);
+                                }
                             }
                         } else {
                             qwen4_gdn_conv1d_prefill_2d_sm120_kernel<<<dim3((CH + 255) / 256, (T + 15) / 16), 256, 0, stream>>>(

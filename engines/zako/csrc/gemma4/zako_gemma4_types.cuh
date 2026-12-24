@@ -519,6 +519,8 @@ public:
     float*         d_exp_down_out = nullptr; // [chunk_cap * top_k * hidden]
     int32_t*       d_exp_counts   = nullptr; // [num_experts]
     int32_t*       d_exp_offsets  = nullptr; // [num_experts]
+    int32_t*       h_exp_counts_pinned  = nullptr; // pinned [num_experts]
+    int32_t*       h_exp_offsets_pinned = nullptr; // pinned [num_experts]
     int32_t*       d_exp_slots    = nullptr; // [chunk_cap * top_k]
     int32_t*       d_exp_inv_slots = nullptr; // [chunk_cap * top_k]
     __nv_bfloat16* d_exp_x_bf16   = nullptr; // [chunk_cap * top_k * hidden]

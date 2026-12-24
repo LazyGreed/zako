@@ -1081,6 +1081,10 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
         d_exp_gate_buf  = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.moe_intermediate_size);
         d_exp_up_buf    = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.moe_intermediate_size);
         d_exp_act_bf16  = alloc_gpu<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.moe_intermediate_size);
+        CUDA_CHECK(cudaHostAlloc(&h_exp_counts_pinned,  static_cast<size_t>(cfg.num_experts) * sizeof(int32_t), cudaHostAllocDefault));
+        host_pinned_allocs.push_back(h_exp_counts_pinned);
+        CUDA_CHECK(cudaHostAlloc(&h_exp_offsets_pinned, static_cast<size_t>(cfg.num_experts) * sizeof(int32_t), cudaHostAllocDefault));
+        host_pinned_allocs.push_back(h_exp_offsets_pinned);
     }
 
     size_t max_w_elems = std::max({

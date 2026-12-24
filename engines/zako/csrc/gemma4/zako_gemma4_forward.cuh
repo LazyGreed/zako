@@ -758,11 +758,11 @@ inline void Gemma4Engine::forward_device(
                 moe_gather_bf16_kernel<<<dim3(gx, total_pairs), 256, 0, stream>>>(
                     d_h_norm, d_exp_slots, d_exp_x_bf16, total_pairs, cfg.top_k_experts, D);
 
-                std::vector<int32_t> h_exp_counts(cfg.num_experts);
-                std::vector<int32_t> h_exp_offsets(cfg.num_experts);
-                CUDA_CHECK(cudaMemcpyAsync(h_exp_counts.data(), d_exp_counts,
+                int32_t* h_exp_counts  = h_exp_counts_pinned;
+                int32_t* h_exp_offsets = h_exp_offsets_pinned;
+                CUDA_CHECK(cudaMemcpyAsync(h_exp_counts, d_exp_counts,
                     cfg.num_experts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-                CUDA_CHECK(cudaMemcpyAsync(h_exp_offsets.data(), d_exp_offsets,
+                CUDA_CHECK(cudaMemcpyAsync(h_exp_offsets, d_exp_offsets,
                     cfg.num_experts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
 
