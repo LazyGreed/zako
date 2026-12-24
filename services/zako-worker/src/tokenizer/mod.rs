@@ -63,6 +63,7 @@ impl TokenizerWrapper {
             "<|tool>",
             "<tool|>",
             "<|tool_call>",
+    "<|call>", "<call|>",
             "<tool_call|>",
             "<|tool_response>",
             "<tool_response|>",

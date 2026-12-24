@@ -6,7 +6,7 @@ export const baseOptions: BaseLayoutProps = {
       <span className="inline-flex items-baseline gap-2.5">
         <span className="font-sans text-base font-bold tracking-tight text-ink">zako</span>
         <span className="font-mono text-xs uppercase tracking-[0.12em] text-graphite">
-          v0.2.19
+          v0.2.20
         </span>
       </span>
     ),

@@ -957,6 +957,7 @@ pub async fn handle_inference(
                 memory_status = Some("disabled");
             }
             (Some(reg), Some(val)) => {
+                memory_status = Some("active");
                 if let Some(query) = zako_mem::assemble::extract_latest_user_query(val) {
                     let reg = Arc::clone(reg);
                     let mid = scoped_memory_id(ctx.as_ref(), raw_mid);
@@ -972,13 +973,14 @@ pub async fn handle_inference(
                         {
                             if let Ok(bytes) = serde_json::to_vec(val) {
                                 forward_bytes = Bytes::from(bytes);
-                                memory_status = Some("active");
                             }
                         }
                     }
                 }
             }
-            (Some(_), None) => {}
+            (Some(_), None) => {
+                memory_status = Some("active");
+            }
         }
     }
     let model_ref = requested_model.as_deref().unwrap_or("");
@@ -1250,7 +1252,10 @@ pub async fn handle_inference(
                     if upstream_is_sse || is_stream {
                         let mut out_builder = Response::builder().status(status);
                         for (n, v) in &resp_headers {
-                            if !is_hop_by_hop(n) {
+                            if !is_hop_by_hop(n)
+                                && n != CACHE_CONTROL
+                                && n.as_str() != "x-accel-buffering"
+                            {
                                 out_builder = out_builder.header(n, v);
                             }
                         }
@@ -1493,6 +1498,42 @@ pub async fn handle_inference(
                     "model_not_found",
                 ),
             );
+        }
+        if has_healthy_node && known_model && (require_audio || require_vision) {
+            let model_nodes: Vec<_> = nodes
+                .iter()
+                .filter(|n| {
+                    n.healthy && !n.draining && !n.models.is_empty() && n.supports_model(model_ref)
+                })
+                .collect();
+            if require_audio
+                && !model_nodes.is_empty()
+                && !model_nodes.iter().any(|n| n.model_supports_audio(model_ref))
+            {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    error_envelope(
+                        format!("model '{model_ref}' does not support audio input"),
+                        "invalid_request_error",
+                        Some("messages"),
+                        "audio_not_supported",
+                    ),
+                );
+            }
+            if require_vision
+                && !model_nodes.is_empty()
+                && !model_nodes.iter().any(|n| n.model_supports_vision(model_ref))
+            {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    error_envelope(
+                        format!("model '{model_ref}' does not support vision input"),
+                        "invalid_request_error",
+                        Some("messages"),
+                        "vision_not_supported",
+                    ),
+                );
+            }
         }
     }
 

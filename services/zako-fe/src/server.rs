@@ -856,7 +856,10 @@ async fn handle_request_inner(
 
                 let mut out_builder = Response::builder().status(status);
                 for (name, val) in &resp_headers {
-                    if is_hop_by_hop(name) {
+                    if is_hop_by_hop(name)
+                        || (is_sse
+                            && (name == CACHE_CONTROL || name.as_str() == "x-accel-buffering"))
+                    {
                         continue;
                     }
                     out_builder = out_builder.header(name, val);

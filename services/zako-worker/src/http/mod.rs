@@ -2003,7 +2003,7 @@ async fn handle_chat_completions(
     let prompt_messages_tok = prompt_messages.clone();
     let effective_tools_tok = effective_tools.clone();
     let eff_reasoning_effort_tok = eff_reasoning_effort.map(str::to_owned);
-    let (mut prompt_ids, starts_in_think) = match tokio::task::spawn_blocking(move || {
+    let (mut prompt_ids, mut starts_in_think) = match tokio::task::spawn_blocking(move || {
         crate::tokenizer::encode_chat_prompt_safe(
             &tok_cl,
             &canonical_tok,
@@ -2030,6 +2030,33 @@ async fn handle_chat_completions(
             )));
         }
     };
+    let mut prefilled_tool_body: Option<String> = None;
+    if !entry.is_gemma4() && !entry.is_glimmer() && !entry.is_lamq14() {
+        if let Some(names) = forced_tool_names.as_deref().filter(|n| !n.is_empty()) {
+            let (prefill, seed) = if starts_in_think {
+                if names.len() == 1 {
+                    (
+                        format!("</think><tool_call>\n<function={}>\n", names[0]),
+                        format!("<function={}>\n", names[0]),
+                    )
+                } else {
+                    ("</think><tool_call>\n".to_string(), String::new())
+                }
+            } else if names.len() == 1 {
+                (
+                    format!("<tool_call>\n<function={}>\n", names[0]),
+                    format!("<function={}>\n", names[0]),
+                )
+            } else {
+                ("<tool_call>\n".to_string(), String::new())
+            };
+            if let Ok(prefill_ids) = tok.encode(&prefill, false) {
+                prompt_ids.extend(prefill_ids);
+                starts_in_think = false;
+                prefilled_tool_body = Some(seed);
+            }
+        }
+    }
     if !mm.vis_soft_counts.is_empty() {
         let expanded = if entry.is_gemma4() {
             expand_image_tokens(&prompt_ids, &mm.vis_soft_counts)
@@ -2270,6 +2297,7 @@ async fn handle_chat_completions(
 
             let mut parser = ReasoningToolParser::new(starts_in_think, has_tools)
                 .with_glimmer_header(entry.is_glimmer() && thinking_enabled)
+                .with_prefilled_tool_call(prefilled_tool_body.as_deref())
                 .with_tool_schemas(tools_for_parser.as_deref());
             let mut pending_toks: Vec<u32> = Vec::new();
             let mut pending_lps: Vec<zako_ipc::TokenLogprob> = Vec::new();
@@ -2708,6 +2736,7 @@ async fn handle_chat_completions(
     let raw_text = tok.decode(&all_tokens, false).unwrap_or_default();
     let mut parser = ReasoningToolParser::new(starts_in_think, has_tools)
         .with_glimmer_header(entry.is_glimmer() && thinking_enabled)
+        .with_prefilled_tool_call(prefilled_tool_body.as_deref())
         .with_tool_schemas(effective_tools.as_deref());
     let mut parsed = parser.push(&raw_text);
     let tail = parser.finish();

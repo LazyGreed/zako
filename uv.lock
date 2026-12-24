@@ -2028,7 +2028,7 @@ wheels = [
 
 [[package]]
 name = "zako"
-version = "0.2.19"
+version = "0.2.20"
 source = { virtual = "." }
 dependencies = [
     { name = "huggingface-hub", marker = "sys_platform == 'linux'" },

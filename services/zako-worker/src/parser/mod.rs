@@ -13,6 +13,8 @@ const TOOL_CALL_OPEN: &str = "<tool_call>";
 const TOOL_CALL_CLOSE: &str = "</tool_call>";
 const GEMMA_TOOL_CALL_OPEN: &str = "<|tool_call>";
 const GEMMA_TOOL_CALL_CLOSE: &str = "<tool_call|>";
+const GEMMA_ALT_CALL_OPEN: &str = "<|call>";
+const GEMMA_ALT_CALL_CLOSE: &str = "<call|>";
 const GLIMMER_SELF_OPEN: &str = " to=self<|message|>";
 const GLIMMER_SELF_OPEN_NOSPC: &str = "to=self<|message|>";
 const GLIMMER_COMMENTARY_OPEN: &str = " to=commentary<|message|>";
@@ -95,6 +97,17 @@ impl ReasoningToolParser {
         }
     }
 
+    /// Seed the parser directly into `InToolCall` when the prompt already ends with
+    /// `<tool_call>\n` (or `<tool_call>\n<function={name}>\n` for named `tool_choice`).
+    pub fn with_prefilled_tool_call(mut self, initial_body: Option<&str>) -> Self {
+        if let Some(prefix) = initial_body {
+            self.mode = ParserMode::InToolCall;
+            self.tool_buf.clear();
+            self.tool_buf.push_str(prefix);
+        }
+        self
+    }
+
     pub fn with_glimmer_header(mut self, enabled: bool) -> Self {
         self.is_glimmer = enabled;
         if enabled && self.mode == ParserMode::Normal {
@@ -150,7 +163,7 @@ impl ReasoningToolParser {
                 out.content.push_str(&body);
             }
             self.mode = ParserMode::Normal;
-        } else if matches!(self.mode, ParserMode::InToolCall | ParserMode::InGemmaToolCall) {
+        } else if self.mode == ParserMode::InToolCall {
             // An unclosed `<tool_call>` at EOF means generation was truncated (e.g. max_tokens).
             // Only emit a tool_call if the body is already a complete JSON object or closed `</function>`;
             // otherwise flush as raw content so `finish_reason: "length"` is not masked as `"tool_calls"`.
@@ -161,6 +174,18 @@ impl ReasoningToolParser {
                 if let Some(tc) = self.parse_tool_call_body(&body) {
                     out.tool_calls.push(tc);
                 } else {
+                    out.content.push_str(&body);
+                }
+            } else if !body.is_empty() {
+                out.content.push_str(&body);
+            }
+            self.mode = ParserMode::Normal;
+        } else if self.mode == ParserMode::InGemmaToolCall {
+            let body = std::mem::take(&mut self.tool_buf);
+            if body.trim_end().ends_with('}') {
+                if let Some(tc) = self.parse_gemma_tool_call_body(&body) {
+                    out.tool_calls.push(tc);
+                } else if !body.is_empty() {
                     out.content.push_str(&body);
                 }
             } else if !body.is_empty() {
@@ -230,6 +255,7 @@ impl ReasoningToolParser {
                         GEMMA_CHANNEL_OPEN_SHORT,
                         TOOL_CALL_OPEN,
                         GEMMA_TOOL_CALL_OPEN,
+                        GEMMA_ALT_CALL_OPEN,
                         GLIMMER_SELF_OPEN,
                         GLIMMER_SELF_OPEN_NOSPC,
                         GLIMMER_COMMENTARY_OPEN,
@@ -283,7 +309,7 @@ impl ReasoningToolParser {
                                 self.tool_buf.clear();
                                 self.mode = ParserMode::InToolCall;
                             }
-                            GEMMA_TOOL_CALL_OPEN => {
+                            GEMMA_TOOL_CALL_OPEN | GEMMA_ALT_CALL_OPEN => {
                                 self.tool_buf.clear();
                                 self.mode = ParserMode::InGemmaToolCall;
                             }
@@ -528,7 +554,7 @@ impl ReasoningToolParser {
                     break;
                 }
                 ParserMode::InGemmaToolCall => {
-                    let close_tags = &[GEMMA_TOOL_CALL_CLOSE];
+                    let close_tags = &[GEMMA_TOOL_CALL_CLOSE, GEMMA_ALT_CALL_CLOSE];
                     if let Some((pos, tag)) = find_earliest_tag(&self.buf, close_tags) {
                         if pos > 0 {
                             self.tool_buf.push_str(&self.buf[..pos]);
@@ -750,6 +776,11 @@ impl ReasoningToolParser {
         if fn_name.is_empty() {
             return None;
         }
+        let args_raw = rest[brace..].trim();
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(args_raw) {
+            let args_str = serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".into());
+            return Some(self.next_tool_call_value(fn_name, args_str));
+        }
         let inner = rest[brace + 1..].strip_suffix('}')?.trim();
         let mut json_buf = String::with_capacity(inner.len() + 16);
         json_buf.push('{');
@@ -765,6 +796,24 @@ impl ReasoningToolParser {
                     json_buf.push_str(&esc);
                 }
                 i = (end + 5).min(bytes.len());
+                expect_key = false;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                json_buf.push_str(&inner[start..i]);
                 expect_key = false;
                 continue;
             }
@@ -1023,5 +1072,84 @@ mod glimmer_tests {
         assert!(content.is_empty());
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["function"]["name"], "list_dir");
+    }
+
+    #[test]
+    fn parses_gemma_alt_call_tags_and_json_args() {
+        let cases = [
+            ("<|call>call:get_weather{}<call|>", "get_weather", "{}"),
+            (
+                "<|call>call:get_exchange_rate{    \"from\": \"USD\",    \"to\": \"KHR\"    }<call|>",
+                "get_exchange_rate",
+                r#"{"from":"USD","to":"KHR"}"#,
+            ),
+            ("<|call>call:get_weather{\n\n\n}<call|>", "get_weather", "{}"),
+            ("<|call>call:get_exchange_rate{}<call|>", "get_exchange_rate", "{}"),
+            (
+                "<|call>call:run{cmd:\"echo a,b:c {d}\"}<call|>",
+                "run",
+                r#"{"cmd":"echo a,b:c {d}"}"#,
+            ),
+        ];
+        for (raw, expected_name, expected_args) in cases {
+            let parsed = ReasoningToolParser::parse_complete(raw, false, true);
+            assert!(parsed.content.is_empty(), "content leaked for {raw}: {:?}", parsed.content);
+            assert_eq!(parsed.tool_calls.len(), 1, "expected 1 tool call for {raw}");
+            assert_eq!(parsed.tool_calls[0]["function"]["name"], expected_name);
+            let actual: Value =
+                serde_json::from_str(parsed.tool_calls[0]["function"]["arguments"].as_str().unwrap())
+                    .unwrap();
+            let expected: Value = serde_json::from_str(expected_args).unwrap();
+            assert_eq!(actual, expected, "args mismatch for {raw}");
+        }
+    }
+
+    #[test]
+    fn streams_gemma_alt_call_across_split_chunks() {
+        let mut p = ReasoningToolParser::new(false, true);
+        let chunks = ["<|ca", "ll>call:get_wea", "ther{city:<|\"|>Phnom", " Penh<|\"|>}<ca", "ll|>"];
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        for c in chunks {
+            let d = p.push(c);
+            content.push_str(&d.content);
+            calls.extend(d.tool_calls);
+        }
+        let tail = p.finish();
+        content.push_str(&tail.content);
+        calls.extend(tail.tool_calls);
+        assert!(content.is_empty(), "unexpected content: {content:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        let args: Value = serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["city"], "Phnom Penh");
+    }
+
+    #[test]
+    fn parses_prefilled_qwen_tool_call_required_and_named() {
+        let mut p = ReasoningToolParser::new(false, true).with_prefilled_tool_call(Some(""));
+        let mut calls = Vec::new();
+        for chunk in [
+            "<function=get_weather>\n<parameter=city>\nPhnom Penh\n</parameter>\n</function>\n</tool_",
+            "call>",
+        ] {
+            calls.extend(p.push(chunk).tool_calls);
+        }
+        calls.extend(p.finish().tool_calls);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        let args: Value = serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["city"], "Phnom Penh");
+
+        let mut p2 = ReasoningToolParser::new(false, true)
+            .with_prefilled_tool_call(Some("<function=get_exchange_rate>\n"));
+        let mut parsed = p2.push("<parameter=from>\nUSD\n</parameter>\n<parameter=to>\nKHR\n</parameter>\n</function>\n</tool_call>");
+        parsed.tool_calls.extend(p2.finish().tool_calls);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0]["function"]["name"], "get_exchange_rate");
+        let args2: Value =
+            serde_json::from_str(parsed.tool_calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args2["from"], "USD");
+        assert_eq!(args2["to"], "KHR");
     }
 }
