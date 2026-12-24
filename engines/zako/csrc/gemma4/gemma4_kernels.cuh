@@ -1694,50 +1694,72 @@ __global__ void __launch_bounds__(256) gemm_f8_e4m3_batch_kernel(
     int M, int N, int K)
 {
     int warps_per_block = blockDim.x >> 5;
-    int wid  = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
+    int tid  = threadIdx.x;
+    int wid  = tid >> 5;
+    int lane = tid & 31;
 
     int n = blockIdx.x * warps_per_block + wid;
-    if (n >= N) return;
+    const bool valid_n = (n < N);
 
-    const uint4* wrow16 = reinterpret_cast<const uint4*>(W + static_cast<int64_t>(n) * K);
+    const uint4* wrow16 = valid_n ? reinterpret_cast<const uint4*>(W + static_cast<int64_t>(n) * K) : nullptr;
     int k16 = K >> 4;
+    int k4  = K >> 2;
+    const float4* x4_all = reinterpret_cast<const float4*>(X);
+
+    // Cooperatively stage 32 x 16 = 512 floats (128 float4) of X per row in shared memory (1x global load for 8 warps)
+    __shared__ float4 s_x[MAX_M][128];
 
     float acc[MAX_M];
     #pragma unroll
     for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
 
-    for (int i = lane; i < k16; i += 32) {
-        uint4 w16 = ld_global_u4_ef(&wrow16[i]);
-        float2 f0 = fp8x2_e4m3_to_f32x2(static_cast<uint16_t>(w16.x));
-        float2 f1 = fp8x2_e4m3_to_f32x2(static_cast<uint16_t>(w16.x >> 16));
-        float2 f2 = fp8x2_e4m3_to_f32x2(static_cast<uint16_t>(w16.y));
-        float2 f3 = fp8x2_e4m3_to_f32x2(static_cast<uint16_t>(w16.y >> 16));
-        float2 f4 = fp8x2_e4m3_to_f32x2(static_cast<uint16_t>(w16.z));
-        float2 f5 = fp8x2_e4m3_to_f32x2(static_cast<uint16_t>(w16.z >> 16));
-        float2 f6 = fp8x2_e4m3_to_f32x2(static_cast<uint16_t>(w16.w));
-        float2 f7 = fp8x2_e4m3_to_f32x2(static_cast<uint16_t>(w16.w >> 16));
-        #pragma unroll
-        for (int m = 0; m < MAX_M; ++m) {
-            if (m < M) {
-                const float4* x4 = reinterpret_cast<const float4*>(X + static_cast<int64_t>(m) * K);
-                float4 x0 = __ldg(&x4[i * 4 + 0]);
-                float4 x1 = __ldg(&x4[i * 4 + 1]);
-                float4 x2 = __ldg(&x4[i * 4 + 2]);
-                float4 x3 = __ldg(&x4[i * 4 + 3]);
-                float s = fmaf(x0.x, f0.x, x0.y * f0.y);
-                s = fmaf(x0.z, f1.x, fmaf(x0.w, f1.y, s));
-                s = fmaf(x1.x, f2.x, fmaf(x1.y, f2.y, s));
-                s = fmaf(x1.z, f3.x, fmaf(x1.w, f3.y, s));
-                s = fmaf(x2.x, f4.x, fmaf(x2.y, f4.y, s));
-                s = fmaf(x2.z, f5.x, fmaf(x2.w, f5.y, s));
-                s = fmaf(x3.x, f6.x, fmaf(x3.y, f6.y, s));
-                s = fmaf(x3.z, f7.x, fmaf(x3.w, f7.y, s));
-                acc[m] += s;
+    for (int base = 0; base < k16; base += 32) {
+        int chunk16 = k16 - base;
+        if (chunk16 > 32) chunk16 = 32;
+        int chunk4 = chunk16 << 2;
+        int total4 = M * chunk4;
+        for (int idx = tid; idx < total4; idx += 256) {
+            int m = idx / chunk4;
+            int j = idx - m * chunk4;
+            s_x[m][j] = __ldg(&x4_all[static_cast<int64_t>(m) * k4 + (base << 2) + j]);
+        }
+        __syncthreads();
+
+        int i = base + lane;
+        if (valid_n && i < k16) {
+            uint4 w16 = ld_global_u4_ef(&wrow16[i]);
+            float2 f0 = fp8x2_e4m3_to_f32x2(static_cast<uint16_t>(w16.x));
+            float2 f1 = fp8x2_e4m3_to_f32x2(static_cast<uint16_t>(w16.x >> 16));
+            float2 f2 = fp8x2_e4m3_to_f32x2(static_cast<uint16_t>(w16.y));
+            float2 f3 = fp8x2_e4m3_to_f32x2(static_cast<uint16_t>(w16.y >> 16));
+            float2 f4 = fp8x2_e4m3_to_f32x2(static_cast<uint16_t>(w16.z));
+            float2 f5 = fp8x2_e4m3_to_f32x2(static_cast<uint16_t>(w16.z >> 16));
+            float2 f6 = fp8x2_e4m3_to_f32x2(static_cast<uint16_t>(w16.w));
+            float2 f7 = fp8x2_e4m3_to_f32x2(static_cast<uint16_t>(w16.w >> 16));
+            int l4 = lane << 2;
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < M) {
+                    float4 x0 = s_x[m][l4 + 0];
+                    float4 x1 = s_x[m][l4 + 1];
+                    float4 x2 = s_x[m][l4 + 2];
+                    float4 x3 = s_x[m][l4 + 3];
+                    float s = fmaf(x0.x, f0.x, x0.y * f0.y);
+                    s = fmaf(x0.z, f1.x, fmaf(x0.w, f1.y, s));
+                    s = fmaf(x1.x, f2.x, fmaf(x1.y, f2.y, s));
+                    s = fmaf(x1.z, f3.x, fmaf(x1.w, f3.y, s));
+                    s = fmaf(x2.x, f4.x, fmaf(x2.y, f4.y, s));
+                    s = fmaf(x2.z, f5.x, fmaf(x2.w, f5.y, s));
+                    s = fmaf(x3.x, f6.x, fmaf(x3.y, f6.y, s));
+                    s = fmaf(x3.z, f7.x, fmaf(x3.w, f7.y, s));
+                    acc[m] += s;
+                }
             }
         }
+        __syncthreads();
     }
 
+    if (!valid_n) return;
     float sc = (W_scale != nullptr) ? __bfloat162float(__ldg(&W_scale[n])) : 1.0f;
     #pragma unroll
     for (int m = 0; m < MAX_M; ++m) {
@@ -1904,57 +1926,79 @@ __global__ void __launch_bounds__(256) gemm_nvfp4_batch_kernel(
     bool  accumulate)
 {
     int warps_per_block = blockDim.x >> 5;
-    int wid  = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
+    int tid  = threadIdx.x;
+    int wid  = tid >> 5;
+    int lane = tid & 31;
 
     int n = blockIdx.x * warps_per_block + wid;
-    if (n >= N) return;
+    const bool valid_n = (n < N);
 
     int n_blocks16  = K >> 4;
+    int k4          = K >> 2;
     int num_k_tiles = (n_blocks16 + 3) >> 2;
-    const uint2*   wrow8 = reinterpret_cast<const uint2*>(W_packed + static_cast<int64_t>(n) * (K >> 1));
-    const uint8_t* srow  = SwizzledScale ? nullptr : (W_scale + static_cast<int64_t>(n) * n_blocks16);
+    const uint2*   wrow8 = valid_n ? reinterpret_cast<const uint2*>(W_packed + static_cast<int64_t>(n) * (K >> 1)) : nullptr;
+    const uint8_t* srow  = (SwizzledScale || !valid_n) ? nullptr : (W_scale + static_cast<int64_t>(n) * n_blocks16);
+    const float4*  x4_all = reinterpret_cast<const float4*>(X);
+
+    // Cooperatively stage 32 x 16 = 512 floats (128 float4) of X per row in shared memory (1x global load for 8 warps)
+    __shared__ float4 s_x[MAX_M][128];
 
     float acc[MAX_M];
     #pragma unroll
     for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
 
-    for (int blk = lane; blk < n_blocks16; blk += 32) {
-        uint2 wp = ld_global_u2_ef(&wrow8[blk]);
-        uint8_t s_byte = SwizzledScale
-            ? __ldg(&W_scale[nvfp4_sf_swizzle_idx(n, blk, num_k_tiles)])
-            : __ldg(&srow[blk]);
-        float bs = fp8_e4m3_to_f32(s_byte);
-        uint32_t lo = wp.x, hi = wp.y;
-        float2 f0 = e2m1x2_to_f32x2(static_cast<uint8_t>(lo));
-        float2 f1 = e2m1x2_to_f32x2(static_cast<uint8_t>(lo >> 8));
-        float2 f2 = e2m1x2_to_f32x2(static_cast<uint8_t>(lo >> 16));
-        float2 f3 = e2m1x2_to_f32x2(static_cast<uint8_t>(lo >> 24));
-        float2 f4 = e2m1x2_to_f32x2(static_cast<uint8_t>(hi));
-        float2 f5 = e2m1x2_to_f32x2(static_cast<uint8_t>(hi >> 8));
-        float2 f6 = e2m1x2_to_f32x2(static_cast<uint8_t>(hi >> 16));
-        float2 f7 = e2m1x2_to_f32x2(static_cast<uint8_t>(hi >> 24));
-        #pragma unroll
-        for (int m = 0; m < MAX_M; ++m) {
-            if (m < M) {
-                const float4* x4 = reinterpret_cast<const float4*>(X + static_cast<int64_t>(m) * K);
-                float4 x0 = __ldg(&x4[blk * 4 + 0]);
-                float4 x1 = __ldg(&x4[blk * 4 + 1]);
-                float4 x2 = __ldg(&x4[blk * 4 + 2]);
-                float4 x3 = __ldg(&x4[blk * 4 + 3]);
-                float bsum = fmaf(x0.x, f0.x, x0.y * f0.y);
-                bsum = fmaf(x0.z, f1.x, fmaf(x0.w, f1.y, bsum));
-                bsum = fmaf(x1.x, f2.x, fmaf(x1.y, f2.y, bsum));
-                bsum = fmaf(x1.z, f3.x, fmaf(x1.w, f3.y, bsum));
-                bsum = fmaf(x2.x, f4.x, fmaf(x2.y, f4.y, bsum));
-                bsum = fmaf(x2.z, f5.x, fmaf(x2.w, f5.y, bsum));
-                bsum = fmaf(x3.x, f6.x, fmaf(x3.y, f6.y, bsum));
-                bsum = fmaf(x3.z, f7.x, fmaf(x3.w, f7.y, bsum));
-                acc[m] = fmaf(bsum, bs, acc[m]);
+    for (int base = 0; base < n_blocks16; base += 32) {
+        int chunk16 = n_blocks16 - base;
+        if (chunk16 > 32) chunk16 = 32;
+        int chunk4 = chunk16 << 2;
+        int total4 = M * chunk4;
+        for (int idx = tid; idx < total4; idx += 256) {
+            int m = idx / chunk4;
+            int j = idx - m * chunk4;
+            s_x[m][j] = __ldg(&x4_all[static_cast<int64_t>(m) * k4 + (base << 2) + j]);
+        }
+        __syncthreads();
+
+        int blk = base + lane;
+        if (valid_n && blk < n_blocks16) {
+            uint2 wp = ld_global_u2_ef(&wrow8[blk]);
+            uint8_t s_byte = SwizzledScale
+                ? __ldg(&W_scale[nvfp4_sf_swizzle_idx(n, blk, num_k_tiles)])
+                : __ldg(&srow[blk]);
+            float bs = fp8_e4m3_to_f32(s_byte);
+            uint32_t lo = wp.x, hi = wp.y;
+            float2 f0 = e2m1x2_to_f32x2(static_cast<uint8_t>(lo));
+            float2 f1 = e2m1x2_to_f32x2(static_cast<uint8_t>(lo >> 8));
+            float2 f2 = e2m1x2_to_f32x2(static_cast<uint8_t>(lo >> 16));
+            float2 f3 = e2m1x2_to_f32x2(static_cast<uint8_t>(lo >> 24));
+            float2 f4 = e2m1x2_to_f32x2(static_cast<uint8_t>(hi));
+            float2 f5 = e2m1x2_to_f32x2(static_cast<uint8_t>(hi >> 8));
+            float2 f6 = e2m1x2_to_f32x2(static_cast<uint8_t>(hi >> 16));
+            float2 f7 = e2m1x2_to_f32x2(static_cast<uint8_t>(hi >> 24));
+            int l4 = lane << 2;
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < M) {
+                    float4 x0 = s_x[m][l4 + 0];
+                    float4 x1 = s_x[m][l4 + 1];
+                    float4 x2 = s_x[m][l4 + 2];
+                    float4 x3 = s_x[m][l4 + 3];
+                    float bsum = fmaf(x0.x, f0.x, x0.y * f0.y);
+                    bsum = fmaf(x0.z, f1.x, fmaf(x0.w, f1.y, bsum));
+                    bsum = fmaf(x1.x, f2.x, fmaf(x1.y, f2.y, bsum));
+                    bsum = fmaf(x1.z, f3.x, fmaf(x1.w, f3.y, bsum));
+                    bsum = fmaf(x2.x, f4.x, fmaf(x2.y, f4.y, bsum));
+                    bsum = fmaf(x2.z, f5.x, fmaf(x2.w, f5.y, bsum));
+                    bsum = fmaf(x3.x, f6.x, fmaf(x3.y, f6.y, bsum));
+                    bsum = fmaf(x3.z, f7.x, fmaf(x3.w, f7.y, bsum));
+                    acc[m] = fmaf(bsum, bs, acc[m]);
+                }
             }
         }
+        __syncthreads();
     }
 
+    if (!valid_n) return;
     float scale = inv_global_scale * out_scale;
     #pragma unroll
     for (int m = 0; m < MAX_M; ++m) {
@@ -2438,7 +2482,9 @@ inline void launch_gemm_f8(
             const float* Xm = X + static_cast<int64_t>(m0) * K;
             float*       Ym = Y + static_cast<int64_t>(m0) * N;
             dim3 grid((N + kWarpsPerBlock - 1) / kWarpsPerBlock, 1);
-            if (mb >= 2) {
+            if (mb >= 2 && mb <= 4) {
+                gemm_f8_e4m3_batch_kernel<4><<<grid, block, 0, stream>>>(Xm, W, W_scale, Ym, mb, N, K);
+            } else if (mb > 4) {
                 gemm_f8_e4m3_batch_kernel<8><<<grid, block, 0, stream>>>(Xm, W, W_scale, Ym, mb, N, K);
             } else {
                 gemm_f8_e4m3_kernel<<<grid, block, 0, stream>>>(Xm, W, W_scale, Ym, 1, N, K);
@@ -2464,7 +2510,16 @@ inline void launch_gemm_nvfp4(
             int mb = (M - m0 > 8) ? 8 : (M - m0);
             const float* Xm = X + static_cast<int64_t>(m0) * K;
             float*       Ym = Y + static_cast<int64_t>(m0) * N;
-            if (mb >= 2) {
+            if (mb >= 2 && mb <= 4) {
+                dim3 grid((N + kWarpsPerBlock - 1) / kWarpsPerBlock, 1);
+                if (swizzled_scale) {
+                    gemm_nvfp4_batch_kernel<4, true><<<grid, block, 0, stream>>>(
+                        Xm, W_packed, W_scale, Ym, mb, N, K, inv_global_scale, out_scale, accumulate);
+                } else {
+                    gemm_nvfp4_batch_kernel<4, false><<<grid, block, 0, stream>>>(
+                        Xm, W_packed, W_scale, Ym, mb, N, K, inv_global_scale, out_scale, accumulate);
+                }
+            } else if (mb > 4) {
                 dim3 grid((N + kWarpsPerBlock - 1) / kWarpsPerBlock, 1);
                 if (swizzled_scale) {
                     gemm_nvfp4_batch_kernel<8, true><<<grid, block, 0, stream>>>(

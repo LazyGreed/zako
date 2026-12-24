@@ -1,6 +1,6 @@
 [package]
 name = "zako-pack"
-version = "0.2.21"
+version = "0.2.22"
 edition = "2021"
 description = "Pure-Rust offline weight packer CLI for Zako (.g4fp4, .g4as, .g4vis, .q4iq)"
 license = "GPL-3.0-or-later"

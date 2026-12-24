@@ -401,7 +401,15 @@ public:
     float last_live_miss_rate = -1.0f;
     uint64_t joint_miss_samples = 0;
 
+    // Persistent pinned staging buffers for GDN Q8 prefix-cache restore (avoids per-restore cudaMallocHost)
+    float* gdn_restore_stage[2] = {nullptr, nullptr};
+    cudaEvent_t gdn_restore_ev[2] = {nullptr, nullptr};
+
     ~BlackwellLAMQEngine() {
+        for (int b = 0; b < 2; ++b) {
+            if (gdn_restore_ev[b]) { cudaEventDestroy(gdn_restore_ev[b]); gdn_restore_ev[b] = nullptr; }
+            if (gdn_restore_stage[b]) { cudaFreeHost(gdn_restore_stage[b]); gdn_restore_stage[b] = nullptr; }
+        }
         if (lamq_alloc_ledger().vram_allocs > 0) {
             if (joint_miss_samples > 0) {
                 fprintf(stderr, "[JOINT_SCHED shutdown] miss_samples=%llu last_post_swap_miss=%.3f last_live_miss=%.3f\n",
@@ -1432,7 +1440,6 @@ int main(int argc, char** argv) {
             int n_gen = std::max(1, std::min(req_max_new, eng.cache.max_seq - (int)pids.size()));
             auto tp0 = std::chrono::steady_clock::now();
             int tok = eng.prefill(pids, sp, token_counts, rng, active_grammar);
-            eng.adapt_hot_experts(20, 1, 0.20f, 1.05f);
             auto tp1 = std::chrono::steady_clock::now();
             if (tok < 0) {
                 printf("ERR prefill_failed\n");
@@ -1448,6 +1455,7 @@ int main(int argc, char** argv) {
             token_counts[tok]++;
             printf("T %d\n", tok);
             fflush(stdout);
+            eng.adapt_hot_experts(20, 1, 0.20f, 1.05f);
 
             auto is_stop_id = [&](int t) {
                 for (int sid : stop_ids) if (t == sid) return true;

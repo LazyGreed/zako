@@ -250,7 +250,12 @@ public:
         GLIMMER_CUDA_CHECK(cudaMalloc(&d_vis_embeds, static_cast<size_t>(vis_embeds_cap) * cfg.hidden_size * sizeof(float)));
     }
 
+    int32_t* d_topk64_ids  = nullptr;
+    float*   d_topk64_vals = nullptr;
+
     ~GlimmerEngine() {
+        if (d_topk64_ids)  { cudaFree(d_topk64_ids);  d_topk64_ids = nullptr; }
+        if (d_topk64_vals) { cudaFree(d_topk64_vals); d_topk64_vals = nullptr; }
         for (auto& kv : decode_graphs)  if (kv.second) cudaGraphExecDestroy(kv.second);
         for (auto& kv : batched_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
         decode_graphs.clear();
@@ -493,6 +498,7 @@ public:
         if (kv_mode == KvMode::FP8) {
             std::vector<uint8_t*> nk(cfg.num_layers, nullptr), nv(cfg.num_layers, nullptr);
             std::vector<float*>   nks(cfg.num_layers, nullptr), nvs(cfg.num_layers, nullptr);
+            std::vector<void*>    old_ptrs;
             for (int l = 0; l < cfg.num_layers; ++l) {
                 bool sliding = cfg.is_sliding_layer(l);
                 if (old_cap > 0 && sliding) {
@@ -512,10 +518,15 @@ public:
                     GLIMMER_CUDA_CHECK(cudaMemcpyAsync(nvs[l], slot_v_scales_fp8[slot][l], static_cast<size_t>(copy_len) * cfg.num_kv_heads * sizeof(float), cudaMemcpyDeviceToDevice, stream));
                 }
                 if (old_cap > 0 && !sliding) {
-                    if (copy_len > 0) GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
-                    cudaFree(slot_k_caches_fp8[slot][l]); cudaFree(slot_v_caches_fp8[slot][l]);
-                    cudaFree(slot_k_scales_fp8[slot][l]); cudaFree(slot_v_scales_fp8[slot][l]);
+                    old_ptrs.push_back(slot_k_caches_fp8[slot][l]);
+                    old_ptrs.push_back(slot_v_caches_fp8[slot][l]);
+                    old_ptrs.push_back(slot_k_scales_fp8[slot][l]);
+                    old_ptrs.push_back(slot_v_scales_fp8[slot][l]);
                 }
+            }
+            if (!old_ptrs.empty()) {
+                if (copy_len > 0) GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+                for (void* p : old_ptrs) cudaFree(p);
             }
             slot_k_caches_fp8[slot] = std::move(nk); slot_v_caches_fp8[slot] = std::move(nv);
             slot_k_scales_fp8[slot] = std::move(nks); slot_v_scales_fp8[slot] = std::move(nvs);
@@ -523,6 +534,7 @@ public:
             std::vector<__nv_bfloat16*> nk(cfg.num_layers, nullptr), nv(cfg.num_layers, nullptr);
             std::vector<uint8_t*> nkf4(cfg.num_layers, nullptr), nvf4(cfg.num_layers, nullptr);
             std::vector<uint8_t*> nks4(cfg.num_layers, nullptr), nvs4(cfg.num_layers, nullptr);
+            std::vector<void*>    old_ptrs;
             for (int l = 0; l < cfg.num_layers; ++l) {
                 if (cfg.is_sliding_layer(l)) {
                     if (old_cap > 0) {
@@ -548,17 +560,23 @@ public:
                         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(nvs4[l], slot_v_scales_fp4[slot][l], s_copy, cudaMemcpyDeviceToDevice, stream));
                     }
                     if (old_cap > 0) {
-                        if (copy_len > 0) GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
-                        cudaFree(slot_k_caches_fp4[slot][l]); cudaFree(slot_v_caches_fp4[slot][l]);
-                        cudaFree(slot_k_scales_fp4[slot][l]); cudaFree(slot_v_scales_fp4[slot][l]);
+                        old_ptrs.push_back(slot_k_caches_fp4[slot][l]);
+                        old_ptrs.push_back(slot_v_caches_fp4[slot][l]);
+                        old_ptrs.push_back(slot_k_scales_fp4[slot][l]);
+                        old_ptrs.push_back(slot_v_scales_fp4[slot][l]);
                     }
                 }
+            }
+            if (!old_ptrs.empty()) {
+                if (copy_len > 0) GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+                for (void* p : old_ptrs) cudaFree(p);
             }
             slot_k_caches[slot] = std::move(nk); slot_v_caches[slot] = std::move(nv);
             slot_k_caches_fp4[slot] = std::move(nkf4); slot_v_caches_fp4[slot] = std::move(nvf4);
             slot_k_scales_fp4[slot] = std::move(nks4); slot_v_scales_fp4[slot] = std::move(nvs4);
         } else {
             std::vector<__nv_bfloat16*> nk(cfg.num_layers, nullptr), nv(cfg.num_layers, nullptr);
+            std::vector<void*> old_ptrs;
             for (int l = 0; l < cfg.num_layers; ++l) {
                 bool sliding = cfg.is_sliding_layer(l);
                 if (old_cap > 0 && sliding) {
@@ -574,9 +592,13 @@ public:
                     GLIMMER_CUDA_CHECK(cudaMemcpyAsync(nv[l], slot_v_caches[slot][l], c_bytes, cudaMemcpyDeviceToDevice, stream));
                 }
                 if (old_cap > 0 && !sliding) {
-                    if (copy_len > 0) GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
-                    cudaFree(slot_k_caches[slot][l]); cudaFree(slot_v_caches[slot][l]);
+                    old_ptrs.push_back(slot_k_caches[slot][l]);
+                    old_ptrs.push_back(slot_v_caches[slot][l]);
                 }
+            }
+            if (!old_ptrs.empty()) {
+                if (copy_len > 0) GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+                for (void* p : old_ptrs) cudaFree(p);
             }
             slot_k_caches[slot] = std::move(nk); slot_v_caches[slot] = std::move(nv);
             if (slot == 0) {
@@ -1073,18 +1095,20 @@ public:
                     h_batch_vs_fp8_ptrs[base + b] = slot_v_scales_fp8[slots[b]][l];
                 }
             }
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                d_batch_k_fp8_ptrs_all, h_batch_k_fp8_ptrs.data(),
-                n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                d_batch_v_fp8_ptrs_all, h_batch_v_fp8_ptrs.data(),
-                n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                d_batch_ks_fp8_ptrs_all, h_batch_ks_fp8_ptrs.data(),
-                n_ptrs * sizeof(float*), cudaMemcpyHostToDevice, stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                d_batch_vs_fp8_ptrs_all, h_batch_vs_fp8_ptrs.data(),
-                n_ptrs * sizeof(float*), cudaMemcpyHostToDevice, stream));
+            const size_t pitch_p = stride * sizeof(void*);
+            const size_t width_p = static_cast<size_t>(B) * sizeof(void*);
+            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                d_batch_k_fp8_ptrs_all, pitch_p, h_batch_k_fp8_ptrs.data(), pitch_p,
+                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                d_batch_v_fp8_ptrs_all, pitch_p, h_batch_v_fp8_ptrs.data(), pitch_p,
+                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                d_batch_ks_fp8_ptrs_all, pitch_p, h_batch_ks_fp8_ptrs.data(), pitch_p,
+                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                d_batch_vs_fp8_ptrs_all, pitch_p, h_batch_vs_fp8_ptrs.data(), pitch_p,
+                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
         } else if (kv_mode == KvMode::NVFP4_MIXED) {
             for (int l = 0; l < cfg.num_layers; ++l) {
                 size_t base = static_cast<size_t>(l) * stride;
@@ -1102,24 +1126,26 @@ public:
                     }
                 }
             }
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                d_batch_k_ptrs_all, h_batch_k_ptrs.data(),
-                n_ptrs * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                d_batch_v_ptrs_all, h_batch_v_ptrs.data(),
-                n_ptrs * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                d_batch_k_fp4_ptrs_all, h_batch_k_fp4_ptrs.data(),
-                n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                d_batch_v_fp4_ptrs_all, h_batch_v_fp4_ptrs.data(),
-                n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                d_batch_ks_fp4_ptrs_all, h_batch_ks_fp4_ptrs.data(),
-                n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                d_batch_vs_fp4_ptrs_all, h_batch_vs_fp4_ptrs.data(),
-                n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
+            const size_t pitch_p = stride * sizeof(void*);
+            const size_t width_p = static_cast<size_t>(B) * sizeof(void*);
+            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                d_batch_k_ptrs_all, pitch_p, h_batch_k_ptrs.data(), pitch_p,
+                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                d_batch_v_ptrs_all, pitch_p, h_batch_v_ptrs.data(), pitch_p,
+                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                d_batch_k_fp4_ptrs_all, pitch_p, h_batch_k_fp4_ptrs.data(), pitch_p,
+                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                d_batch_v_fp4_ptrs_all, pitch_p, h_batch_v_fp4_ptrs.data(), pitch_p,
+                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                d_batch_ks_fp4_ptrs_all, pitch_p, h_batch_ks_fp4_ptrs.data(), pitch_p,
+                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                d_batch_vs_fp4_ptrs_all, pitch_p, h_batch_vs_fp4_ptrs.data(), pitch_p,
+                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
         } else {
             for (int l = 0; l < cfg.num_layers; ++l) {
                 size_t base = static_cast<size_t>(l) * stride;
@@ -1915,6 +1941,64 @@ public:
         launch_glimmer_argmax_batch(d_logits, d_am_out, M, cfg.vocab_size, stream);
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out, d_am_out, M * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    void topk64_rows(int M, int32_t* h_ids, float* h_vals) {
+        if (!d_topk64_ids) {
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_topk64_ids, static_cast<size_t>(DFlash2Assistant::kMaxDraftTokens) * 64 * sizeof(int32_t)));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_topk64_vals, static_cast<size_t>(DFlash2Assistant::kMaxDraftTokens) * 64 * sizeof(float)));
+        }
+        launch_glimmer_topk64(d_logits, d_topk64_ids, d_topk64_vals, M, cfg.vocab_size, stream);
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_ids, d_topk64_ids, static_cast<size_t>(M) * 64 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_vals, d_topk64_vals, static_cast<size_t>(M) * 64 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    static void build_target_top_probs_from_topk64(
+        const int32_t* ids,
+        const float* vals,
+        const SamplingParams& sp,
+        std::vector<std::pair<float, int32_t>>& out_probs)
+    {
+        out_probs.clear();
+        if (sp.temperature <= 1e-6f) {
+            out_probs.push_back({1.0f, ids[0]});
+            return;
+        }
+        const int k = (sp.top_k > 0 && sp.top_k < 64) ? sp.top_k : 64;
+        const float inv_t = 1.0f / sp.temperature;
+        out_probs.reserve(k);
+        for (int i = 0; i < k; ++i) {
+            out_probs.push_back({vals[i] * inv_t, ids[i]});
+        }
+        const float max_v = out_probs[0].first;
+        float sum = 0.0f;
+        for (auto& p : out_probs) {
+            p.first = std::exp(p.first - max_v);
+            sum += p.first;
+        }
+        if (sp.min_p > 0.0f && out_probs.size() > 1) {
+            const float min_keep = sp.min_p * out_probs[0].first;
+            size_t keep_mp = 1;
+            while (keep_mp < out_probs.size() && out_probs[keep_mp].first >= min_keep) {
+                ++keep_mp;
+            }
+            if (keep_mp < out_probs.size()) {
+                out_probs.resize(keep_mp);
+                sum = 0.0f;
+                for (const auto& p : out_probs) sum += p.first;
+            }
+        }
+        float cum = 0.0f;
+        size_t keep = out_probs.size();
+        for (size_t i = 0; i < out_probs.size(); ++i) {
+            out_probs[i].first /= sum;
+            cum += out_probs[i].first;
+            if (cum >= sp.top_p) { keep = i + 1; break; }
+        }
+        out_probs.resize(keep);
+        const float inv_cum = (cum > 0.0f) ? (1.0f / cum) : 1.0f;
+        for (auto& p : out_probs) p.first *= inv_cum;
     }
 
     template <typename EmitFn>
@@ -2808,8 +2892,11 @@ public:
                 int h_pos_Fs[DFlash2Assistant::kMaxDraftBatch];
                 int32_t block_ids[DFlash2Assistant::kMaxDraftTokens];
                 int32_t target_argmax[DFlash2Assistant::kMaxDraftTokens];
+                int32_t h_topk64_ids[DFlash2Assistant::kMaxDraftTokens * 64];
+                float   h_topk64_vals[DFlash2Assistant::kMaxDraftTokens * 64];
                 bool greedy_flags[DFlash2Assistant::kMaxDraftBatch];
                 bool all_greedy = true;
+                bool all_topk64_fast = true;
 
                 for (int s = 0; s < S; ++s) {
                     auto& as = active[s];
@@ -2819,9 +2906,14 @@ public:
                     h_slots[s]   = as.slot_id;
                     h_anchors[s] = as.last_tok;
                     h_pos_Fs[s]  = as.pos;
-                    greedy_flags[s] = (as.sp.temperature <= 1e-6f && as.sp.repetition_penalty == 1.0f &&
-                                       as.sp.presence_penalty == 0.0f && as.sp.frequency_penalty == 0.0f);
+                    const bool no_pen = (as.sp.repetition_penalty == 1.0f &&
+                                         as.sp.presence_penalty == 0.0f &&
+                                         as.sp.frequency_penalty == 0.0f);
+                    greedy_flags[s] = (as.sp.temperature <= 1e-6f && no_pen);
                     if (!greedy_flags[s]) all_greedy = false;
+                    if (!(no_pen && (as.sp.temperature <= 1e-6f || (as.sp.top_k > 0 && as.sp.top_k <= 64)))) {
+                        all_topk64_fast = false;
+                    }
                 }
 
                 // 1. Batched CUDA-graphed DFlash-2 draft proposal for all S slots (truncated to B verify tokens)
@@ -2849,9 +2941,11 @@ public:
                     forward_batched_decode(b_slots.data(), b_toks.data(), b_pos.data(), total_B, /*capture_dflash=*/true);
                 }
 
-                // 3. Logit extraction (argmax-only fast path if all greedy, else D2H copy)
+                // 3. Logit extraction (GPU argmax if all greedy, GPU topk64 if no-penalty top_k<=64, else full D2H)
                 if (all_greedy) {
                     argmax_rows(total_B, target_argmax);
+                } else if (all_topk64_fast) {
+                    topk64_rows(total_B, h_topk64_ids, h_topk64_vals);
                 } else {
                     GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                         h_logits.data(), d_logits,
@@ -2909,11 +3003,15 @@ public:
                         }
                     } else if (greedy_fast) {
                         for (int i = 0; i < B - 1; ++i) {
-                            const float* row = h_logits.data() + static_cast<size_t>(row_base + i) * cfg.vocab_size;
                             int32_t t_tok = 0;
-                            float best_v = row[0];
-                            for (int v = 1; v < cfg.vocab_size; ++v) {
-                                if (row[v] > best_v) { best_v = row[v]; t_tok = v; }
+                            if (all_topk64_fast) {
+                                t_tok = h_topk64_ids[(row_base + i) * 64];
+                            } else {
+                                const float* row = h_logits.data() + static_cast<size_t>(row_base + i) * cfg.vocab_size;
+                                float best_v = row[0];
+                                for (int v = 1; v < cfg.vocab_size; ++v) {
+                                    if (row[v] > best_v) { best_v = row[v]; t_tok = v; }
+                                }
                             }
                             bool eos_overridden = false;
                             if (is_eos_or_eot(t_tok) && should_guard_premature_eos(as)) {
@@ -2938,8 +3036,13 @@ public:
                         }
                     } else {
                         for (int i = 0; i < B - 1; ++i) {
-                            float* row = h_logits.data() + static_cast<size_t>(row_base + i) * cfg.vocab_size;
-                            build_target_top_probs(row, as.sp, as.counts, top_probs);
+                            if (all_topk64_fast) {
+                                const int off = (row_base + i) * 64;
+                                build_target_top_probs_from_topk64(h_topk64_ids + off, h_topk64_vals + off, as.sp, top_probs);
+                            } else {
+                                float* row = h_logits.data() + static_cast<size_t>(row_base + i) * cfg.vocab_size;
+                                build_target_top_probs(row, as.sp, as.counts, top_probs);
+                            }
                             auto [accepted, t_tok] = verify_draft_token_exact(top_probs, s_blk[i + 1], as.rng);
                             bool eos_overridden = false;
                             if (is_eos_or_eot(t_tok) && should_guard_premature_eos(as)) {
@@ -2972,14 +3075,23 @@ public:
                         if (all_greedy) {
                             bonus = target_argmax[row_base + B - 1];
                         } else if (greedy_fast) {
-                            const float* row = h_logits.data() + static_cast<size_t>(row_base + B - 1) * cfg.vocab_size;
-                            float best_v = row[0];
-                            for (int v = 1; v < cfg.vocab_size; ++v) {
-                                if (row[v] > best_v) { best_v = row[v]; bonus = v; }
+                            if (all_topk64_fast) {
+                                bonus = h_topk64_ids[(row_base + B - 1) * 64];
+                            } else {
+                                const float* row = h_logits.data() + static_cast<size_t>(row_base + B - 1) * cfg.vocab_size;
+                                float best_v = row[0];
+                                for (int v = 1; v < cfg.vocab_size; ++v) {
+                                    if (row[v] > best_v) { best_v = row[v]; bonus = v; }
+                                }
                             }
                         } else {
-                            float* row = h_logits.data() + static_cast<size_t>(row_base + B - 1) * cfg.vocab_size;
-                            build_target_top_probs(row, as.sp, as.counts, top_probs);
+                            if (all_topk64_fast) {
+                                const int off = (row_base + B - 1) * 64;
+                                build_target_top_probs_from_topk64(h_topk64_ids + off, h_topk64_vals + off, as.sp, top_probs);
+                            } else {
+                                float* row = h_logits.data() + static_cast<size_t>(row_base + B - 1) * cfg.vocab_size;
+                                build_target_top_probs(row, as.sp, as.counts, top_probs);
+                            }
                             bonus = sample_from_probs(top_probs, as.rng);
                         }
                         if (is_eos_or_eot(bonus) && should_guard_premature_eos(as)) bonus = resample_without_eos(row_base + B - 1, as, as.rng);

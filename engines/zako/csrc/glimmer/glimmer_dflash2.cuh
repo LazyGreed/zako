@@ -851,6 +851,58 @@ inline void launch_dflash2_topk16(
     dflash2_topk16_kernel<<<M, 256, 0, stream>>>(logits, out_ids, out_vals, M, V);
 }
 
+// Batched top-64 extraction per row on GPU: logits [M, V] -> top_ids [M, 64], top_vals [M, 64]
+// Replaces multi-MB full-vocab D2H logit copies + CPU linear scans for default top_k<=64 sampling.
+__global__ void glimmer_topk64_kernel(
+    const float* __restrict__ logits,   // [M, V]
+    int32_t*     __restrict__ out_ids,  // [M, 64]
+    float*       __restrict__ out_vals, // [M, 64]
+    int M, int V)
+{
+    int row = blockIdx.x;
+    if (row >= M) return;
+    int tid = threadIdx.x;
+    const float* lr = logits + static_cast<int64_t>(row) * V;
+
+    // Single coalesced pass over V: each thread keeps local top-2 (512 candidates across block)
+    float v0 = -1e30f, v1 = -1e30f;
+    int32_t i0 = 0, i1 = 0;
+    for (int i = tid; i < V; i += blockDim.x) {
+        float v = lr[i];
+        if (v > v0) { v1 = v0; i1 = i0; v0 = v; i0 = i; }
+        else if (v > v1) { v1 = v; i1 = i; }
+    }
+
+    __shared__ float s_v[512];
+    __shared__ int32_t s_i[512];
+    s_v[tid] = v0; s_i[tid] = i0;
+    s_v[tid + 256] = v1; s_i[tid + 256] = i1;
+    __syncthreads();
+
+    // Extract top-64 from 512 candidates in shared memory
+    if (tid == 0) {
+        for (int k = 0; k < 64; ++k) {
+            int best_j = k;
+            float best_v = s_v[k];
+            for (int j = k + 1; j < 512; ++j) {
+                if (s_v[j] > best_v) { best_v = s_v[j]; best_j = j; }
+            }
+            if (best_j != k) {
+                float tv = s_v[k]; s_v[k] = s_v[best_j]; s_v[best_j] = tv;
+                int32_t ti = s_i[k]; s_i[k] = s_i[best_j]; s_i[best_j] = ti;
+            }
+            out_ids[row * 64 + k]  = s_i[k];
+            out_vals[row * 64 + k] = s_v[k];
+        }
+    }
+}
+
+inline void launch_glimmer_topk64(
+    const float* logits, int32_t* out_ids, float* out_vals, int M, int V, cudaStream_t stream)
+{
+    glimmer_topk64_kernel<<<M, 256, 0, stream>>>(logits, out_ids, out_vals, M, V);
+}
+
 // Sequential Markov Walk on GPU for 15 draft positions (1 block, 256 threads = rank 256!)
 // proj_h: [15, 256] FP32 (hidden_projection(h_final[1..15]))
 // pred_cb: [V, 256] BF16, succ_cb: [V, 256] BF16

@@ -1235,7 +1235,7 @@ pub fn prune_historical_reasoning(
 }
 
 /// Resolve effective `think_budget` token cap for Gemma 4 (512/1024/2048/unlimited)
-/// and Qwen 4 (2048/8192/16384/32768) reasoning-effort tiers, then clamp to leave
+/// and Qwen 4 (512/1024/2048/4096) reasoning-effort tiers, then clamp to leave
 /// a monotonic 20% (`(max_tokens / 5).max(1)`) answer headroom when thinking is enabled.
 pub fn resolve_think_budget(
     is_gemma4: bool,
@@ -1288,11 +1288,11 @@ pub fn resolve_think_budget_for_model(
         },
         None => match normalize_reasoning_effort(effort) {
             Some("off") => 0,
-            Some("low") => 1024,
-            Some("medium") | None => 2048,
-            Some("high") => 4096,
-            Some("xhigh") => 8192,
-            Some(_) => 4096,
+            Some("low") => 512,
+            Some("medium") | None => 1024,
+            Some("high") => 2048,
+            Some("xhigh") => 4096,
+            Some(_) => 2048,
         },
     };
     // Monotonic 20% answer headroom (at least 1 token) across all max_tokens values.

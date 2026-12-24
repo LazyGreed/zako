@@ -467,8 +467,10 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                 continue;
             }
 
-            const char* pc_env = std::getenv("ZAKO_GEMMA4_PREFIX_CACHE");
-            const bool pc_enabled = (pc_env == nullptr) || (std::atoi(pc_env) != 0);
+            static const bool pc_enabled = []() {
+                const char* pc_env = std::getenv("ZAKO_GEMMA4_PREFIX_CACHE");
+                return (pc_env == nullptr) || (std::atoi(pc_env) != 0);
+            }();
             for (int i = 0; i < total_kv_slots; ++i) {
                 slot_prefix_caches[static_cast<size_t>(i)].enabled = pc_enabled;
             }

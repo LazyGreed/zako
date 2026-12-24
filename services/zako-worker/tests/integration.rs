@@ -2586,18 +2586,18 @@ fn gemma4_sampling_defaults_and_five_tier_think_budget_headroom() {
 
     // Qwen 4 tiered defaults under large max_tokens (aligned with docs/08-api-reference.md)
     assert_eq!(zako_worker::resolve_think_budget(false, false, Some("off"), None, 32768), 0);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("low"), None, 32768), 1024);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("medium"), None, 32768), 2048);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, None, None, 32768), 2048);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("high"), None, 32768), 4096);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("xhigh"), None, 32768), 8192);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("xhigh"), None, 65536), 8192);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("low"), None, 32768), 512);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("medium"), None, 32768), 1024);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, None, None, 32768), 1024);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("high"), None, 32768), 2048);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("xhigh"), None, 32768), 4096);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("xhigh"), None, 65536), 4096);
     assert_eq!(zako_worker::resolve_think_budget(false, true, Some("high"), Some(1500), 32768), 1500);
 
     // Qwen 4 headroom clamp under max_tokens=4096 (4096 - 819 = 3277)
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("low"), None, 4096), 1024);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("medium"), None, 4096), 2048);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("high"), None, 4096), 3277);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("low"), None, 4096), 512);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("medium"), None, 4096), 1024);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("high"), None, 4096), 2048);
     assert_eq!(zako_worker::resolve_think_budget(false, true, Some("xhigh"), None, 4096), 3277);
     assert_eq!(zako_worker::resolve_think_budget(false, true, Some("high"), Some(10000), 4096), 3277);
 }
@@ -2771,7 +2771,7 @@ async fn zkip_v1_forwards_gemma4_sampling_think_budget_in_think_and_seed() {
     let (m2, q_flags, q_req) = &recs[1];
     assert_eq!(m2, "qwen4-35b-a3b");
     assert_ne!(q_flags & zako_ipc::FLAG_IN_THINK, 0);
-    assert_eq!(q_req.think_budget, 3277);
+    assert_eq!(q_req.think_budget, 2048);
 }
 
 #[test]
