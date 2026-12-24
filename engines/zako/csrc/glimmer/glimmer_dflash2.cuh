@@ -879,21 +879,44 @@ __global__ void glimmer_topk64_kernel(
     s_v[tid + 256] = v1; s_i[tid + 256] = i1;
     __syncthreads();
 
-    // Extract top-64 from 512 candidates in shared memory
-    if (tid == 0) {
-        for (int k = 0; k < 64; ++k) {
-            int best_j = k;
-            float best_v = s_v[k];
-            for (int j = k + 1; j < 512; ++j) {
-                if (s_v[j] > best_v) { best_v = s_v[j]; best_j = j; }
-            }
-            if (best_j != k) {
-                float tv = s_v[k]; s_v[k] = s_v[best_j]; s_v[best_j] = tv;
-                int32_t ti = s_i[k]; s_i[k] = s_i[best_j]; s_i[best_j] = ti;
-            }
-            out_ids[row * 64 + k]  = s_i[k];
-            out_vals[row * 64 + k] = s_v[k];
+    // Warp-parallel top-64 extraction from 512 candidates in shared memory
+    __shared__ float s_wval[8];
+    __shared__ int32_t s_widx[8];
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    for (int k = 0; k < 64; ++k) {
+        float bv = s_v[tid];
+        int32_t bpos = tid;
+        float bv2 = s_v[tid + 256];
+        if (bv2 > bv) { bv = bv2; bpos = tid + 256; }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffff, bv, off);
+            int32_t op = __shfl_down_sync(0xffffffff, bpos, off);
+            if (ov > bv) { bv = ov; bpos = op; }
         }
+        if (lane == 0) {
+            s_wval[wid] = bv;
+            s_widx[wid] = bpos;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            float wv = (lane < 8) ? s_wval[lane] : -1e30f;
+            int32_t wp = (lane < 8) ? s_widx[lane] : 0;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_down_sync(0xffffffff, wv, off);
+                int32_t op = __shfl_down_sync(0xffffffff, wp, off);
+                if (ov > wv) { wv = ov; wp = op; }
+            }
+            if (lane == 0) {
+                out_ids[row * 64 + k]  = s_i[wp];
+                out_vals[row * 64 + k] = wv;
+                s_v[wp] = -1e30f;
+            }
+        }
+        __syncthreads();
     }
 }
 

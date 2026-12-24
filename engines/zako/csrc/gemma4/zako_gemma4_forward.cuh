@@ -224,14 +224,16 @@ inline bool Gemma4Engine::gemm_nvfp4_lt_blackwell(const ActT* X, const DeviceLin
 
 inline void Gemma4Engine::gemm_nvfp4_dispatch(const float* X, const DeviceLinearNVFP4& w, float* Y, int B) {
     const bool swiz_inplace = detail::engine_aux(this).nvfp4_scales.is_inplace(w.weight_scale);
-    if (B >= 16) {
+    if (apx_nvfp4_prefill && B >= 4) {
         int b_pad = (B + 15) & ~15;
-        if (apx_nvfp4_prefill && B >= 64 && b_pad <= chunk_cap) {
+        if (b_pad <= chunk_cap) {
             // Zero-remainder padded NVFP4 cublasLt: quantize_to_nvfp4_swiz handles B < b_pad via zero scales
             if (gemm_nvfp4_lt_blackwell<float>(X, w, Y, B, b_pad)) {
                 return;
             }
         }
+    }
+    if (B >= 16) {
         launch_f32_to_bf16(X, d_x_bf16, static_cast<int64_t>(B) * w.K, stream);
         launch_dequant_nvfp4_to_bf16(w.weight_packed, w.weight_scale, d_w_bf16, w.N, w.K, w.inv_global_scale, stream, swiz_inplace);
         float alpha = 1.0f, beta = 0.0f;
@@ -251,7 +253,7 @@ inline void Gemma4Engine::gemm_nvfp4_dispatch(const float* X, const DeviceLinear
 
 inline bool Gemma4Engine::gemm_nvfp4_bf16in_dispatch(const __nv_bfloat16* X_bf16, const DeviceLinearNVFP4& w, float* Y, int B, bool reuse_x_fp4) {
     int b_pad = (B + 15) & ~15;
-    if (apx_nvfp4_prefill && B >= 32 && b_pad <= ((chunk_cap + 15) & ~15)) {
+    if (apx_nvfp4_prefill && B >= 8 && b_pad <= ((chunk_cap + 15) & ~15)) {
         float* dst = (b_pad == B) ? Y : d_exp_y_pad;
         if (gemm_nvfp4_lt_blackwell<__nv_bfloat16>(X_bf16, w, dst, B, b_pad, reuse_x_fp4)) {
             if (dst != Y) {

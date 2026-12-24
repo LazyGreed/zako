@@ -1095,20 +1095,18 @@ public:
                     h_batch_vs_fp8_ptrs[base + b] = slot_v_scales_fp8[slots[b]][l];
                 }
             }
-            const size_t pitch_p = stride * sizeof(void*);
-            const size_t width_p = static_cast<size_t>(B) * sizeof(void*);
-            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                d_batch_k_fp8_ptrs_all, pitch_p, h_batch_k_fp8_ptrs.data(), pitch_p,
-                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                d_batch_v_fp8_ptrs_all, pitch_p, h_batch_v_fp8_ptrs.data(), pitch_p,
-                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                d_batch_ks_fp8_ptrs_all, pitch_p, h_batch_ks_fp8_ptrs.data(), pitch_p,
-                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                d_batch_vs_fp8_ptrs_all, pitch_p, h_batch_vs_fp8_ptrs.data(), pitch_p,
-                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                d_batch_k_fp8_ptrs_all, h_batch_k_fp8_ptrs.data(),
+                n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                d_batch_v_fp8_ptrs_all, h_batch_v_fp8_ptrs.data(),
+                n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                d_batch_ks_fp8_ptrs_all, h_batch_ks_fp8_ptrs.data(),
+                n_ptrs * sizeof(float*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                d_batch_vs_fp8_ptrs_all, h_batch_vs_fp8_ptrs.data(),
+                n_ptrs * sizeof(float*), cudaMemcpyHostToDevice, stream));
         } else if (kv_mode == KvMode::NVFP4_MIXED) {
             for (int l = 0; l < cfg.num_layers; ++l) {
                 size_t base = static_cast<size_t>(l) * stride;
@@ -1126,26 +1124,24 @@ public:
                     }
                 }
             }
-            const size_t pitch_p = stride * sizeof(void*);
-            const size_t width_p = static_cast<size_t>(B) * sizeof(void*);
-            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                d_batch_k_ptrs_all, pitch_p, h_batch_k_ptrs.data(), pitch_p,
-                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                d_batch_v_ptrs_all, pitch_p, h_batch_v_ptrs.data(), pitch_p,
-                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                d_batch_k_fp4_ptrs_all, pitch_p, h_batch_k_fp4_ptrs.data(), pitch_p,
-                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                d_batch_v_fp4_ptrs_all, pitch_p, h_batch_v_fp4_ptrs.data(), pitch_p,
-                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                d_batch_ks_fp4_ptrs_all, pitch_p, h_batch_ks_fp4_ptrs.data(), pitch_p,
-                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                d_batch_vs_fp4_ptrs_all, pitch_p, h_batch_vs_fp4_ptrs.data(), pitch_p,
-                width_p, cfg.num_layers, cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                d_batch_k_ptrs_all, h_batch_k_ptrs.data(),
+                n_ptrs * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                d_batch_v_ptrs_all, h_batch_v_ptrs.data(),
+                n_ptrs * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                d_batch_k_fp4_ptrs_all, h_batch_k_fp4_ptrs.data(),
+                n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                d_batch_v_fp4_ptrs_all, h_batch_v_fp4_ptrs.data(),
+                n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                d_batch_ks_fp4_ptrs_all, h_batch_ks_fp4_ptrs.data(),
+                n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                d_batch_vs_fp4_ptrs_all, h_batch_vs_fp4_ptrs.data(),
+                n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
         } else {
             for (int l = 0; l < cfg.num_layers; ++l) {
                 size_t base = static_cast<size_t>(l) * stride;
