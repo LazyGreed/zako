@@ -639,13 +639,19 @@ impl ClusterState {
     }
 
     /// Update per-(node, model) EWMA TTFT (ms) for Handoff-inspired latency-cost routing.
+    /// Ignores cold loads and >10s outliers so a single model load never poisons warm routing.
     pub fn record_node_ttft(&self, node_name: &str, model: &str, ttft_ms: f64) {
-        if !ttft_ms.is_finite() || ttft_ms <= 0.0 {
+        if !ttft_ms.is_finite() || ttft_ms <= 0.0 || ttft_ms > 10_000.0 {
             return;
         }
         let Ok(mut inner) = self.inner.write() else {
             return;
         };
+        if let Some(node) = inner.nodes.get(node_name) {
+            if node.is_model_loaded(model) == Some(false) {
+                return;
+            }
+        }
         let model_key = inner
             .nodes
             .get(node_name)

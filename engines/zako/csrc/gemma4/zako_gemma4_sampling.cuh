@@ -917,8 +917,8 @@ inline void sample_batch_slots(
             case SlotSampleMode::GPU_TOPK: {
                 const int64_t out_off = static_cast<int64_t>(b) * kTopKMax;
                 eng.build_dist_from_sorted_topk(
-                    eng.h_topk_vals.data() + out_off,
-                    eng.h_topk_idxs.data() + out_off,
+                    eng.h_topk_vals_pinned + out_off,
+                    eng.h_topk_idxs_pinned + out_off,
                     ref.sp->top_k, *ref.sp, *ref.scratch_dist);
                 h_out_tokens[b] = eng.sample_from_dist(*ref.scratch_dist, *ref.rng);
                 break;

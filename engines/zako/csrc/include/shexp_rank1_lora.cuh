@@ -143,7 +143,8 @@ struct ShExpRank1Lora {
         const float target = enabled ? eff_scale : 0.0f;
         if (target == cur_eff_scale) return;
         cur_eff_scale = target;
-        cudaMemcpyAsync(d_eff_scale, &cur_eff_scale, sizeof(float), cudaMemcpyHostToDevice, stream);
+        (void)stream;
+        cudaMemcpy(d_eff_scale, &cur_eff_scale, sizeof(float), cudaMemcpyHostToDevice);
     }
 
     bool active() const { return layer_mask != 0 && eff_scale != 0.0f; }

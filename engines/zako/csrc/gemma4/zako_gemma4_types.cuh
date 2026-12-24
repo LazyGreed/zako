@@ -565,7 +565,7 @@ public:
     uint8_t*       d_lm_head_q4    = nullptr;
     __half*        d_lm_head_scale = nullptr;
     // cuBLAS BF16 TensorCore Tiled FlashAttention scratch (~52 MB)
-    static constexpr int kFaQBlk = 512;
+    static constexpr int kFaQBlk = 256;
     static constexpr int kFaKBlk = 1024;
     __nv_bfloat16* d_fa_q_bf16 = nullptr;
     __nv_bfloat16* d_fa_k_bf16 = nullptr;

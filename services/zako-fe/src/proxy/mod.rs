@@ -2298,7 +2298,11 @@ impl<B: Body<Data = Bytes> + Unpin> Body for TranslatedSseBody<B> {
                         if !data.is_empty() && !self.ttft_recorded {
                             self.ttft_recorded = true;
                             if let Some((ref m, started)) = self.metrics {
-                                m.observe_upstream_ttft(started.elapsed());
+                                let ttft = started.elapsed();
+                                m.observe_upstream_ttft(ttft);
+                                if let Some(ref lease) = self.lease {
+                                    lease.observe_ttft_ms(ttft.as_secs_f64() * 1000.0);
+                                }
                             }
                         }
                         if !self.process_sse_bytes(data) {

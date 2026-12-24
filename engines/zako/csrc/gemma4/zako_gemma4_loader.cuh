@@ -129,6 +129,9 @@ inline Gemma4Engine::~Gemma4Engine() {
         if (p) cudaFree(p);
     }
     for (void* p : host_pinned_allocs) cudaFreeHost(p);
+    if (h_am_pinned) cudaFreeHost(h_am_pinned);
+    if (h_topk_vals_pinned) cudaFreeHost(h_topk_vals_pinned);
+    if (h_topk_idxs_pinned) cudaFreeHost(h_topk_idxs_pinned);
 }
 
 template <typename T>
