@@ -676,7 +676,7 @@
                         d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate, d_h, d_inj, d_h, 1, C, H);
                 }
             } else {
-                bool sh_overlapped = (is_verify && T >= 2 && T <= 16);
+                bool sh_overlapped = ((is_verify || is_batch_decode) && T >= 2 && T <= 16);
                 if (sh_overlapped) {
                     // Fork stream2 for Shared Expert (overlapped behind Router + MoE!)
                     CUDA_CHECK(cudaEventRecord(ev1, stream));
@@ -721,7 +721,7 @@
                 if (T == 1) {
                     lamq_router_shgate_gemv_u4_kernel<<<257, 128, 0, stream>>>(d_h_in, L.d_router_w, L.d_sh_gate_w, d_f32_b, H);
                     qwen4_moe_softmax_topk_fast_kernel<<<1, 32, 0, stream>>>(d_f32_b, d_f32_b + 256, d_topk_idx, d_topk_w, d_sh_gate, d_exp_counts + li * 256, 1);
-                } else if (is_verify) {
+                } else if (is_verify || (is_batch_decode && T <= 16)) {
                     if (T <= 8) {
                         lamq_router_shgate_gemm_t_u4_kernel<8><<<257, 128, 0, stream>>>(d_h_in, L.d_router_w, L.d_sh_gate_w, d_f32_b, H, T);
                     } else if (T <= 16) {
@@ -744,7 +744,7 @@
                 }
 
                 prof_end(ps_cur);
-                if (is_verify) {
+                if (is_verify || (is_batch_decode && T <= 16)) {
                     ps_cur = prof_begin(PC_MSORT);
                     int ntk = T * K_TOP;
                     launch_fwht_rht_bf16_in(d_h_in, L.gu.d_s_in, d_f32_a, T, H, stream);

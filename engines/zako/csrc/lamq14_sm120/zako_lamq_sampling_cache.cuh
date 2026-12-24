@@ -762,16 +762,16 @@
         CUDA_CHECK(cudaMemcpy(dst.ple_conv.data(), cache.ple_conv, 9 * CH * 2, cudaMemcpyDeviceToHost));
         const bool use_fp32_gdn = prefix_cache_gdn_use_fp32();
         dst.gdn_rec_q8_mode = !use_fp32_gdn;
-        float* gdn_stage[2] = {nullptr, nullptr};
-        cudaEvent_t gdn_ev[2] = {nullptr, nullptr};
         int gdn_ev_layer[2] = {-1, -1};
         const size_t gdn_layer_bytes = (size_t)32 * 128 * 128 * sizeof(float);
         if (!use_fp32_gdn) {
             for (int b = 0; b < 2; ++b) {
-                CUDA_CHECK(cudaMallocHost(&gdn_stage[b], gdn_layer_bytes));
-                CUDA_CHECK(cudaEventCreateWithFlags(&gdn_ev[b], cudaEventDisableTiming));
+                if (!gdn_restore_stage[b]) CUDA_CHECK(cudaMallocHost(&gdn_restore_stage[b], gdn_layer_bytes));
+                if (!gdn_restore_ev[b]) CUDA_CHECK(cudaEventCreateWithFlags(&gdn_restore_ev[b], cudaEventDisableTiming));
             }
         }
+        float** gdn_stage = gdn_restore_stage;
+        cudaEvent_t* gdn_ev = gdn_restore_ev;
         int stage_idx = 0;
         for (int g = 0; g < 40; ++g) {
             if (!cache.gdn_conv[g]) continue;
@@ -809,10 +809,6 @@
                         gdn_stage[b], dst.gdn_rec_q8[prev_g].data(), dst.gdn_rec_sc[prev_g].data(), 32, 128, 128);
                     gdn_ev_layer[b] = -1;
                 }
-            }
-            for (int b = 0; b < 2; ++b) {
-                if (gdn_ev[b]) CUDA_CHECK(cudaEventDestroy(gdn_ev[b]));
-                if (gdn_stage[b]) CUDA_CHECK(cudaFreeHost(gdn_stage[b]));
             }
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1500,12 +1496,51 @@
         }
         CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)B * H * 2, cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)B * H * 2, cudaMemcpyHostToDevice, stream));
-        run_body(B, 0, nullptr, true, false, false, 1, -1, 0, slots.data(), batch_pos.data());
-        CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, (size_t)B * sizeof(int), cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        bool all_greedy = true;
+        bool all_topk64 = (B <= MAX_VERIFY_T);
+        int max_k = 1;
         for (int b = 0; b < B; ++b) {
-            out[b] = sample_batch_row(b, *sps[b], *counts[b], *rngs[b], in_thinks[b], grammars[b]);
-            slot_caches[slots[b]].seen_tokens += 1;
+            const auto& sp = *sps[b];
+            const float eff_temp = sp.effective_temperature(in_thinks[b]);
+            const bool use_grammar = (grammars[b] != nullptr && grammars[b]->mode() != zako_grammar::GrammarMode::NONE);
+            const bool is_greedy = (!use_grammar && eff_temp <= 1e-6f && !sp.has_penalties());
+            if (!is_greedy) all_greedy = false;
+            if (!is_greedy) {
+                if (use_grammar || sp.has_penalties() || sp.top_k <= 0 || sp.top_k > lamq::kLamqTopKMax) {
+                    all_topk64 = false;
+                } else if (sp.top_k > max_k) {
+                    max_k = sp.top_k;
+                }
+            }
+        }
+        const int need_logits = all_greedy ? 0 : 1;
+        run_body(B, 0, nullptr, true, false, false, need_logits, -1, 0, slots.data(), batch_pos.data());
+        if (!all_greedy && all_topk64) {
+            run_gpu_topk64_batch(B, max_k);
+            CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, (size_t)B * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<CandProb> dist;
+            for (int b = 0; b < B; ++b) {
+                const auto& sp = *sps[b];
+                const float eff_temp = sp.effective_temperature(in_thinks[b]);
+                if (eff_temp <= 1e-6f) {
+                    out[b] = h_out_tok_pin[b];
+                } else {
+                    build_dist_from_sorted_topk(
+                        h_scand_v_pin + (size_t)b * max_k,
+                        h_scand_i_pin + (size_t)b * max_k,
+                        sp.top_k, sp, dist, in_thinks[b]);
+                    out[b] = sample_from_dist(dist, *rngs[b]);
+                }
+                slot_caches[slots[b]].seen_tokens += 1;
+            }
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, (size_t)B * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            for (int b = 0; b < B; ++b) {
+                out[b] = sample_batch_row(b, *sps[b], *counts[b], *rngs[b], in_thinks[b], grammars[b]);
+                slot_caches[slots[b]].seen_tokens += 1;
+            }
         }
         cache.seen_tokens = slot_caches[bound_slot].seen_tokens;
         cache.ple_p0 = slot_caches[bound_slot].ple_p0;

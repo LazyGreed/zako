@@ -675,7 +675,7 @@ public:
     bool gemm_nvfp4_lt_blackwell(const ActT* X, const DeviceLinearNVFP4& w, float* Y,
                                  int B_valid, int B_mult16, bool reuse_x_fp4 = false);
 
-    void gemm_nvfp4_dispatch(const float* X, const DeviceLinearNVFP4& w, float* Y, int B);
+    bool gemm_nvfp4_dispatch(const float* X, const DeviceLinearNVFP4& w, float* Y, int B, bool reuse_x_fp4 = false);
 
     bool gemm_nvfp4_bf16in_dispatch(const __nv_bfloat16* X_bf16, const DeviceLinearNVFP4& w,
                                     float* Y, int B, bool reuse_x_fp4 = false);

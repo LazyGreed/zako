@@ -222,14 +222,14 @@ inline bool Gemma4Engine::gemm_nvfp4_lt_blackwell(const ActT* X, const DeviceLin
 #endif
 }
 
-inline void Gemma4Engine::gemm_nvfp4_dispatch(const float* X, const DeviceLinearNVFP4& w, float* Y, int B) {
+inline bool Gemma4Engine::gemm_nvfp4_dispatch(const float* X, const DeviceLinearNVFP4& w, float* Y, int B, bool reuse_x_fp4) {
     const bool swiz_inplace = detail::engine_aux(this).nvfp4_scales.is_inplace(w.weight_scale);
     if (apx_nvfp4_prefill && B >= 4) {
         int b_pad = (B + 15) & ~15;
         if (b_pad <= chunk_cap) {
             // Zero-remainder padded NVFP4 cublasLt: quantize_to_nvfp4_swiz handles B < b_pad via zero scales
-            if (gemm_nvfp4_lt_blackwell<float>(X, w, Y, B, b_pad)) {
-                return;
+            if (gemm_nvfp4_lt_blackwell<float>(X, w, Y, B, b_pad, reuse_x_fp4)) {
+                return true;
             }
         }
     }
@@ -249,6 +249,7 @@ inline void Gemma4Engine::gemm_nvfp4_dispatch(const float* X, const DeviceLinear
     } else {
         launch_gemm_nvfp4(X, w.weight_packed, w.weight_scale, Y, B, w.N, w.K, w.inv_global_scale, 1.0f, false, stream, swiz_inplace);
     }
+    return false;
 }
 
 inline bool Gemma4Engine::gemm_nvfp4_bf16in_dispatch(const __nv_bfloat16* X_bf16, const DeviceLinearNVFP4& w, float* Y, int B, bool reuse_x_fp4) {
@@ -710,8 +711,8 @@ inline void Gemma4Engine::forward_device(
 
         // 7) Shared MLP branch (NVFP4 GeGLU; Tensor Core BF16 GEMM for B >= 16)
         launch_rmsnorm(d_h, dl.pre_ff_layernorm, d_h_norm, B, D, cfg.rms_norm_eps, 1.0f, stream);
-        gemm_nvfp4_dispatch(d_h_norm, dl.mlp_gate, d_mlp_gate, B);
-        gemm_nvfp4_dispatch(d_h_norm, dl.mlp_up, d_mlp_up, B);
+        const bool used_fp4_gu = gemm_nvfp4_dispatch(d_h_norm, dl.mlp_gate, d_mlp_gate, B, false);
+        gemm_nvfp4_dispatch(d_h_norm, dl.mlp_up, d_mlp_up, B, used_fp4_gu);
         {
             int n_act = B * dl.mlp_gate.N;
             geglu_tanh_kernel<<<(n_act + 255) / 256, 256, 0, stream>>>(d_mlp_gate, d_mlp_up, d_mlp_act, n_act);
@@ -895,19 +896,20 @@ inline void Gemma4Engine::forward_device(
                         B, cfg.vocab_size, D, cfg.final_logit_softcapping);
                 }
             } else {
-                for (int b = 0; b < B; ++b) {
+                for (int b0 = 0; b0 < B; b0 += 16) {
+                    const int nb = std::min(16, B - b0);
                     if (use_q4_lmhead) {
-                        lm_head_q4_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
-                            d_h_norm + static_cast<int64_t>(b) * D,
+                        lm_head_q4_softcap_batch_kernel<16><<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                            d_h_norm + static_cast<int64_t>(b0) * D,
                             d_lm_head_q4, d_lm_head_scale,
-                            d_logits + static_cast<int64_t>(b) * cfg.vocab_size,
-                            cfg.vocab_size, D, cfg.final_logit_softcapping);
+                            d_logits + static_cast<int64_t>(b0) * cfg.vocab_size,
+                            nb, cfg.vocab_size, D, cfg.final_logit_softcapping);
                     } else {
-                        lm_head_bf16_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
-                            d_h_norm + static_cast<int64_t>(b) * D,
+                        lm_head_bf16_softcap_batch_kernel<16><<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                            d_h_norm + static_cast<int64_t>(b0) * D,
                             d_embed_tokens,
-                            d_logits + static_cast<int64_t>(b) * cfg.vocab_size,
-                            cfg.vocab_size, D, cfg.final_logit_softcapping);
+                            d_logits + static_cast<int64_t>(b0) * cfg.vocab_size,
+                            nb, cfg.vocab_size, D, cfg.final_logit_softcapping);
                     }
                 }
             }
@@ -1594,8 +1596,8 @@ inline void launch_decode_batch_slots_kernels(
 
         // 7) Shared / Dense MLP branch (1x weight read via gemm_nvfp4_batch_kernel<8, SwizzledScale>)
         launch_rmsnorm(eng.d_h, dl.pre_ff_layernorm, eng.d_h_norm, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
-        eng.gemm_nvfp4_dispatch(eng.d_h_norm, dl.mlp_gate, eng.d_mlp_gate, B);
-        eng.gemm_nvfp4_dispatch(eng.d_h_norm, dl.mlp_up, eng.d_mlp_up, B);
+        const bool used_fp4_gu = eng.gemm_nvfp4_dispatch(eng.d_h_norm, dl.mlp_gate, eng.d_mlp_gate, B, false);
+        eng.gemm_nvfp4_dispatch(eng.d_h_norm, dl.mlp_up, eng.d_mlp_up, B, used_fp4_gu);
         {
             int n_act = B * dl.mlp_gate.N;
             geglu_tanh_kernel<<<(n_act + 255) / 256, 256, 0, eng.stream>>>(eng.d_mlp_gate, eng.d_mlp_up, eng.d_mlp_act, n_act);
