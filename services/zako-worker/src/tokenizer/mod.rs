@@ -698,7 +698,8 @@ pub fn apply_chat_template_with_options(
             Some("xhigh") => "xhigh",
             Some("off") => "off",
             // Qwen4 Jinja supports ('xhigh', 'high', 'low', 'off'); map 'medium' -> 'high' like Python EFFORT_ALIASES.
-            Some("medium") | Some("high") | None => "high",
+            Some("medium") => "low",
+        Some("high") | None => "high",
             Some(_) => "high",
         }
     };

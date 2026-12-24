@@ -26,6 +26,7 @@
         int start_in_think = -1;         // -1 auto-detect from prompt, 0 false, 1 true
         int64_t think_start_id = 248068; // Qwen4 <think>
         int64_t think_end_id = 248069;   // Qwen4 </think>
+        int64_t tool_call_id = 248058;   // Qwen4 <tool_call>
         int thinking_token_budget = default_thinking_token_budget(); // >0 forces </think> after N think tokens; 0 = unlimited
 
         float effective_temperature(bool in_think) const {
@@ -42,13 +43,13 @@
         }
         void update_think_state(bool& in_think, int64_t tok) const {
             if (tok == think_start_id) in_think = true;
-            else if (tok == think_end_id) in_think = false;
+            else if (tok == think_end_id || (tool_call_id >= 0 && tok == tool_call_id)) in_think = false;
         }
         mutable zako_think_guard::ThinkLoopGuard think_loop_guard;
         bool apply_think_budget(bool& in_think, int& think_tokens_generated, int64_t& tok) const {
             return zako_think_guard::apply_think_budget_guarded(
                 think_loop_guard, thinking_token_budget, think_start_id, think_end_id,
-                in_think, think_tokens_generated, tok);
+                in_think, think_tokens_generated, tok, tool_call_id);
         }
         bool has_penalties() const {
             return (presence_penalty != 0.0f) || (frequency_penalty != 0.0f) ||

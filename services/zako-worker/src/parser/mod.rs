@@ -73,6 +73,7 @@ pub struct ReasoningToolParser {
     emitted_any_tool_call: bool,
     accumulated_content: String,
     tool_schemas: std::collections::HashMap<String, Value>,
+    is_glimmer: bool,
 }
 
 impl ReasoningToolParser {
@@ -90,7 +91,16 @@ impl ReasoningToolParser {
             emitted_any_tool_call: false,
             accumulated_content: String::new(),
             tool_schemas: std::collections::HashMap::new(),
+            is_glimmer: false,
         }
+    }
+
+    pub fn with_glimmer_header(mut self, enabled: bool) -> Self {
+        self.is_glimmer = enabled;
+        if enabled && self.mode == ParserMode::Normal {
+            self.mode = ParserMode::InGlimmerHeader;
+        }
+        self
     }
 
     pub fn with_tool_schemas(mut self, tools: Option<&[Value]>) -> Self {
@@ -296,7 +306,16 @@ impl ReasoningToolParser {
                     }
 
                     if flush_all {
-                        out.content.push_str(&self.buf);
+                        let suppress_glimmer_prefix = self.is_glimmer && {
+                            let trimmed = self.buf.trim();
+                            !trimmed.is_empty()
+                                && ("to=self<|message|>".starts_with(trimmed)
+                                    || "to=user<|message|>".starts_with(trimmed)
+                                    || "to=commentary<|message|>".starts_with(trimmed))
+                        };
+                        if !suppress_glimmer_prefix {
+                            out.content.push_str(&self.buf);
+                        }
                         self.buf.clear();
                         break;
                     }
@@ -310,13 +329,18 @@ impl ReasoningToolParser {
                     break;
                 }
                 ParserMode::InThinkXml => {
-                    let close_tags = &[THINK_CLOSE, "<|im_end|>", "<turn|>", "<eos>"];
+                    let close_tags = &[THINK_CLOSE, TOOL_CALL_OPEN, "<|im_end|>", "<turn|>", "<eos>"];
                     if let Some((pos, tag)) = find_earliest_tag(&self.buf, close_tags) {
                         if pos > 0 {
                             out.reasoning.push_str(&self.buf[..pos]);
                         }
                         self.buf.drain(..pos + tag.len());
-                        self.mode = ParserMode::Normal;
+                        if tag == TOOL_CALL_OPEN {
+                            self.tool_buf.clear();
+                            self.mode = ParserMode::InToolCall;
+                        } else {
+                            self.mode = ParserMode::Normal;
+                        }
                         continue;
                     }
                     if flush_all {
@@ -973,5 +997,31 @@ mod glimmer_tests {
         let fin2 = p2.finish();
         out2.content.push_str(&fin2.content);
         assert_eq!(out2.content, " NEEDLE-84B482FA");
+    }
+
+    #[test]
+    fn glimmer_max_tokens_1_suppresses_partial_header() {
+        let mut p = ReasoningToolParser::new(false, false).with_glimmer_header(true);
+        let d1 = p.push(" to");
+        assert!(d1.content.is_empty());
+        assert!(d1.reasoning.is_empty());
+        let d2 = p.finish();
+        assert!(d2.content.is_empty(), "leaked header into content: {:?}", d2.content);
+        assert!(d2.reasoning.is_empty());
+    }
+
+    #[test]
+    fn in_think_xml_exits_implicitly_on_tool_call_open() {
+        let mut p = ReasoningToolParser::new(true, true);
+        let d1 = p.push("Checking workspace.<tool_call><function=list_dir></function></tool_call>");
+        let d2 = p.finish();
+        let reasoning = format!("{}{}", d1.reasoning, d2.reasoning);
+        let content = format!("{}{}", d1.content, d2.content);
+        let mut calls = d1.tool_calls;
+        calls.extend(d2.tool_calls);
+        assert_eq!(reasoning, "Checking workspace.");
+        assert!(content.is_empty());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "list_dir");
     }
 }

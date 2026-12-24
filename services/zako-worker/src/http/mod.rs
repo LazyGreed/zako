@@ -1288,11 +1288,11 @@ pub fn resolve_think_budget_for_model(
         },
         None => match normalize_reasoning_effort(effort) {
             Some("off") => 0,
-            Some("low") => 2048,
-            Some("medium") => 8192,
-            Some("high") | None => 16384,
-            Some("xhigh") => 32768,
-            Some(_) => 16384,
+            Some("low") => 1024,
+            Some("medium") | None => 2048,
+            Some("high") => 4096,
+            Some("xhigh") => 8192,
+            Some(_) => 4096,
         },
     };
     // Monotonic 20% answer headroom (at least 1 token) across all max_tokens values.
@@ -2269,6 +2269,7 @@ async fn handle_chat_completions(
             }
 
             let mut parser = ReasoningToolParser::new(starts_in_think, has_tools)
+                .with_glimmer_header(entry.is_glimmer() && thinking_enabled)
                 .with_tool_schemas(tools_for_parser.as_deref());
             let mut pending_toks: Vec<u32> = Vec::new();
             let mut pending_lps: Vec<zako_ipc::TokenLogprob> = Vec::new();
@@ -2705,8 +2706,9 @@ async fn handle_chat_completions(
         };
 
     let raw_text = tok.decode(&all_tokens, false).unwrap_or_default();
-    let mut parser =
-        ReasoningToolParser::new(starts_in_think, has_tools).with_tool_schemas(effective_tools.as_deref());
+    let mut parser = ReasoningToolParser::new(starts_in_think, has_tools)
+        .with_glimmer_header(entry.is_glimmer() && thinking_enabled)
+        .with_tool_schemas(effective_tools.as_deref());
     let mut parsed = parser.push(&raw_text);
     let tail = parser.finish();
     parsed.reasoning.push_str(&tail.reasoning);
@@ -3091,7 +3093,7 @@ async fn handle_completions(
         }
     };
 
-    let prompt_ids = match tok.encode(&req.prompt, false) {
+    let mut prompt_ids = match tok.encode(&req.prompt, false) {
         Ok(ids) => ids,
         Err(e) => {
             lease.release().await;
@@ -3099,6 +3101,13 @@ async fn handle_completions(
             return Err(e);
         }
     };
+    if entry.is_gemma4() && !req.prompt.starts_with("<bos>") {
+        if let Some(bos_id) = tok.token_to_id("<bos>") {
+            if prompt_ids.first().copied() != Some(bos_id) {
+                prompt_ids.insert(0, bos_id);
+            }
+        }
+    }
     let prompt_tokens = prompt_ids.len() as u32;
     let comp_context_window = entry.max_seq as u32;
     state

@@ -575,6 +575,34 @@
             CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_logits_spec_pin, (size_t)16 * VOCAB * sizeof(float), cudaHostAllocDefault, AllocCat::HOST_MISC));
         }
 
+        // 6b. Asynchronous page-cache prefetch for 40 per-layer safetensors + ple_ngram.bin
+        //     so OS readahead pipelines cold NVMe/WSL2 reads ahead of sequential Pass 1/2 mmaps.
+        {
+            std::vector<std::string> prefetch_paths;
+            prefetch_paths.reserve(41);
+            for (int i = 0; i < 40; ++i) {
+                char pbuf[64];
+                snprintf(pbuf, sizeof(pbuf), "/layer_%02d_packed.safetensors", i);
+                prefetch_paths.push_back(model_dir + pbuf);
+            }
+            prefetch_paths.push_back(model_dir + "/ple_ngram.bin");
+            constexpr int kPrefetchThreads = 4;
+            std::vector<std::thread> pthreads;
+            pthreads.reserve(kPrefetchThreads);
+            for (int t = 0; t < kPrefetchThreads; ++t) {
+                pthreads.emplace_back([&prefetch_paths, t]() {
+                    for (size_t idx = t; idx < prefetch_paths.size(); idx += kPrefetchThreads) {
+                        int fd = ::open(prefetch_paths[idx].c_str(), O_RDONLY);
+                        if (fd >= 0) {
+                            ::posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED);
+                            ::close(fd);
+                        }
+                    }
+                });
+            }
+            for (auto& th : pthreads) th.join();
+        }
+
         // 7. Pass 1: load ALL dense linears & steering for all 40 layers into VRAM first!
         int full_cnt = 0, gdn_cnt = 0;
         for (int i = 0; i < 40; ++i) {

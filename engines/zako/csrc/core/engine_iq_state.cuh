@@ -1405,6 +1405,7 @@ struct Qwen4IQEngine {
     struct SamplingParams {
         static constexpr int64_t TOK_THINK_START = 248068;
         static constexpr int64_t TOK_THINK_END   = 248069;
+        static constexpr int64_t TOK_TOOL_CALL   = 248058;
         static constexpr int     DEFAULT_THINKING_TOKEN_BUDGET = 65536;
         static int default_thinking_token_budget() {
             int b = DEFAULT_THINKING_TOKEN_BUDGET;
@@ -1455,13 +1456,13 @@ struct Qwen4IQEngine {
         }
         void update_think_state(bool& in_think, int64_t tok) const {
             if (tok == think_start_id)    in_think = true;
-            else if (tok == think_end_id) in_think = false;
+            else if (tok == think_end_id || tok == TOK_TOOL_CALL) in_think = false;
         }
         mutable zako_think_guard::ThinkLoopGuard think_loop_guard;
         bool apply_think_budget(bool& in_think, int& think_tokens_generated, int64_t& tok) const {
             return zako_think_guard::apply_think_budget_guarded(
                 think_loop_guard, thinking_token_budget, think_start_id, think_end_id,
-                in_think, think_tokens_generated, tok);
+                in_think, think_tokens_generated, tok, TOK_TOOL_CALL);
         }
         bool is_greedy() const {
             const float max_t = (think_temperature >= 0.0f)

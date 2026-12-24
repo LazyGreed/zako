@@ -359,6 +359,24 @@ pub fn anthropic_to_openai_request(payload: &Value) -> Value {
         }
     }
 
+    if let Some(thinking) = payload.get("thinking") {
+        openai_req.insert("thinking".into(), thinking.clone());
+    }
+    if let Some(effort) = payload
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            payload
+                .get("output_config")
+                .and_then(|v| v.get("effort"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+    {
+        openai_req.insert("reasoning_effort".into(), json!(effort));
+    }
+
     Value::Object(openai_req)
 }
 
@@ -901,5 +919,30 @@ mod tests {
         );
         assert_eq!(all[all.len() - 2].data["delta"]["stop_reason"], "tool_use");
         assert_eq!(all[all.len() - 2].data["usage"]["output_tokens"], 7);
+    }
+
+    #[test]
+    fn anthropic_request_forwards_thinking_and_effort() {
+        let req = json!({
+            "model": "qwen4-35b-a3b",
+            "max_tokens": 2048,
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "output_config": {"effort": "low"}
+        });
+        let out = anthropic_to_openai_request(&req);
+        assert_eq!(out["thinking"]["type"], "enabled");
+        assert_eq!(out["thinking"]["budget_tokens"], 1024);
+        assert_eq!(out["reasoning_effort"], "low");
+
+        let req2 = json!({
+            "model": "qwen4-35b-a3b",
+            "max_tokens": 2048,
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "medium",
+            "output_config": {"effort": "high"}
+        });
+        let out2 = anthropic_to_openai_request(&req2);
+        assert_eq!(out2["reasoning_effort"], "medium");
     }
 }

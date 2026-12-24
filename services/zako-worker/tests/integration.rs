@@ -456,7 +456,7 @@ fn chat_templates_gemma_and_qwen() {
         None,
         true,
     );
-    assert!(q_med.contains("Reasoning effort is set to high."));
+    assert!(q_med.contains("Reasoning effort is set to low."));
     assert!(q_med_starts);
     let (q_xhigh, q_xhigh_starts) = apply_chat_template_with_options(
         "qwen4-35b-a3b",
@@ -2584,19 +2584,19 @@ fn gemma4_sampling_defaults_and_five_tier_think_budget_headroom() {
     assert_eq!(zako_worker::resolve_think_budget(true, true, Some("high"), Some(1000), 4096), 1000);
     assert_eq!(zako_worker::resolve_think_budget(true, true, Some("high"), Some(10000), 4096), 3277);
 
-    // Qwen 4 tiered defaults under large max_tokens (32768 -> headroom cap 26215; 65536 -> 52429)
+    // Qwen 4 tiered defaults under large max_tokens (aligned with docs/08-api-reference.md)
     assert_eq!(zako_worker::resolve_think_budget(false, false, Some("off"), None, 32768), 0);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("low"), None, 32768), 2048);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("medium"), None, 32768), 8192);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("high"), None, 32768), 16384);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, None, None, 32768), 16384);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("xhigh"), None, 32768), 26215);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("xhigh"), None, 65536), 32768);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("low"), None, 32768), 1024);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("medium"), None, 32768), 2048);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, None, None, 32768), 2048);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("high"), None, 32768), 4096);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("xhigh"), None, 32768), 8192);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("xhigh"), None, 65536), 8192);
     assert_eq!(zako_worker::resolve_think_budget(false, true, Some("high"), Some(1500), 32768), 1500);
 
-    // Qwen 4 headroom clamp under max_tokens=4096 (4096 - max(256, 819) = 3277)
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("low"), None, 4096), 2048);
-    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("medium"), None, 4096), 3277);
+    // Qwen 4 headroom clamp under max_tokens=4096 (4096 - 819 = 3277)
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("low"), None, 4096), 1024);
+    assert_eq!(zako_worker::resolve_think_budget(false, true, Some("medium"), None, 4096), 2048);
     assert_eq!(zako_worker::resolve_think_budget(false, true, Some("high"), None, 4096), 3277);
     assert_eq!(zako_worker::resolve_think_budget(false, true, Some("xhigh"), None, 4096), 3277);
     assert_eq!(zako_worker::resolve_think_budget(false, true, Some("high"), Some(10000), 4096), 3277);

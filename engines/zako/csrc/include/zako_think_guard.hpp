@@ -108,7 +108,8 @@ inline bool apply_think_budget_guarded(
     int64_t think_end_id,
     bool& in_think,
     int& think_tokens_generated,
-    int64_t& tok
+    int64_t& tok,
+    int64_t tool_call_id = -1
 ) {
     if (think_tokens_generated == 0 && !guard.recent.empty()) {
         guard.reset();
@@ -122,7 +123,7 @@ inline bool apply_think_budget_guarded(
     if (tok == think_start_id) {
         in_think = true;
         guard.reset();
-    } else if (tok == think_end_id) {
+    } else if (tok == think_end_id || (tool_call_id >= 0 && tok == tool_call_id)) {
         in_think = false;
         guard.reset();
     } else if (in_think) {

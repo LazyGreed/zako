@@ -737,7 +737,7 @@ class EngineWorker:
             seed = sampling.get("seed")
             cmd0 = Path(self.cmd[0]).name.lower() if self.cmd else ""
             supports_think_temp = ("qwen4_fast" not in cmd0 or "qwen4_fast_iq" in cmd0)
-            supports_think_budget = ("lamq" not in cmd0) and ("qwen4_fast" not in cmd0 or "qwen4_fast_iq" in cmd0)
+            supports_think_budget = ("qwen4_fast" not in cmd0 or "qwen4_fast_iq" in cmd0)
             has_nonzero_temp = temp > 0.0 or (
                 supports_think_temp and think_temp is not None and think_temp > 0.0
             )
