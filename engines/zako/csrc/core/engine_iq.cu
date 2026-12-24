@@ -298,6 +298,8 @@ int main(int argc, char** argv) {
     bool ipc_mux = false;
     std::string ipc_uds_path = "";
     std::string vision_path  = "";
+    std::string lora_path    = "";
+    float lora_scale         = 1.0f;
     int max_slots = 1;
     int max_parked_slots = 0;
     if (const char* env_ps = std::getenv("ZAKO_MAX_PARKED_SLOTS"); env_ps && env_ps[0] != '\0') {
@@ -334,6 +336,8 @@ int main(int argc, char** argv) {
         else if (a == "--ipc-batch")       ipc_batch = true;
         else if (a == "--ipc-uds")         ipc_uds_path = next();
         else if (a == "--vision")          vision_path  = next();
+        else if (a == "--lora")            lora_path    = next();
+        else if (a == "--lora-scale")      lora_scale   = std::stof(next());
         else if (a == "--max-slots")       max_slots    = std::max(1, std::min(Qwen4IQEngine::MAX_BATCH_SLOTS, std::stoi(next())));
         else if (a == "--max-parked-slots") max_parked_slots = std::max(0, std::min(48, std::stoi(next())));
         else if (a == "--bench-batch")     bench_batch  = std::max(1, std::min(Qwen4IQEngine::MAX_BATCH_SLOTS, std::stoi(next())));
@@ -453,6 +457,12 @@ int main(int argc, char** argv) {
                 ple_path = chosen;
                 fprintf(stderr, "[zako-core] Auto-discovered PLE GGUF: %s\n", ple_path.c_str());
             }
+        }
+    }
+    if (!lora_path.empty()) {
+        if (!eng.shexp_lora.load(lora_path, lora_scale)) {
+            fprintf(stderr, "[zako-core] Failed to load --lora %s\n", lora_path.c_str());
+            return 1;
         }
     }
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);

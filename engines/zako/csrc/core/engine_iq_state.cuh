@@ -10,6 +10,7 @@
 #include <cstring>
 #include <vector>
 #include <cuda_bf16.h>
+#include "../include/shexp_rank1_lora.cuh"
 
 // Checked per-request slot views for the QSA indexer scratch. One layer owns
 // `slots` request windows. Request 0 keeps the historical full-capacity layout
@@ -649,6 +650,7 @@ struct Qwen4IQEngine {
     std::vector<int> slot_kv_reserved_pages;
 
     ~Qwen4IQEngine() {
+        shexp_lora.release();
         for (auto& kv : kv_dynamic_slabs_owned) {
             if (kv.second.is_async_vram) {
                 if (kv.second.data_ptr) cudaFreeAsync(kv.second.data_ptr, stream);
@@ -1019,6 +1021,7 @@ struct Qwen4IQEngine {
     uint32_t* d_exp_hist = nullptr; // optional [40, 256] frequency profile recorder
     block_q8_1* d_moe_inter_q8 = nullptr;
     __nv_bfloat16 *d_sh_g = nullptr, *d_sh_u = nullptr, *d_sh_act = nullptr, *d_sh_out = nullptr;
+    zako_lora::ShExpRank1Lora shexp_lora;
     float* d_sh_gate_f32 = nullptr;
 
     float* d_lm_part_v = nullptr;

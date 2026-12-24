@@ -1279,6 +1279,14 @@ pub fn build_engine_args_in(
         args.push("--vision".to_string());
         args.push(vision_path.to_string_lossy().into_owned());
     }
+    if let Some(lora_path) = &entry.lora {
+        args.push("--lora".to_string());
+        args.push(lora_path.to_string_lossy().into_owned());
+        if let Some(scale) = entry.lora_scale {
+            args.push("--lora-scale".to_string());
+            args.push(format!("{scale}"));
+        }
+    }
 
     let native_slots = entry.max_slots.clamp(2, 8);
     args.push("--max-seq".to_string());

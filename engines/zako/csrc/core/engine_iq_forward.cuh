@@ -1161,6 +1161,7 @@ inline void Qwen4IQEngine::run_layer_shared_expert_canonical(
     }
     k_swiglu_512_to_q8<<<dim3(B, 16), 32, 0, stream>>>(d_sh_g, d_sh_u, d_sh_act, need_dense_q8 ? d_q8_512 : nullptr);
     matmul_iq(lw.moe_sh_d, d_sh_act, need_dense_q8 ? d_q8_512 : nullptr, d_sh_out, B, false, false, exact_path);
+    shexp_lora.apply_act_bf16_to_bf16(l, d_sh_act, d_sh_out, B, stream);
 
     if (include_lamq_pre && use_lamq && B <= LAMQ_CHUNK_B) {
         k_lamq_rht_in_2048_rev<<<B, 256, 0, stream>>>(

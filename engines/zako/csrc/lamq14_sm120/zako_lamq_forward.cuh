@@ -647,6 +647,7 @@
                 qwen4_sh_swiglu_fwht512_sm120_kernel<<<1, 256, 0, stream2>>>(d_bf16_c2, d_bf16_d2, L.sh_down.d_s_in, d_f32_a2);
                 lamq_lm8_gemv_u4_kernel<float><<<H / 8, 256, 0, stream2>>>(
                     d_f32_a2, (const uint8_t*)L.sh_down.d_codes, L.sh_down.d_scales, L.sh_down.d_lut, d_f32_c, H, 512);
+                shexp_lora.apply_swiglu_bf16_to_f32(li, d_bf16_c2, d_bf16_d2, d_f32_c, 1, stream2);
 
                 // Stream 1: Fused Router(256)+ShGate(1) -> SoftmaxTop8 -> GU -> FusedMid -> DN(64r) -> DN_RHT
                 lamq_router_shgate_gemv_u4_kernel<<<257, 128, 0, stream>>>(d_h_in, L.d_router_w, L.d_sh_gate_w, d_f32_b, H);
@@ -700,9 +701,11 @@
                         if (L.sh_down.fmt != FMT_NVFP4R) {
                             qwen4_sh_swiglu_fwht512_batched_sm120_kernel<float><<<T, 256, 0, stream2>>>(d_bf16_c2, d_bf16_d2, L.sh_down.d_s_in, d_f32_a2);
                             dispatch_dense_batched<float, 8>(L.sh_down, d_bf16_c2, d_f32_c, T, stream2, d_f32_a2, true);
+                            shexp_lora.apply_swiglu_bf16_to_f32(li, d_bf16_c2, d_bf16_d2, d_f32_c, T, stream2);
                         } else {
                             qwen4_swiglu_pair_sm120_kernel<<<(T * 512 + 255) / 256, 256, 0, stream2>>>(d_bf16_c2, d_bf16_d2, d_bf16_c2, T * 512);
                             dispatch_dense_batched<float, 8>(L.sh_down, d_bf16_c2, d_f32_c, T, stream2, d_f32_a2);
+                            shexp_lora.apply_act_bf16_to_f32(li, d_bf16_c2, d_f32_c, T, stream2);
                         }
                     } else {
                         dispatch_dense_batched<__nv_bfloat16, 16>(L.sh_gate, d_h_in, d_bf16_c2, T, stream2, d_f32_a2);
@@ -710,9 +713,11 @@
                         if (L.sh_down.fmt != FMT_NVFP4R) {
                             qwen4_sh_swiglu_fwht512_batched_sm120_kernel<float><<<T, 256, 0, stream2>>>(d_bf16_c2, d_bf16_d2, L.sh_down.d_s_in, d_f32_a2);
                             dispatch_dense_batched<float, 16>(L.sh_down, d_bf16_c2, d_f32_c, T, stream2, d_f32_a2, true);
+                            shexp_lora.apply_swiglu_bf16_to_f32(li, d_bf16_c2, d_bf16_d2, d_f32_c, T, stream2);
                         } else {
                             qwen4_swiglu_pair_sm120_kernel<<<(T * 512 + 255) / 256, 256, 0, stream2>>>(d_bf16_c2, d_bf16_d2, d_bf16_c2, T * 512);
                             dispatch_dense_batched<float, 16>(L.sh_down, d_bf16_c2, d_f32_c, T, stream2, d_f32_a2);
+                            shexp_lora.apply_act_bf16_to_f32(li, d_bf16_c2, d_f32_c, T, stream2);
                         }
                     }
                     CUDA_CHECK(cudaEventRecord(ev2, stream2));
@@ -723,9 +728,11 @@
                     if (T > 8 && L.sh_down.fmt != FMT_NVFP4R) {
                         qwen4_sh_swiglu_fwht512_batched_sm120_kernel<__nv_bfloat16><<<T, 256, 0, stream>>>(d_bf16_c, d_bf16_d, L.sh_down.d_s_in, d_bf16_a);
                         run_dense_tc<float>(L.sh_down, d_bf16_c, d_f32_c, T, true);
+                        shexp_lora.apply_swiglu_bf16_to_f32(li, d_bf16_c, d_bf16_d, d_f32_c, T, stream);
                     } else {
                         qwen4_swiglu_pair_sm120_kernel<<<(T * 512 + 255) / 256, 256, 0, stream>>>(d_bf16_c, d_bf16_d, d_bf16_c, T * 512);
                         run_dense_f32out(L.sh_down, d_bf16_c, d_f32_c, T);
+                        shexp_lora.apply_act_bf16_to_f32(li, d_bf16_c, d_f32_c, T, stream);
                     }
                     prof_end(ps_cur);
                 }

@@ -187,6 +187,10 @@ pub struct ModelPoolEntry {
     #[serde(default)]
     pub dflash: Option<PathBuf>,
     #[serde(default)]
+    pub lora: Option<PathBuf>,
+    #[serde(default)]
+    pub lora_scale: Option<f32>,
+    #[serde(default)]
     pub extra_args: Vec<String>,
     #[serde(default)]
     pub supports_vision: Option<bool>,

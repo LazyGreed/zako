@@ -35,6 +35,7 @@
 #include "lamq_moe_ptr_sm120.cuh"
 #include "qwen4_ops_sm120.cuh"
 #include "../include/gdn_state_quant.h"
+#include "../include/shexp_rank1_lora.cuh"
 #include "ple_embed_cpu.hpp"
 #include "lamq_alloc_ledger.hpp"
 #include "lamq_shared_kv_pool.hpp"
@@ -405,7 +406,10 @@ public:
     float* gdn_restore_stage[2] = {nullptr, nullptr};
     cudaEvent_t gdn_restore_ev[2] = {nullptr, nullptr};
 
+    zako_lora::ShExpRank1Lora shexp_lora;
+
     ~BlackwellLAMQEngine() {
+        shexp_lora.release();
         for (int b = 0; b < 2; ++b) {
             if (gdn_restore_ev[b]) { cudaEventDestroy(gdn_restore_ev[b]); gdn_restore_ev[b] = nullptr; }
             if (gdn_restore_stage[b]) { cudaFreeHost(gdn_restore_stage[b]); gdn_restore_stage[b] = nullptr; }
@@ -482,6 +486,8 @@ int main(int argc, char** argv) {
     bool debug_norms = false;
     bool do_profile = false;
     std::string dflash_path = "";
+    std::string lora_path;
+    float lora_scale = 1.0f;
     std::string spec_mode = "nospec";
     std::string dump_dflash_train_path = "";
     std::string dump_embed_head_dir = "";
@@ -549,6 +555,8 @@ int main(int argc, char** argv) {
         else if (a == "--debug-norms") debug_norms = true;
         else if (a == "--profile") do_profile = true;
         else if (a == "--dflash" && i + 1 < argc) dflash_path = argv[++i];
+        else if (a == "--lora" && i + 1 < argc) lora_path = argv[++i];
+        else if (a == "--lora-scale" && i + 1 < argc) lora_scale = std::stof(argv[++i]);
         else if (a == "--dump-dflash-train" && i + 1 < argc) dump_dflash_train_path = argv[++i];
         else if (a == "--dump-embed-head" && i + 1 < argc) dump_embed_head_dir = argv[++i];
         else if (a == "--spec-mode" && i + 1 < argc) spec_mode = argv[++i];
@@ -671,6 +679,12 @@ int main(int argc, char** argv) {
     }
     eng.disable_adapt = (adapt_mode < 0);
     eng.preserve_exp_counts = !dump_cme_trace_path.empty();
+    if (!lora_path.empty()) {
+        if (!eng.shexp_lora.load(lora_path, lora_scale)) {
+            fprintf(stderr, "[zako-lamq] Failed to load --lora %s\n", lora_path.c_str());
+            return 1;
+        }
+    }
     eng.load(model_dir, max_seq, vram_target_mib, gu_ratio, dflash_path,
              (max_slots == 1) && ((spec_mode != "nospec") || serve_stdin || !ipc_uds_path.empty() || self_test_rollback),
              kv_mode, max_slots, host_kv_cap_mib);

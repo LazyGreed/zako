@@ -28,7 +28,7 @@ endif
 CXXFLAGS_LAMQ14 ?= -O3 -std=c++17 -march=native -pthread
 
 CORE_DEPS := csrc/core/engine_iq.cu $(wildcard csrc/core/engine_iq_*.cuh) $(wildcard csrc/core/kernels_iq_*.cuh) \
-             csrc/core/engine_contracts.hpp \
+             csrc/core/engine_contracts.hpp csrc/include/shexp_rank1_lora.cuh \
              csrc/core/fp8_weight_cache.hpp \
              csrc/core/interactive_prefill.hpp csrc/core/qwen_batch_ipc.hpp \
              csrc/core/cpu_cold_moe.hpp \
@@ -44,7 +44,7 @@ CORE_DEPS := csrc/core/engine_iq.cu $(wildcard csrc/core/engine_iq_*.cuh) $(wild
              csrc/include/adaptive_spec_controller.hpp
 
 LAMQ14_DEPS := csrc/include/gdn_state_quant.h csrc/lamq14_sm120/zako_lamq.cu $(wildcard csrc/lamq14_sm120/zako_lamq_*.cuh) \
-               csrc/core/engine_contracts.hpp \
+               csrc/core/engine_contracts.hpp csrc/include/shexp_rank1_lora.cuh \
                csrc/lamq14_sm120/lamq_kernels_sm120.cuh \
                csrc/lamq14_sm120/lamq_extra_kernels_sm120.cuh \
                csrc/lamq14_sm120/lamq_fast_dense_sm120.cuh \

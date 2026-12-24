@@ -1,6 +1,6 @@
 [package]
 name = "zako-mem"
-version = "0.2.25"
+version = "0.2.26"
 edition = "2021"
 description = "Pure-Rust bounded-byte KV-prefix-safe memory kernel with U > T > A trust rings and CAS snapshots for Zako"
 license = "GPL-3.0-or-later"

@@ -331,6 +331,8 @@ fn make_entry(
         reasoning_effort: None,
         vram_target_mib: None,
         dflash: None,
+        lora: None,
+        lora_scale: None,
         extra_args: Vec::new(),
         supports_vision: Some(supports_vision),
         supports_audio: Some(supports_audio),
