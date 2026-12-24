@@ -76,6 +76,7 @@ pub struct ReasoningToolParser {
     accumulated_content: String,
     tool_schemas: std::collections::HashMap<String, Value>,
     is_glimmer: bool,
+    prefilled_atem: bool,
 }
 
 impl ReasoningToolParser {
@@ -94,6 +95,7 @@ impl ReasoningToolParser {
             accumulated_content: String::new(),
             tool_schemas: std::collections::HashMap::new(),
             is_glimmer: false,
+            prefilled_atem: false,
         }
     }
 
@@ -104,6 +106,18 @@ impl ReasoningToolParser {
             self.mode = ParserMode::InToolCall;
             self.tool_buf.clear();
             self.tool_buf.push_str(prefix);
+        }
+        self
+    }
+
+    /// Seed the parser directly into `InAtemToolCall` when a Glimmer prompt already ends
+    /// with ` to=<target><|message|><atem:function_calls>\n` (and optional `<atem:invoke name="...">\n`).
+    pub fn with_prefilled_atem_tool_call(mut self, initial_body: Option<&str>) -> Self {
+        if let Some(prefix) = initial_body {
+            self.mode = ParserMode::InAtemToolCall;
+            self.tool_buf.clear();
+            self.tool_buf.push_str(prefix);
+            self.prefilled_atem = true;
         }
         self
     }
@@ -156,13 +170,14 @@ impl ReasoningToolParser {
                 let calls = self.parse_atem_function_calls(&body);
                 if !calls.is_empty() {
                     out.tool_calls.extend(calls);
-                } else if !body.is_empty() {
+                } else if !body.is_empty() && !self.prefilled_atem {
                     out.content.push_str(&body);
                 }
-            } else if !body.is_empty() {
+            } else if !body.is_empty() && !self.prefilled_atem {
                 out.content.push_str(&body);
             }
             self.mode = ParserMode::Normal;
+            self.prefilled_atem = false;
         } else if self.mode == ParserMode::InToolCall {
             // An unclosed `<tool_call>` at EOF means generation was truncated (e.g. max_tokens).
             // Only emit a tool_call if the body is already a complete JSON object or closed `</function>`;
@@ -1151,5 +1166,67 @@ mod glimmer_tests {
             serde_json::from_str(parsed.tool_calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(args2["from"], "USD");
         assert_eq!(args2["to"], "KHR");
+    }
+
+    #[test]
+    fn parses_prefilled_glimmer_atem_tool_call_required_and_named() {
+        let mut p = ReasoningToolParser::new(false, true)
+            .with_glimmer_header(true)
+            .with_prefilled_atem_tool_call(Some(""));
+        let mut calls = Vec::new();
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        for chunk in [
+            "<atem:invoke name=\"get_wea",
+            "ther\">\n<atem:parameter name=\"city\">Phnom Penh</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>",
+        ] {
+            let d = p.push(chunk);
+            calls.extend(d.tool_calls);
+            content.push_str(&d.content);
+            reasoning.push_str(&d.reasoning);
+        }
+        let tail = p.finish();
+        calls.extend(tail.tool_calls);
+        content.push_str(&tail.content);
+        reasoning.push_str(&tail.reasoning);
+        assert!(content.is_empty(), "unexpected content: {content:?}");
+        assert!(reasoning.is_empty(), "unexpected reasoning: {reasoning:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        let args: Value =
+            serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["city"], "Phnom Penh");
+
+        let mut p2 = ReasoningToolParser::new(false, true)
+            .with_glimmer_header(true)
+            .with_prefilled_atem_tool_call(Some("<atem:invoke name=\"get_exchange_rate\">\n"));
+        let mut parsed = p2.push(
+            "<atem:parameter name=\"from\">USD</atem:parameter>\n<atem:parameter name=\"to\">KHR</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>",
+        );
+        let tail2 = p2.finish();
+        parsed.tool_calls.extend(tail2.tool_calls);
+        parsed.content.push_str(&tail2.content);
+        assert!(parsed.content.is_empty(), "unexpected content: {:?}", parsed.content);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0]["function"]["name"], "get_exchange_rate");
+        let args2: Value = serde_json::from_str(
+            parsed.tool_calls[0]["function"]["arguments"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args2["from"], "USD");
+        assert_eq!(args2["to"], "KHR");
+    }
+
+    #[test]
+    fn prefilled_glimmer_atem_truncated_does_not_leak_xml() {
+        let mut p = ReasoningToolParser::new(false, true)
+            .with_glimmer_header(true)
+            .with_prefilled_atem_tool_call(Some("<atem:invoke name=\"get_weather\">\n"));
+        let mut out = p.push("<atem:parameter name=\"city\">Phn");
+        let tail = p.finish();
+        out.tool_calls.extend(tail.tool_calls);
+        out.content.push_str(&tail.content);
+        assert!(out.tool_calls.is_empty());
+        assert!(out.content.is_empty(), "leaked xml: {:?}", out.content);
     }
 }

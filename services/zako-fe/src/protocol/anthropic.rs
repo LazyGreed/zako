@@ -444,6 +444,9 @@ pub fn openai_to_anthropic_response(resp: &Value, requested_model: Option<&str>)
             }
         }
     }
+    if content_blocks.is_empty() {
+        content_blocks.push(json!({ "type": "text", "text": "" }));
+    }
 
     let usage = resp.get("usage").and_then(Value::as_object);
     let input_tokens = usage
@@ -760,6 +763,9 @@ impl AnthropicStreamTranslator {
         self.finished = true;
         let mut events = Vec::new();
         self.ensure_started(&mut events, None);
+        if self.next_block_index == 0 {
+            self.start_block(&mut events, "text", json!({ "type": "text", "text": "" }));
+        }
         self.close_active_block(&mut events);
         events.push(SseEvent::named(
             "message_delta",
@@ -944,5 +950,51 @@ mod tests {
         });
         let out2 = anthropic_to_openai_request(&req2);
         assert_eq!(out2["reasoning_effort"], "medium");
+    }
+
+    #[test]
+    fn anthropic_response_emits_empty_text_block_when_content_empty() {
+        let resp = json!({
+            "id": "chatcmpl-mt0",
+            "model": "muse-glimmer-1.5",
+            "choices": [{
+                "message": {"role": "assistant", "content": ""},
+                "finish_reason": "length"
+            }],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 1}
+        });
+        let out = openai_to_anthropic_response(&resp, None);
+        assert_eq!(out["content"], json!([{"type": "text", "text": ""}]));
+        assert_eq!(out["stop_reason"], "max_tokens");
+        assert_eq!(out["usage"]["output_tokens"], 1);
+    }
+
+    #[test]
+    fn anthropic_stream_emits_empty_text_block_when_no_deltas() {
+        let mut tr = AnthropicStreamTranslator::new(Some("muse-glimmer-1.5".into()), None);
+        let mut all = Vec::new();
+        all.extend(tr.feed_chunk(&json!({
+            "id": "chatcmpl-mt0",
+            "model": "muse-glimmer-1.5",
+            "choices": [{"delta": {"content": ""}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 1}
+        })));
+        all.extend(tr.finish());
+
+        let names: Vec<&str> = all.iter().filter_map(|e| e.event.as_deref()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "message_start",
+                "content_block_start",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        assert_eq!(all[1].data["index"], 0);
+        assert_eq!(all[1].data["content_block"], json!({"type": "text", "text": ""}));
+        assert_eq!(all[3].data["delta"]["stop_reason"], "max_tokens");
+        assert_eq!(all[3].data["usage"]["output_tokens"], 1);
     }
 }

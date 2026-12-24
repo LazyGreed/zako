@@ -1,6 +1,6 @@
 [package]
 name = "zako-ipc"
-version = "0.2.20"
+version = "0.2.21"
 edition = "2021"
 description = "ZKIP v1 binary Unix Domain Socket engine IPC for Zako"
 license = "GPL-3.0-or-later"

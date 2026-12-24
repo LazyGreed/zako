@@ -2030,7 +2030,12 @@ async fn handle_chat_completions(
             )));
         }
     };
+    let thinking_enabled = match eff_enable_thinking {
+        Some(flag) => flag,
+        None => eff_reasoning_effort != Some("off"),
+    };
     let mut prefilled_tool_body: Option<String> = None;
+    let mut prefilled_atem_body: Option<String> = None;
     if !entry.is_gemma4() && !entry.is_glimmer() && !entry.is_lamq14() {
         if let Some(names) = forced_tool_names.as_deref().filter(|n| !n.is_empty()) {
             let (prefill, seed) = if starts_in_think {
@@ -2054,6 +2059,32 @@ async fn handle_chat_completions(
                 prompt_ids.extend(prefill_ids);
                 starts_in_think = false;
                 prefilled_tool_body = Some(seed);
+            }
+        }
+    } else if entry.is_glimmer() {
+        if let Some(names) = forced_tool_names.as_deref().filter(|n| !n.is_empty()) {
+            let header_prefix = if thinking_enabled {
+                ""
+            } else {
+                "<|eom|><|start|>assistant"
+            };
+            let (prefill, seed) = if names.len() == 1 {
+                (
+                    format!(
+                        "{header_prefix} to={}<|message|><atem:function_calls>\n<atem:invoke name=\"{}\">\n",
+                        names[0], names[0]
+                    ),
+                    format!("<atem:invoke name=\"{}\">\n", names[0]),
+                )
+            } else {
+                (
+                    format!("{header_prefix} to=tool<|message|><atem:function_calls>\n"),
+                    String::new(),
+                )
+            };
+            if let Ok(prefill_ids) = tok.encode(&prefill, false) {
+                prompt_ids.extend(prefill_ids);
+                prefilled_atem_body = Some(seed);
             }
         }
     }
@@ -2094,10 +2125,6 @@ async fn handle_chat_completions(
         (None, None) => String::new(),
     };
 
-    let thinking_enabled = match eff_enable_thinking {
-        Some(flag) => flag,
-        None => eff_reasoning_effort != Some("off"),
-    };
     let sampling = resolve_sampling_for_mode(&entry, &req, thinking_enabled);
     let stop_ids = resolve_stop_ids(&tok, req.stop.as_ref());
     let stop_strings = extract_stop_strings(req.stop.as_ref());
@@ -2298,6 +2325,7 @@ async fn handle_chat_completions(
             let mut parser = ReasoningToolParser::new(starts_in_think, has_tools)
                 .with_glimmer_header(entry.is_glimmer() && thinking_enabled)
                 .with_prefilled_tool_call(prefilled_tool_body.as_deref())
+                .with_prefilled_atem_tool_call(prefilled_atem_body.as_deref())
                 .with_tool_schemas(tools_for_parser.as_deref());
             let mut pending_toks: Vec<u32> = Vec::new();
             let mut pending_lps: Vec<zako_ipc::TokenLogprob> = Vec::new();
@@ -2737,6 +2765,7 @@ async fn handle_chat_completions(
     let mut parser = ReasoningToolParser::new(starts_in_think, has_tools)
         .with_glimmer_header(entry.is_glimmer() && thinking_enabled)
         .with_prefilled_tool_call(prefilled_tool_body.as_deref())
+        .with_prefilled_atem_tool_call(prefilled_atem_body.as_deref())
         .with_tool_schemas(effective_tools.as_deref());
     let mut parsed = parser.push(&raw_text);
     let tail = parser.finish();
