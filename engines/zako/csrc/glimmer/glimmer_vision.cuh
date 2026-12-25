@@ -18,6 +18,7 @@
 #include <algorithm>
 
 #include "../gemma4/gemma4_format.hpp"
+#include "../include/parallel_slab_loader.hpp"
 
 namespace glimmer {
 
@@ -523,11 +524,16 @@ public:
         for (void* p : gpu_allocs) if (p) cudaFree(p);
     }
 
+    uint8_t* d_weight_slab = nullptr;
+
     const __nv_bfloat16* upload_bf16(const gemma4::G4MmapFile& f, const std::string& name) {
         auto tv = f.find(name);
         if (!tv.data) {
             std::fprintf(stderr, "[glimmer-vision] Missing tensor: %s\n", name.c_str());
             std::exit(1);
+        }
+        if (d_weight_slab != nullptr) {
+            return reinterpret_cast<const __nv_bfloat16*>(d_weight_slab + tv.rel_offset);
         }
         void* ptr = nullptr;
         cudaError_t e = cudaMalloc(&ptr, tv.nbytes);
@@ -553,6 +559,20 @@ public:
         if (!f.open_file(path, &err)) {
             std::fprintf(stderr, "[glimmer-vision] Failed to open %s: %s\n", path.c_str(), err.c_str());
             std::exit(1);
+        }
+        const uint64_t payload_sz = f.payload_size();
+        if (payload_sz > 0) {
+            cudaError_t e = cudaMalloc(&d_weight_slab, payload_sz);
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "[glimmer-vision] cudaMalloc(slab, %llu) failed: %s\n",
+                             static_cast<unsigned long long>(payload_sz), cudaGetErrorString(e));
+                std::exit(1);
+            }
+            gpu_allocs.push_back(d_weight_slab);
+            if (!zako_io::stream_file_to_gpu(f.fd(), f.header().data_start, payload_sz,
+                                             d_weight_slab, "glimmer-vision")) {
+                std::exit(1);
+            }
         }
         patch_emb_w   = upload_bf16(f, "model.vision_tower.patch_embedder.patch_embedding.weight");
         pos_table     = upload_bf16(f, "model.vision_tower.patch_embedder.position_embedding_table.weight");
@@ -584,7 +604,6 @@ public:
             lw.fc2_w   = upload_bf16(f, p + "mlp.fc2.weight");
             lw.fc2_b   = upload_bf16(f, p + "mlp.fc2.bias");
         }
-        loaded = true;
         loaded = true;
         std::fprintf(stderr, "[glimmer-vision] Loaded %u BF16 tensors from %s (%.2f GiB)\n",
                      f.header().n_tensors, path.c_str(),

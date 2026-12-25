@@ -1121,7 +1121,7 @@ inline void Qwen4IQEngine::init(
                 }
             }
             if (in_vram[l * 256 + e]) {
-                CUDA_CHECK(cudaMemcpy(d_exp_vram + v_cur, src, bsz, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpyAsync(d_exp_vram + v_cur, src, bsz, cudaMemcpyHostToDevice, stream));
                 layers[l].h_ptrs[e] = d_exp_vram + v_cur;
                 layers[l].h_ptrs_staged[e] = d_exp_vram + v_cur;
                 v_cur += bsz_a;
@@ -1136,6 +1136,7 @@ inline void Qwen4IQEngine::init(
                 layers[l].h_ptrs_staged[e] = nullptr;
             }
         }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
         layers[l].cold_bytes = local_cold;
         size_t nvme_off_cur = local_cold;
         for (int e = 0; e < NUM_EXPERTS; ++e) {

@@ -28,7 +28,7 @@ else
 endif
 CXXFLAGS_LAMQ14 ?= -O3 -std=$(CXXSTD) -march=native -pthread
 
-CORE_DEPS := csrc/core/engine_iq.cu $(wildcard csrc/core/engine_iq_*.cuh) $(wildcard csrc/core/kernels_iq_*.cuh) \
+CORE_DEPS := csrc/core/engine_iq.cu csrc/include/parallel_slab_loader.hpp $(wildcard csrc/core/engine_iq_*.cuh) $(wildcard csrc/core/kernels_iq_*.cuh) \
              csrc/core/engine_contracts.hpp csrc/include/shexp_rank1_lora.cuh \
              csrc/core/fp8_weight_cache.hpp \
              csrc/core/interactive_prefill.hpp csrc/core/qwen_batch_ipc.hpp \
@@ -55,7 +55,7 @@ LAMQ14_DEPS := csrc/include/gdn_state_quant.h csrc/lamq14_sm120/zako_lamq.cu $(w
                csrc/lamq14_sm120/safetensors_mmap.hpp \
                csrc/lamq14_sm120/json_lite.hpp
 
-GEMMA4_DEPS := csrc/gemma4/zako_gemma4.cu $(wildcard csrc/gemma4/zako_gemma4_*.cuh) \
+GEMMA4_DEPS := csrc/gemma4/zako_gemma4.cu csrc/include/parallel_slab_loader.hpp $(wildcard csrc/gemma4/zako_gemma4_*.cuh) \
                csrc/gemma4/gemma4_format.hpp \
                csrc/gemma4/gemma4_kernels.cuh \
                csrc/gemma4/gemma4_turboquant.cuh \
@@ -89,7 +89,7 @@ zako-core: $(CORE_DEPS)
 zako-lamq14: $(LAMQ14_DEPS)
 	$(NVCC) -O3 -std=$(CXXSTD) -arch=$(ARCH) --use_fast_math -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/lamq14_sm120/zako_lamq.cu -lcublas -lpthread
 
-GLIMMER_DEPS := csrc/glimmer/zako_glimmer.cu csrc/glimmer/glimmer_kernels.cuh csrc/glimmer/glimmer_dflash2.cuh \
+GLIMMER_DEPS := csrc/glimmer/zako_glimmer.cu csrc/include/parallel_slab_loader.hpp csrc/glimmer/glimmer_kernels.cuh csrc/glimmer/glimmer_dflash2.cuh \
                 csrc/glimmer/glimmer_vision.cuh \
                 csrc/gemma4/gemma4_format.hpp csrc/gemma4/gemma4_kernels.cuh \
                 csrc/include/zako_ipc_uds.hpp csrc/include/zako_think_guard.hpp

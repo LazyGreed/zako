@@ -14,6 +14,7 @@
 #include "../include/zako_logprobs.cuh"
 #include "../include/zako_think_guard.hpp"
 #include "../include/glimmer_think_guard.hpp"
+#include "../include/parallel_slab_loader.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -285,72 +286,10 @@ public:
         GLIMMER_CUDA_CHECK(cudaMalloc(&d_weight_slab, payload_sz));
         gpu_allocs.push_back(d_weight_slab);
 
-        constexpr size_t kChunk = 64ULL * 1024ULL * 1024ULL;
-        const size_t stage_bytes = static_cast<size_t>(std::min<uint64_t>(kChunk, payload_sz));
-        void* h_stage[2] = {nullptr, nullptr};
-        GLIMMER_CUDA_CHECK(cudaMallocHost(&h_stage[0], stage_bytes));
-        GLIMMER_CUDA_CHECK(cudaMallocHost(&h_stage[1], stage_bytes));
-        cudaStream_t copy_stream = nullptr;
-        cudaEvent_t buf_done[2] = {nullptr, nullptr};
-        GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
-        GLIMMER_CUDA_CHECK(cudaEventCreateWithFlags(&buf_done[0], cudaEventDisableTiming));
-        GLIMMER_CUDA_CHECK(cudaEventCreateWithFlags(&buf_done[1], cudaEventDisableTiming));
-        bool buf_in_flight[2] = {false, false};
-
-        const int fd = f.fd();
-        const uint64_t data_start = f.header().data_start;
-        ::posix_fadvise(fd, static_cast<off_t>(data_start),
-                        static_cast<off_t>(std::min<uint64_t>(2ULL * kChunk, payload_sz)),
-                        POSIX_FADV_WILLNEED);
-        uint64_t copied = 0;
-        int cur = 0;
-        while (copied < payload_sz) {
-            if (buf_in_flight[cur]) {
-                GLIMMER_CUDA_CHECK(cudaEventSynchronize(buf_done[cur]));
-                buf_in_flight[cur] = false;
-            }
-            const size_t to_read = static_cast<size_t>(std::min<uint64_t>(kChunk, payload_sz - copied));
-            if (copied + to_read < payload_sz) {
-                const uint64_t next_off = data_start + copied + to_read;
-                const size_t next_len = static_cast<size_t>(std::min<uint64_t>(kChunk, payload_sz - copied - to_read));
-                ::posix_fadvise(fd, static_cast<off_t>(next_off), static_cast<off_t>(next_len),
-                                POSIX_FADV_WILLNEED);
-            }
-            size_t got = 0;
-            while (got < to_read) {
-                ssize_t r = ::pread(fd, static_cast<uint8_t*>(h_stage[cur]) + got,
-                                    to_read - got, static_cast<off_t>(data_start + copied + got));
-                if (r < 0 && errno == EINTR) {
-                    continue;
-                }
-                if (r <= 0) {
-                    std::fprintf(stderr, "[zako-glimmer] pread failed at offset %llu (errno=%d)\n",
-                                 static_cast<unsigned long long>(data_start + copied + got), errno);
-                    cudaStreamSynchronize(copy_stream);
-                    cudaEventDestroy(buf_done[0]);
-                    cudaEventDestroy(buf_done[1]);
-                    cudaStreamDestroy(copy_stream);
-                    cudaFreeHost(h_stage[0]);
-                    cudaFreeHost(h_stage[1]);
-                    std::exit(1);
-                }
-                got += static_cast<size_t>(r);
-            }
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_weight_slab + copied, h_stage[cur], to_read,
-                                               cudaMemcpyHostToDevice, copy_stream));
-            GLIMMER_CUDA_CHECK(cudaEventRecord(buf_done[cur], copy_stream));
-            buf_in_flight[cur] = true;
-            ::posix_fadvise(fd, static_cast<off_t>(data_start + copied), static_cast<off_t>(to_read),
-                            POSIX_FADV_DONTNEED);
-            copied += to_read;
-            cur ^= 1;
+        if (!zako_io::stream_file_to_gpu(f.fd(), f.header().data_start, payload_sz,
+                                         d_weight_slab, "zako-glimmer")) {
+            std::exit(1);
         }
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(copy_stream));
-        GLIMMER_CUDA_CHECK(cudaEventDestroy(buf_done[0]));
-        GLIMMER_CUDA_CHECK(cudaEventDestroy(buf_done[1]));
-        GLIMMER_CUDA_CHECK(cudaStreamDestroy(copy_stream));
-        GLIMMER_CUDA_CHECK(cudaFreeHost(h_stage[0]));
-        GLIMMER_CUDA_CHECK(cudaFreeHost(h_stage[1]));
         double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_slab0).count();
         std::fprintf(stderr, "[zako-glimmer] Streamed %.2f GiB weight slab to GPU in %.2fs\n",
                      static_cast<double>(payload_sz) / (1024.0 * 1024.0 * 1024.0), sec);
@@ -2638,7 +2577,8 @@ public:
                     bool   use_df;
                 };
                 std::vector<PfPiece> pieces;
-                int budget = chunk_cap;
+                const int pf_budget = !active.empty() ? std::min(chunk_cap, 256) : chunk_cap;
+                int budget = pf_budget;
                 for (size_t idx : order) {
                     if (budget <= 0) break;
                     auto& ps = prefilling[idx];
@@ -2652,7 +2592,7 @@ public:
                     PfPiece pc{};
                     pc.pf_idx    = idx;
                     pc.chunk_len = B;
-                    pc.row_off   = chunk_cap - budget;
+                    pc.row_off   = pf_budget - budget;
                     pc.is_last   = (ps.prefill_pos + B == n_tok);
                     pc.use_df    = ps.dflash_capture && assistant.loaded &&
                                    (ps.prefill_pos + B > n_tok - DFlash2Assistant::kRingCap);
@@ -2704,7 +2644,7 @@ public:
                         }
                     }
                 } else if (pieces.size() >= 2) {
-                    const int total_P = chunk_cap - budget;
+                    const int total_P = pf_budget - budget;
                     b_slots.resize(total_P);
                     b_toks.resize(total_P);
                     b_pos.resize(total_P);

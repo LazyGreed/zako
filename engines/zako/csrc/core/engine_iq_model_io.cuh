@@ -2,6 +2,7 @@
 // .q4iq binary reader, GMat/LayerWeights/DFlashLayer descriptors, GGUF helpers, and utility kernels.
 
 #include <atomic>
+#include "../include/parallel_slab_loader.hpp"
 
 #if defined(__linux__)
 #ifndef _GNU_SOURCE
@@ -139,6 +140,10 @@ struct Q4IQFile {
         if (readahead_enabled()) {
             if (read_slice_buffered_until(file_off, dst, nbytes, [] { return false; }) != nbytes) {
                 fprintf(stderr, "Short read in %s\n", path.c_str()); std::exit(1);
+            }
+        } else if (nbytes >= (8ULL << 20)) {
+            if (!zako_io::parallel_pread(fileno(fp), dst, nbytes, file_off)) {
+                fprintf(stderr, "Short parallel_pread in %s\n", path.c_str()); std::exit(1);
             }
         } else {
             fseeko(fp, (int64_t)file_off, SEEK_SET);

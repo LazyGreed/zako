@@ -2,6 +2,7 @@
 
 #include "glimmer_kernels.cuh"
 #include "../gemma4/gemma4_format.hpp"
+#include "../include/parallel_slab_loader.hpp"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -1549,11 +1550,16 @@ struct DFlash2Assistant {
         return p;
     }
 
+    uint8_t* d_weight_slab = nullptr;
+
     void* upload(const gemma4::G4MmapFile& f, const std::string& name) {
         auto tv = f.find(name);
         if (!tv.data) {
             std::fprintf(stderr, "[dflash2] Missing tensor: %s\n", name.c_str());
             std::exit(1);
+        }
+        if (d_weight_slab != nullptr) {
+            return d_weight_slab + tv.rel_offset;
         }
         void* p = nullptr;
         cudaError_t e = cudaMalloc(&p, tv.nbytes);
@@ -1594,6 +1600,15 @@ struct DFlash2Assistant {
                      path.c_str(), f.header().n_tensors,
                      static_cast<double>(f.file_size()) / (1024.0 * 1024.0 * 1024.0));
 
+        const uint64_t payload_sz = f.payload_size();
+        if (payload_sz > 0) {
+            DFLASH2_CUDA_CHECK(cudaMalloc(&d_weight_slab, payload_sz));
+            gpu_allocs.push_back(d_weight_slab);
+            if (!zako_io::stream_file_to_gpu(f.fd(), f.header().data_start, payload_sz,
+                                             d_weight_slab, "dflash2")) {
+                std::exit(1);
+            }
+        }
         fc              = load_nvfp4(f, "fc", kD, 5 * kD);
         hidden_norm     = static_cast<__nv_bfloat16*>(upload(f, "hidden_norm.weight"));
         final_norm      = static_cast<__nv_bfloat16*>(upload(f, "norm.weight"));

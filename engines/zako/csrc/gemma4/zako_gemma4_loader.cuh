@@ -1,6 +1,7 @@
 #pragma once
 
 #include "zako_gemma4_types.cuh"
+#include "../include/parallel_slab_loader.hpp"
 
 namespace gemma4 {
 
@@ -214,33 +215,10 @@ inline void Gemma4Engine::load_weight_slab_streaming(
         total_gpu_bytes += static_cast<size_t>(payload_sz);
         gpu_allocs.push_back(d_weight_slab);
 
-        constexpr size_t kChunk = 64ULL * 1024ULL * 1024ULL;
-        void* h_stage = nullptr;
-        CUDA_CHECK(cudaMallocHost(&h_stage, std::min<uint64_t>(kChunk, payload_sz)));
-
-        const int fd = model_file.fd();
-        const uint64_t data_start = model_file.header().data_start;
-        uint64_t copied = 0;
-        while (copied < payload_sz) {
-            size_t to_read = static_cast<size_t>(std::min<uint64_t>(kChunk, payload_sz - copied));
-            size_t got = 0;
-            while (got < to_read) {
-                ssize_t r = ::pread(fd, static_cast<uint8_t*>(h_stage) + got,
-                                    to_read - got, static_cast<off_t>(data_start + copied + got));
-                if (r <= 0) {
-                    std::fprintf(stderr, "[zako-gemma4] pread failed at offset %llu\n",
-                                 static_cast<unsigned long long>(data_start + copied + got));
-                    cudaFreeHost(h_stage);
-                    std::exit(1);
-                }
-                got += static_cast<size_t>(r);
-            }
-            CUDA_CHECK(cudaMemcpy(d_weight_slab + copied, h_stage, to_read, cudaMemcpyHostToDevice));
-            ::posix_fadvise(fd, static_cast<off_t>(data_start + copied), static_cast<off_t>(to_read),
-                            POSIX_FADV_DONTNEED);
-            copied += to_read;
+        if (!zako_io::stream_file_to_gpu(model_file.fd(), model_file.header().data_start,
+                                         payload_sz, d_weight_slab, "zako-gemma4")) {
+            std::exit(1);
         }
-        CUDA_CHECK(cudaFreeHost(h_stage));
         return;
     }
 

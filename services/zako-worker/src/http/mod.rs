@@ -1938,6 +1938,34 @@ async fn handle_chat_completions(
         .or(kwargs_thinking)
         .or(thinking_obj_flag);
 
+    for (field, raw_opt) in [
+        ("reasoning_effort", req.reasoning_effort.as_deref()),
+        ("reasoning.effort", reasoning_obj_effort),
+        ("chat_template_kwargs.reasoning_effort", kwargs_effort),
+    ] {
+        if let Some(raw) = raw_opt {
+            if !raw.trim().is_empty() && normalize_reasoning_effort(Some(raw)).is_none() {
+                lease.release().await;
+                state.failed_requests.fetch_add(1, Ordering::Relaxed);
+                return Err(WorkerError::BadRequest(format!(
+                    "invalid `{field}`: `{raw}` (expected one of: off, low, medium, high, xhigh)"
+                )));
+            }
+        }
+    }
+    for (field, max_opt) in [
+        ("max_tokens", req.max_tokens),
+        ("max_completion_tokens", req.max_completion_tokens),
+    ] {
+        if let Some(0) = max_opt {
+            lease.release().await;
+            state.failed_requests.fetch_add(1, Ordering::Relaxed);
+            return Err(WorkerError::BadRequest(format!(
+                "invalid `{field}`: must be >= 1"
+            )));
+        }
+    }
+
     for (name, val, min_v, max_v, allow_zero_min) in [
         ("temperature", req.temperature, 0.0f32, 100.0f32, true),
         ("think_temperature", req.think_temperature, -1.0f32, 100.0f32, true),
