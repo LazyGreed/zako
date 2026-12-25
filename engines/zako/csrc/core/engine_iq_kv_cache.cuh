@@ -734,6 +734,7 @@ inline bool Qwen4IQEngine::prefill_slot_chunk(
         int pg1 = (off + B - 1) / KV_PAGE_TOKENS;
         for (int pg = pg0; pg <= pg1; ++pg) {
             if (!prepare_slot_kv_write_page(slot, pg)) {
+                cudaStreamSynchronize(stream);
                 return false;
             }
         }

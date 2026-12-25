@@ -503,6 +503,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "[zako-core] Failed to load --vision %s\n", vision_path.c_str());
             return 1;
         }
+        eng.vision_enc.warmup(eng.cublas_h, eng.stream);
     }
     if (profile_step) eng.profile_step_latency();
 
@@ -1279,6 +1280,16 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (kv_impossible) {
+                    const auto& mg = eng.kv_pool.mem_guard();
+                    const size_t avail_mib = zako_kv::MemAvailableGuard::read_system_mem_available_bytes() / (size_t(1024) * 1024);
+                    fprintf(stderr,
+                            "[zako-kv] oom_kv (admission) req=%s prompt_toks=%zu vram_pages=%d cap_pages=%d "
+                            "avail_mib=%zu headroom_mib=%zu host_alloc_mib=%zu host_cap_mib=%zu\n",
+                            next_r.id.c_str(), next_r.prompt.size(),
+                            eng.kv_pool.vram_pages(), eng.kv_total_capacity_pages(),
+                            avail_mib, mg.headroom_bytes() / (size_t(1024) * 1024),
+                            mg.host_allocated_bytes() / (size_t(1024) * 1024),
+                            mg.cap_bytes() / (size_t(1024) * 1024));
                     if (ipc_any) ipc_error(next_r.id, "oom_kv");
                     else proto_writer.push(fmt_proto("ERR %s oom_kv\n", next_r.id.c_str()));
                     continue;
@@ -1542,12 +1553,26 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     if (!pf_ok) {
+                        const auto& mg = eng.kv_pool.mem_guard();
+                        const size_t avail_mib = zako_kv::MemAvailableGuard::read_system_mem_available_bytes() / (size_t(1024) * 1024);
+                        fprintf(stderr,
+                                "[zako-kv] oom_kv (prefill) req=%s off=%d B=%d n=%d vram_pages=%d cap_pages=%d "
+                                "avail_mib=%zu headroom_mib=%zu host_alloc_mib=%zu host_cap_mib=%zu\n",
+                                pr.id.c_str(), pr.pf_off, B, n,
+                                eng.kv_pool.vram_pages(), eng.kv_total_capacity_pages(),
+                                avail_mib, mg.headroom_bytes() / (size_t(1024) * 1024),
+                                mg.host_allocated_bytes() / (size_t(1024) * 1024),
+                                mg.cap_bytes() / (size_t(1024) * 1024));
                         pr.free_vision();
                         if (ipc_any) ipc_error(pr.id, "oom_kv");
                         else proto_writer.push(fmt_proto("ERR %s oom_kv\n", pr.id.c_str()));
                         eng.release_slot_kv_pages(pr.slot);
                         eng.slot_scheduler.release_slot(pr.slot);
-                        if (pr.slot >= 0 && pr.slot < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[pr.slot] = false;
+                        if (pr.slot >= 0 && pr.slot < Qwen4IQEngine::MAX_BATCH_SLOTS) {
+                            eng.slot_df_valid[pr.slot] = false;
+                            eng.slot_df_ctx_len[pr.slot] = 0;
+                            eng.slot_mrope_delta[pr.slot] = 0;
+                        }
                         prefilling.pop_front();
                         continue;
                     }

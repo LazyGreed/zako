@@ -14,6 +14,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <chrono>
 
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
@@ -961,9 +962,52 @@ public:
     float* d_mm2_b = nullptr;
     mutable ImageEmbeddingCache emb_cache;
 
+    // Reusable high-water scratch buffers (avoids 12 cudaMalloc + 12 cudaFree per vision request).
+    static constexpr int SCRATCH_MIN_CAP_P = 256;
+    static constexpr int SCRATCH_KEEP_MAX_P = 4096;
+    mutable int scratch_cap_P_ = 0;
+    mutable __nv_bfloat16 *sc_patches_ = nullptr, *sc_x_ = nullptr, *sc_norm_ = nullptr, *sc_qkv_ = nullptr;
+    mutable __nv_bfloat16 *sc_q_ = nullptr, *sc_k_ = nullptr, *sc_v_ = nullptr, *sc_attn_ = nullptr;
+    mutable __nv_bfloat16 *sc_proj_ = nullptr, *sc_ffn_ = nullptr, *sc_mm_ = nullptr;
+    mutable int32_t* sc_coords_ = nullptr;
+
+    void free_scratch() const {
+        auto cf = [](auto*& ptr) { if (ptr) { cudaFree(ptr); ptr = nullptr; } };
+        cf(sc_patches_); cf(sc_x_); cf(sc_norm_); cf(sc_qkv_);
+        cf(sc_q_); cf(sc_k_); cf(sc_v_); cf(sc_attn_);
+        cf(sc_proj_); cf(sc_ffn_); cf(sc_mm_); cf(sc_coords_);
+        scratch_cap_P_ = 0;
+    }
+
+    bool ensure_scratch(int req_P) const {
+        if (req_P <= 0) return true;
+        if (req_P <= scratch_cap_P_) return true;
+        free_scratch();
+        const int cap_P = std::max(req_P, SCRATCH_MIN_CAP_P);
+        const int cap_S = std::max(1, (cap_P + 3) / 4);
+        if (cudaMalloc(&sc_patches_, (size_t)cap_P * Q4VIS_PATCH_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&sc_x_,       (size_t)cap_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&sc_norm_,    (size_t)cap_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&sc_qkv_,     (size_t)cap_P * 3 * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&sc_q_,       (size_t)cap_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&sc_k_,       (size_t)cap_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&sc_v_,       (size_t)cap_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&sc_attn_,    (size_t)cap_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&sc_proj_,    (size_t)cap_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&sc_ffn_,     (size_t)cap_P * Q4VIS_FFN_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&sc_mm_,      (size_t)cap_S * Q4VIS_MERGE_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc(&sc_coords_,  (size_t)cap_P * 2 * sizeof(int32_t)) != cudaSuccess) {
+            free_scratch();
+            return false;
+        }
+        scratch_cap_P_ = cap_P;
+        return true;
+    }
+
     ~Qwen4VisionEncoder() { unload(); }
 
     void unload() {
+        free_scratch();
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         cf(d_patch_w); cf(d_patch_b); cf(d_pos_emb);
         for (int i = 0; i < Q4VIS_NUM_LAYERS; ++i) {
@@ -979,6 +1023,77 @@ public:
         cf(d_mm2_w); cf(d_mm2_b);
         emb_cache.clear();
         loaded = false;
+    }
+
+    // Pre-allocate baseline scratch and warm up all 6 BF16 cublasGemmEx shapes at load time
+    // so the first live vision request never hits cold cuBLASLt heuristic/JIT latency.
+    bool warmup(cublasHandle_t cublas, cudaStream_t stream) const {
+        if (!loaded || cublas == nullptr) return false;
+        auto t0 = std::chrono::steady_clock::now();
+        constexpr int P = 4;
+        constexpr int S = 1;
+        if (!ensure_scratch(P)) {
+            fprintf(stderr, "[q4vis] Warmup scratch alloc failed\n");
+            return false;
+        }
+        __nv_bfloat16* d_tmp_out = nullptr;
+        if (cudaMalloc(&d_tmp_out, (size_t)S * Q4VIS_OUT_DIM * sizeof(__nv_bfloat16)) != cudaSuccess) {
+            fprintf(stderr, "[q4vis] Warmup output alloc failed\n");
+            return false;
+        }
+        cublasSetStream(cublas, stream);
+        const int32_t h_coords[P * 2] = {0, 0, 0, 1, 1, 0, 1, 1};
+        cudaMemsetAsync(sc_patches_, 0, (size_t)P * Q4VIS_PATCH_DIM * sizeof(__nv_bfloat16), stream);
+        cudaMemcpyAsync(sc_coords_, h_coords, sizeof(h_coords), cudaMemcpyHostToDevice, stream);
+
+        bool ok = true;
+        auto gemm_nt = [&](const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C, int M, int N, int K) {
+            if (!ok) return;
+            const float alpha = 1.0f, beta = 0.0f;
+            cublasStatus_t st = cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                N, M, K,
+                &alpha,
+                B, CUDA_R_16BF, K,
+                A, CUDA_R_16BF, K,
+                &beta,
+                C, CUDA_R_16BF, N,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+            );
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                fprintf(stderr, "[q4vis] Warmup cublasGemmEx failed (status=%d M=%d N=%d K=%d)\n",
+                        static_cast<int>(st), M, N, K);
+                ok = false;
+            }
+        };
+
+        // Cover all 6 distinct ViT + merger GEMM shapes once (patch, qkv, out, up, down, mm0, mm2)
+        gemm_nt(sc_patches_, d_patch_w, sc_x_, P, Q4VIS_DIM, Q4VIS_PATCH_DIM);
+        k_q4vis_add_bias_pos_embed<<<P, 256, 0, stream>>>(sc_x_, d_patch_b, d_pos_emb, sc_coords_, P, 2, 2);
+        const auto& lw = blk[0];
+        k_q4vis_layernorm<<<P, 256, 0, stream>>>(sc_x_, lw.ln1_w, lw.ln1_b, sc_norm_, P);
+        gemm_nt(sc_norm_, lw.qkv_w, sc_qkv_, P, 3 * Q4VIS_DIM, Q4VIS_DIM);
+        k_q4vis_qkv_bias_rope2d<<<dim3(P, Q4VIS_NUM_HEADS), Q4VIS_HEAD_DIM, 0, stream>>>(
+            sc_qkv_, lw.qkv_b, sc_coords_, sc_q_, sc_k_, sc_v_, P);
+        k_q4vis_sdpa<<<dim3(P, Q4VIS_NUM_HEADS), 128, 0, stream>>>(sc_q_, sc_k_, sc_v_, sc_attn_, P);
+        gemm_nt(sc_attn_, lw.out_w, sc_proj_, P, Q4VIS_DIM, Q4VIS_DIM);
+        k_q4vis_layernorm<<<P, 256, 0, stream>>>(sc_x_, lw.ln2_w, lw.ln2_b, sc_norm_, P);
+        gemm_nt(sc_norm_, lw.up_w, sc_ffn_, P, Q4VIS_FFN_DIM, Q4VIS_DIM);
+        gemm_nt(sc_ffn_, lw.down_w, sc_proj_, P, Q4VIS_DIM, Q4VIS_FFN_DIM);
+        k_q4vis_layernorm<<<P, 256, 0, stream>>>(sc_x_, d_post_ln_w, d_post_ln_b, sc_norm_, P);
+        gemm_nt(sc_norm_, d_mm0_w, sc_mm_, S, Q4VIS_MERGE_DIM, Q4VIS_MERGE_DIM);
+        gemm_nt(sc_mm_, d_mm2_w, d_tmp_out, S, Q4VIS_OUT_DIM, Q4VIS_MERGE_DIM);
+
+        cudaError_t sy = cudaStreamSynchronize(stream);
+        cudaFree(d_tmp_out);
+        if (sy != cudaSuccess) {
+            fprintf(stderr, "[q4vis] Warmup cudaStreamSynchronize failed: %s\n", cudaGetErrorString(sy));
+            ok = false;
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        fprintf(stderr, "[q4vis] Warmup (P=%d, S=%d, scratch_cap_P=%d) %s in %.1f ms\n",
+                P, S, scratch_cap_P_, ok ? "ok" : "FAILED", ms);
+        return ok;
     }
 
     bool load(const std::string& q4vis_path) {
@@ -1137,55 +1252,45 @@ public:
         }
         if (total_soft <= 0) return false;
 
+        const auto t_start = std::chrono::steady_clock::now();
         __nv_bfloat16* d_out = nullptr;
         if (cudaMalloc(&d_out, (size_t)total_soft * Q4VIS_OUT_DIM * sizeof(__nv_bfloat16)) != cudaSuccess) return false;
 
-        // Reusable per-image scratch buffers allocated lazily only if at least one active image misses emb_cache.
-        __nv_bfloat16 *d_patches = nullptr, *d_x = nullptr, *d_norm = nullptr, *d_qkv = nullptr;
-        __nv_bfloat16 *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_attn = nullptr;
-        __nv_bfloat16 *d_proj = nullptr, *d_ffn = nullptr, *d_mm = nullptr;
-        int32_t* d_coords = nullptr;
-
-        auto cleanup = [&]() {
-            if (d_patches) cudaFree(d_patches);
-            if (d_x) cudaFree(d_x);
-            if (d_norm) cudaFree(d_norm);
-            if (d_qkv) cudaFree(d_qkv);
-            if (d_q) cudaFree(d_q);
-            if (d_k) cudaFree(d_k);
-            if (d_v) cudaFree(d_v);
-            if (d_attn) cudaFree(d_attn);
-            if (d_proj) cudaFree(d_proj);
-            if (d_ffn) cudaFree(d_ffn);
-            if (d_mm) cudaFree(d_mm);
-            if (d_coords) cudaFree(d_coords);
-        };
-
         if (max_miss_P > 0) {
-            int max_S = max_miss_P / 4;
-            if (cudaMalloc(&d_patches, (size_t)max_miss_P * Q4VIS_PATCH_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-                cudaMalloc(&d_x,       (size_t)max_miss_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-                cudaMalloc(&d_norm,    (size_t)max_miss_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-                cudaMalloc(&d_qkv,     (size_t)max_miss_P * 3 * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-                cudaMalloc(&d_q,       (size_t)max_miss_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-                cudaMalloc(&d_k,       (size_t)max_miss_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-                cudaMalloc(&d_v,       (size_t)max_miss_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-                cudaMalloc(&d_attn,    (size_t)max_miss_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-                cudaMalloc(&d_proj,    (size_t)max_miss_P * Q4VIS_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-                cudaMalloc(&d_ffn,     (size_t)max_miss_P * Q4VIS_FFN_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-                cudaMalloc(&d_mm,      (size_t)max_S * Q4VIS_MERGE_DIM * sizeof(__nv_bfloat16)) != cudaSuccess ||
-                cudaMalloc(&d_coords,  (size_t)max_miss_P * 2 * sizeof(int32_t)) != cudaSuccess) {
-                cleanup();
+            if (!ensure_scratch(max_miss_P)) {
                 cudaFree(d_out);
                 return false;
             }
             cublasSetStream(cublas, stream);
         }
+        const auto t_alloc_done = std::chrono::steady_clock::now();
 
+        __nv_bfloat16* d_patches = sc_patches_;
+        __nv_bfloat16* d_x       = sc_x_;
+        __nv_bfloat16* d_norm    = sc_norm_;
+        __nv_bfloat16* d_qkv     = sc_qkv_;
+        __nv_bfloat16* d_q       = sc_q_;
+        __nv_bfloat16* d_k       = sc_k_;
+        __nv_bfloat16* d_v       = sc_v_;
+        __nv_bfloat16* d_attn    = sc_attn_;
+        __nv_bfloat16* d_proj    = sc_proj_;
+        __nv_bfloat16* d_ffn     = sc_ffn_;
+        __nv_bfloat16* d_mm      = sc_mm_;
+        int32_t*       d_coords  = sc_coords_;
+
+        auto cleanup = [&]() {
+            if (scratch_cap_P_ > SCRATCH_KEEP_MAX_P) {
+                free_scratch();
+            }
+        };
+
+        bool compute_ok = true;
+        int miss_count = 0;
         // Row-major C[M, N] = A[M, K] @ B[N, K]^T  <=>  col-major C^T[N, M] = B^T[N, K] @ A^T[K, M]
         auto gemm_nt = [&](const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C, int M, int N, int K) {
+            if (!compute_ok) return;
             const float alpha = 1.0f, beta = 0.0f;
-            cublasGemmEx(
+            cublasStatus_t st = cublasGemmEx(
                 cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                 N, M, K,
                 &alpha,
@@ -1195,6 +1300,11 @@ public:
                 C, CUDA_R_16BF, N,
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
             );
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                fprintf(stderr, "[q4vis] cublasGemmEx failed (status=%d M=%d N=%d K=%d)\n",
+                        static_cast<int>(st), M, N, K);
+                compute_ok = false;
+            }
         };
 
         struct PendingCacheInsert {
@@ -1217,6 +1327,7 @@ public:
                 continue;
             }
 
+            ++miss_count;
             const size_t n_pe = (size_t)P * Q4VIS_PATCH_DIM;
             h_bf16.resize(n_pe);
             const float* src_p = payload.patches_f32.data() + (size_t)wi.patch_off * Q4VIS_PATCH_DIM;
@@ -1279,7 +1390,26 @@ public:
             }
         }
 
-        cudaStreamSynchronize(stream);
+        const auto t_compute_done = std::chrono::steady_clock::now();
+        cudaError_t sy = cudaStreamSynchronize(stream);
+        const auto t_sync_done = std::chrono::steady_clock::now();
+        if (sy != cudaSuccess) {
+            fprintf(stderr, "[q4vis] encode cudaStreamSynchronize failed: %s\n", cudaGetErrorString(sy));
+            compute_ok = false;
+        }
+        const double alloc_ms = std::chrono::duration<double, std::milli>(t_alloc_done - t_start).count();
+        const double compute_ms = std::chrono::duration<double, std::milli>(t_compute_done - t_alloc_done).count();
+        const double sync_ms = std::chrono::duration<double, std::milli>(t_sync_done - t_compute_done).count();
+        const double total_ms = alloc_ms + compute_ms + sync_ms;
+        if (!compute_ok || total_ms >= 500.0) {
+            fprintf(stderr, "[q4vis] encode P_max=%d S_tot=%d miss=%d ok=%d alloc=%.1fms compute=%.1fms sync=%.1fms total=%.1fms\n",
+                    max_miss_P, total_soft, miss_count, compute_ok ? 1 : 0, alloc_ms, compute_ms, sync_ms, total_ms);
+        }
+        if (!compute_ok) {
+            cleanup();
+            cudaFree(d_out);
+            return false;
+        }
         for (auto& ins : pending_inserts) {
             emb_cache.insert(ins.key, std::move(ins.host_bf16));
         }
