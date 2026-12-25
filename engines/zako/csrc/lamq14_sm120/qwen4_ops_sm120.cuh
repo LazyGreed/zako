@@ -1602,6 +1602,7 @@ __global__ void qwen4_kv_write_q8_sm120_kernel(
             lp = pos;
         }
     }
+    if (!in_v && (lp < 0 || lp >= uva_cap || !k_q8_uva || !v_q8_uva || !k_sc_uva || !v_sc_uva)) return;
     int stride = in_v ? vram_cap : uva_cap;
     __half k_sc_h, v_sc_h;
     if constexpr (FP4_KV) {
@@ -2922,13 +2923,25 @@ __global__ void qwen4_qsa_attend_gqa8_splitk_kernel(
             if (hw < 4) {
                 const int8_t* kp = in_v ? kh_q8 : kh_q8_u;
                 const __half* ksp = in_v ? kh_sc : kh_sc_u;
-                s_k[tok_slot][l16] = reinterpret_cast<const VecT*>(kp + (int64_t)lp * KV_BPT)[l16];
-                if (l16 < 8) s_ks[tok_slot][l16] = __half2float(ksp[(int64_t)lp * 8 + l16]);
+                const bool valid = kp && ksp && lp >= 0 && (in_v ? (lp < vram_cap) : (lp < uva_cap));
+                if (valid) {
+                    s_k[tok_slot][l16] = reinterpret_cast<const VecT*>(kp + (int64_t)lp * KV_BPT)[l16];
+                    if (l16 < 8) s_ks[tok_slot][l16] = __half2float(ksp[(int64_t)lp * 8 + l16]);
+                } else {
+                    s_k[tok_slot][l16] = VecT{};
+                    if (l16 < 8) s_ks[tok_slot][l16] = 0.0f;
+                }
             } else {
                 const int8_t* vp = in_v ? vh_q8 : vh_q8_u;
                 const __half* vsp = in_v ? vh_sc : vh_sc_u;
-                s_v[tok_slot][l16] = reinterpret_cast<const VecT*>(vp + (int64_t)lp * KV_BPT)[l16];
-                if (l16 < 8) s_vs[tok_slot][l16] = __half2float(vsp[(int64_t)lp * 8 + l16]);
+                const bool valid = vp && vsp && lp >= 0 && (in_v ? (lp < vram_cap) : (lp < uva_cap));
+                if (valid) {
+                    s_v[tok_slot][l16] = reinterpret_cast<const VecT*>(vp + (int64_t)lp * KV_BPT)[l16];
+                    if (l16 < 8) s_vs[tok_slot][l16] = __half2float(vsp[(int64_t)lp * 8 + l16]);
+                } else {
+                    s_v[tok_slot][l16] = VecT{};
+                    if (l16 < 8) s_vs[tok_slot][l16] = 0.0f;
+                }
             }
         }
         __syncthreads();
@@ -3104,6 +3117,7 @@ __global__ void qwen4_kv_write_q8_batch_sm120_kernel(
             lp = pos;
         }
     }
+    if (!in_v && (lp < 0 || lp >= sc.uva_cap || !sc.k_q8_uva || !sc.v_q8_uva || !sc.k_sc_uva || !sc.v_sc_uva)) return;
     int stride = in_v ? sc.vram_cap : sc.uva_cap;
     __half k_sc_h, v_sc_h;
     if constexpr (FP4_KV) {
@@ -3162,6 +3176,7 @@ __global__ void qwen4_indexer_compress_batch_sm120_kernel(
     if ((pos & 3) == 3) {
         int g_start = pos - 3;
         int gid = g_start >> 2;
+        if (gid < 0 || gid >= sd.max_groups) return;
         float mean = 0.0f;
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -3340,13 +3355,25 @@ __global__ void qwen4_qsa_attend_gqa8_splitk_batch_kernel(
             if (hw < 4) {
                 const int8_t* kp = in_v ? kh_q8 : kh_q8_u;
                 const __half* ksp = in_v ? kh_sc : kh_sc_u;
-                s_k[tok_slot][l16] = reinterpret_cast<const VecT*>(kp + (int64_t)lp * KV_BPT)[l16];
-                if (l16 < 8) s_ks[tok_slot][l16] = __half2float(ksp[(int64_t)lp * 8 + l16]);
+                const bool valid = kp && ksp && lp >= 0 && (in_v ? (lp < sc.vram_cap) : (lp < sc.uva_cap));
+                if (valid) {
+                    s_k[tok_slot][l16] = reinterpret_cast<const VecT*>(kp + (int64_t)lp * KV_BPT)[l16];
+                    if (l16 < 8) s_ks[tok_slot][l16] = __half2float(ksp[(int64_t)lp * 8 + l16]);
+                } else {
+                    s_k[tok_slot][l16] = VecT{};
+                    if (l16 < 8) s_ks[tok_slot][l16] = 0.0f;
+                }
             } else {
                 const int8_t* vp = in_v ? vh_q8 : vh_q8_u;
                 const __half* vsp = in_v ? vh_sc : vh_sc_u;
-                s_v[tok_slot][l16] = reinterpret_cast<const VecT*>(vp + (int64_t)lp * KV_BPT)[l16];
-                if (l16 < 8) s_vs[tok_slot][l16] = __half2float(vsp[(int64_t)lp * 8 + l16]);
+                const bool valid = vp && vsp && lp >= 0 && (in_v ? (lp < sc.vram_cap) : (lp < sc.uva_cap));
+                if (valid) {
+                    s_v[tok_slot][l16] = reinterpret_cast<const VecT*>(vp + (int64_t)lp * KV_BPT)[l16];
+                    if (l16 < 8) s_vs[tok_slot][l16] = __half2float(vsp[(int64_t)lp * 8 + l16]);
+                } else {
+                    s_v[tok_slot][l16] = VecT{};
+                    if (l16 < 8) s_vs[tok_slot][l16] = 0.0f;
+                }
             }
         }
         __syncthreads();
@@ -3526,7 +3553,7 @@ __global__ void qwen4_qsa_stage_uva_groups_kernel(
 
     int kv_h = blockIdx.x;
     int u_cnt = min(*u_cnt_ptr, max_stage_g);
-    if (u_cnt <= 0) return;
+    if (u_cnt <= 0 || uva_cap <= 0 || !k_q8_uva || !v_q8_uva || !k_sc_uva || !v_sc_uva) return;
 
     int tid = threadIdx.x; // 0..127
     int is_v = tid >> 6;   // 0=K, 1=V
@@ -3546,14 +3573,14 @@ __global__ void qwen4_qsa_stage_uva_groups_kernel(
         int g = unique_g[slot];
         int lp0 = (g << 2) - vram_cap;
         int dst0 = slot << 2;
-        if (lp0 + tok < uva_cap) {
+        if (lp0 + tok >= 0 && lp0 + tok < uva_cap) {
             reinterpret_cast<VecT*>(dst_q8 + (int64_t)(dst0 + tok) * KV_BPT)[l16] =
                 reinterpret_cast<const VecT*>(src_q8 + (int64_t)(lp0 + tok) * KV_BPT)[l16];
         }
         if (tid < 8) {
             int s_v = tid >> 2;
             int stok = tid & 3;
-            if (lp0 + stok < uva_cap) {
+            if (lp0 + stok >= 0 && lp0 + stok < uva_cap) {
                 if (s_v == 0) {
                     reinterpret_cast<int4*>(dst_ks + (int64_t)(dst0 + stok) * 8)[0] =
                         reinterpret_cast<const int4*>(src_ks + (int64_t)(lp0 + stok) * 8)[0];

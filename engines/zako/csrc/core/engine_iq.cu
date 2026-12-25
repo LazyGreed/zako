@@ -772,6 +772,7 @@ int main(int argc, char** argv) {
             int think_tokens_generated = 0;
             int think_budget = Qwen4IQEngine::SamplingParams::default_thinking_token_budget();
             bool want_logprobs = false;
+            bool disable_lora = false;
             uint8_t top_logprobs = 0;
             zako_ipc::ZkipUdsClient::TokLogprobEntry last_lp{};
             Qwen4IQEngine::SamplingParams sp;
@@ -961,6 +962,7 @@ int main(int argc, char** argv) {
                 r.sp.seed = h.seed;
                 r.think_budget = zako_ipc::clamp_u32_to_i32(h.think_budget);
                 r.want_logprobs = (flags & zako_ipc::FLAG_LOGPROBS) != 0u;
+                r.disable_lora  = (flags & zako_ipc::FLAG_DISABLE_LORA) != 0u;
                 r.top_logprobs  = static_cast<uint8_t>(std::min<uint32_t>(h._pad0 & 0xFFu, zako_ipc::MAX_TOP_LOGPROBS));
                 r.start_in_think = (flags & zako_ipc::FLAG_IN_THINK) ? 1 : -1;
                 enqueue(std::move(r), std::max(1, zako_ipc::clamp_u32_to_i32(h.max_new)));
@@ -1523,6 +1525,7 @@ int main(int argc, char** argv) {
                     eng.d_active_vis_map = pr.d_vis_map;
                     eng.d_active_mrope_pos = pr.d_mrope_pos;
                     eng.cur_mrope_delta = (pr.d_mrope_pos == nullptr) ? pr.mrope_delta : 0;
+                    eng.shexp_lora.set_runtime_enabled(!pr.disable_lora, eng.stream);
                     bool pf_ok = eng.prefill_slot_chunk(
                         pr.slot, pr.prompt, pr.pf_off, B, is_last, do_df, &first_tok, pr.matched_prefix_idx,
                         pr.cache_key_ids.empty() ? nullptr : &pr.cache_key_ids);
@@ -1743,7 +1746,8 @@ int main(int argc, char** argv) {
                 for (int b = 0; b < B_df && all_df_ready; ++b) {
                     const auto& rb = active[b];
                     if (rb.slot < 0 || rb.slot >= Qwen4IQEngine::MAX_BATCH_SLOTS || !eng.slot_df_valid[rb.slot] ||
-                        rb.pos + vt >= max_ctx_limit - 2 || rb.gen_cnt >= rb.max_new) {
+                        rb.pos + vt >= max_ctx_limit - 2 || rb.gen_cnt >= rb.max_new ||
+                        rb.disable_lora != active[0].disable_lora) {
                         all_df_ready = false;
                     }
                 }
@@ -1773,6 +1777,7 @@ int main(int argc, char** argv) {
                         b_th_gen[b]    = &rb.think_tokens_generated;
                         b_tree_rngs[b] = &rb.tree_rng_state;
                     }
+                    eng.shexp_lora.set_runtime_enabled(!active[0].disable_lora, eng.stream);
                     auto t_df0 = std::chrono::high_resolution_clock::now();
                     if (eng.forward_batch_dflash_step(
                             B_df, b_slots, b_pos, b_anchors, b_max_acc,
@@ -1878,6 +1883,12 @@ int main(int argc, char** argv) {
                             all_gpu_top32 = false;
                         }
                     }
+                }
+                {
+                    bool b_lora_en[zako_lora::kMaxBatchSlots];
+                    const int n_lora = std::min(B, zako_lora::kMaxBatchSlots);
+                    for (int b = 0; b < n_lora; ++b) b_lora_en[b] = !active[b].disable_lora;
+                    eng.shexp_lora.set_batch_enabled(b_lora_en, n_lora, eng.stream);
                 }
                 if (any_sample && all_gpu_top32) {
                     eng.forward_batch_decode_topk32(B, slots, toks, pos);
@@ -2035,6 +2046,12 @@ int main(int argc, char** argv) {
                         }
                     }
                     const bool next_topk32 = (next_any_sample && next_all_gpu_top32);
+                    {
+                        bool next_lora_en[zako_lora::kMaxBatchSlots];
+                        const int n_lora = std::min(next_B, zako_lora::kMaxBatchSlots);
+                        for (int b = 0; b < n_lora; ++b) next_lora_en[b] = !active[b].disable_lora;
+                        eng.shexp_lora.set_batch_enabled(next_lora_en, n_lora, eng.stream);
+                    }
                     eng.forward_batch_decode_launch(next_B, next_slots, next_toks, next_pos, next_topk32);
                     inflight_batch = true;
                     inflight_topk32 = next_topk32;

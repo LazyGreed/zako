@@ -2550,6 +2550,9 @@ pub fn handle_admin_route_with_peer(
 
     // Audit & Operations
     if path == "/admin/api/requests" && *method == Method::GET {
+        if ctx.role != "super_admin" {
+            return Some(forbidden("Super-admin access required."));
+        }
         let mut filter = crate::storage::request_log::RequestLogFilter {
             limit: 100,
             ..Default::default()
@@ -2595,6 +2598,9 @@ pub fn handle_admin_route_with_peer(
     }
     if let Some(raw_id) = path.strip_prefix("/admin/api/requests/") {
         if *method == Method::GET {
+            if ctx.role != "super_admin" {
+                return Some(forbidden("Super-admin access required."));
+            }
             let Some(id) = decode_segment(raw_id) else {
                 return Some(bad_req("Invalid request id"));
             };
@@ -4500,6 +4506,12 @@ mod tests {
         assert_eq!(detail["request_content"], "user: ping");
         assert_eq!(detail["response_content"], "pong!");
         assert_eq!(detail["key_prefix"], "zk_live_abcd");
+
+        let (st, _) = call(Method::GET, "/admin/api/requests", &adm_tok).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, _) = call(Method::GET, &format!("/admin/api/requests/{done_id}"), &adm_tok).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
 
         let (st, _) = call(Method::DELETE, "/admin/api/requests", &adm_tok).await;
         assert_eq!(st, StatusCode::FORBIDDEN);

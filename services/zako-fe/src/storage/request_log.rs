@@ -161,6 +161,30 @@ impl RequestLogTracker {
         response_content: String,
         finished_at: f64,
     ) {
+        self.finish_with_status(
+            id,
+            if error { "error" } else { "ok" },
+            http_status,
+            prompt_tokens,
+            completion_tokens,
+            latency_ms,
+            response_content,
+            finished_at,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_with_status(
+        &self,
+        id: &str,
+        status: &str,
+        http_status: i64,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        latency_ms: f64,
+        response_content: String,
+        finished_at: f64,
+    ) {
         let entry_opt = {
             let mut g = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             g.remove(id)
@@ -169,7 +193,7 @@ impl RequestLogTracker {
             return;
         };
         entry.finished_at = Some(finished_at);
-        entry.status = if error { "error".into() } else { "ok".into() };
+        entry.status = status.into();
         entry.http_status = Some(http_status);
         entry.prompt_tokens = prompt_tokens.max(0);
         entry.completion_tokens = completion_tokens.max(0);
@@ -186,12 +210,13 @@ impl RequestLogTracker {
 
         let store_opt = self.store.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(store) = store_opt {
+            let clear_gen = store.request_log_clear_gen();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn_blocking(move || {
-                    let _ = store.insert_request_log(&entry, MAX_DB_ROWS);
+                    let _ = store.insert_request_log_if_gen(&entry, MAX_DB_ROWS, Some(clear_gen));
                 });
             } else {
-                let _ = store.insert_request_log(&entry, MAX_DB_ROWS);
+                let _ = store.insert_request_log_if_gen(&entry, MAX_DB_ROWS, Some(clear_gen));
             }
         }
     }
@@ -224,7 +249,7 @@ impl RequestLogTracker {
             .collect();
 
         let store_opt = self.store.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let completed_entries: Vec<RequestLogEntry> = if let Some(store) = store_opt {
+        let completed_summaries: Vec<RequestLogSummary> = if let Some(store) = store_opt {
             store.list_request_logs(filter).unwrap_or_default()
         } else {
             self.recent
@@ -233,14 +258,9 @@ impl RequestLogTracker {
                 .iter()
                 .filter(|e| matches_filter(e, filter))
                 .take(limit)
-                .cloned()
+                .map(RequestLogEntry::to_summary)
                 .collect()
         };
-
-        let completed_summaries = completed_entries
-            .iter()
-            .map(RequestLogEntry::to_summary)
-            .collect();
         (active_summaries, completed_summaries)
     }
 
@@ -358,7 +378,7 @@ pub fn push_capped(buf: &mut String, piece: &str, max_bytes: usize) {
     }
 }
 
-fn make_preview(s: &str) -> String {
+pub(crate) fn make_preview(s: &str) -> String {
     let clean: String = s
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -524,10 +544,19 @@ pub fn combine_response_content(content: &str, reasoning: &str) -> String {
     } else if content.is_empty() {
         truncate_utf8(&format!("[reasoning]\n{reasoning}"), MAX_CONTENT_BYTES)
     } else {
-        truncate_utf8(
-            &format!("[reasoning]\n{reasoning}\n\n[response]\n{content}"),
-            MAX_CONTENT_BYTES,
-        )
+        // Reserve at least half the budget for [response] so long CoT never starves the final answer.
+        const OVERHEAD: usize = "[reasoning]
+
+
+[response]
+".len() + 32;
+        let total = MAX_CONTENT_BYTES.saturating_sub(OVERHEAD);
+        let resp_reserved = content.len().min(total / 2);
+        let reas_cap = total.saturating_sub(resp_reserved);
+        let reas_trunc = truncate_utf8(reasoning, reas_cap);
+        let resp_cap = total.saturating_sub(reas_trunc.len()).max(resp_reserved);
+        let resp_trunc = truncate_utf8(content, resp_cap);
+        format!("[reasoning]\n{reas_trunc}\n\n[response]\n{resp_trunc}")
     }
 }
 
@@ -553,6 +582,7 @@ impl RequestLogGuard {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn finish(
         mut self,
         http_status: i64,
@@ -568,6 +598,30 @@ impl RequestLogGuard {
                 &id,
                 http_status,
                 error,
+                prompt_tokens,
+                completion_tokens,
+                latency_ms,
+                response_content,
+                finished_at,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_aborted(
+        mut self,
+        http_status: i64,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        latency_ms: f64,
+        response_content: String,
+        finished_at: f64,
+    ) {
+        if let Some(id) = self.id.take() {
+            self.tracker.finish_with_status(
+                &id,
+                "aborted",
+                http_status,
                 prompt_tokens,
                 completion_tokens,
                 latency_ms,
@@ -596,5 +650,99 @@ impl Drop for RequestLogGuard {
                 now,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::AccessStore;
+
+    fn sample_entry(id: &str, model: &str, user: &str, status: &str, req: &str, resp: &str, ts: f64) -> RequestLogEntry {
+        RequestLogEntry {
+            id: id.into(),
+            created_at: ts,
+            finished_at: Some(ts + 0.1),
+            status: status.into(),
+            http_status: Some(if status == "ok" { 200 } else { 499 }),
+            user_id: format!("usr_{user}"),
+            username: user.into(),
+            key_id: Some("key_1".into()),
+            key_name: Some("dev_key%1".into()),
+            key_prefix: Some("zk_live_".into()),
+            auth_method: "api_key".into(),
+            endpoint: "/v1/chat/completions".into(),
+            model: model.into(),
+            node: Some("dgx".into()),
+            stream: true,
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            latency_ms: 42.0,
+            request_content: req.into(),
+            response_content: resp.into(),
+        }
+    }
+
+    #[test]
+    fn sql_pushdown_filters_like_escaping_and_byte_lengths() {
+        let store = AccessStore::open_in_memory().unwrap();
+        let e1 = sample_entry("r1", "qwen4-35b-a3b", "alice", "ok", "hello 100% world", "answer_one", 10.0);
+        let e2 = sample_entry("r2", "gemma-4-12b-it", "bob", "aborted", "hello 1000 world", "answer two", 20.0);
+        store.insert_request_log(&e1, MAX_DB_ROWS).unwrap();
+        store.insert_request_log(&e2, MAX_DB_ROWS).unwrap();
+
+        // Literal % must not match "1000"
+        let rows = store.list_request_logs(&RequestLogFilter {
+            limit: 50,
+            query: Some("100%".into()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "r1");
+        assert_eq!(rows[0].request_bytes, e1.request_content.len());
+        assert_eq!(rows[0].response_bytes, e1.response_content.len());
+
+        // status="all" returns both
+        let all = store.list_request_logs(&RequestLogFilter {
+            limit: 50,
+            status: Some("all".into()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(all.len(), 2);
+
+        // status="aborted" returns only r2
+        let ab = store.list_request_logs(&RequestLogFilter {
+            limit: 50,
+            status: Some("aborted".into()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(ab.len(), 1);
+        assert_eq!(ab[0].id, "r2");
+    }
+
+    #[test]
+    fn clear_gen_prevents_resurrection() {
+        let store = AccessStore::open_in_memory().unwrap();
+        let gen_before = store.request_log_clear_gen();
+        let _ = store.clear_request_logs().unwrap();
+        let stale = sample_entry("stale_1", "qwen4-35b-a3b", "alice", "ok", "q", "a", 10.0);
+        let inserted = store.insert_request_log_if_gen(&stale, MAX_DB_ROWS, Some(gen_before)).unwrap();
+        assert!(!inserted);
+        let rows = store.list_request_logs(&RequestLogFilter { limit: 10, ..Default::default() }).unwrap();
+        assert!(rows.is_empty());
+
+        let gen_after = store.request_log_clear_gen();
+        let fresh = sample_entry("fresh_1", "qwen4-35b-a3b", "alice", "ok", "q", "a", 11.0);
+        let inserted2 = store.insert_request_log_if_gen(&fresh, MAX_DB_ROWS, Some(gen_after)).unwrap();
+        assert!(inserted2);
+    }
+
+    #[test]
+    fn combine_response_content_preserves_response_under_long_reasoning() {
+        let long_reasoning = "r".repeat(40_000);
+        let combined = combine_response_content("FINAL_ANSWER_42", &long_reasoning);
+        assert!(combined.len() <= MAX_CONTENT_BYTES + 64);
+        assert!(combined.contains("[reasoning]"));
+        assert!(combined.contains("[response]\nFINAL_ANSWER_42"));
     }
 }

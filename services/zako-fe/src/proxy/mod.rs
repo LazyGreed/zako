@@ -2184,15 +2184,26 @@ impl<B> TranslatedSseBody<B> {
         }
         if let Some(g) = self.request_log.take() {
             let resp_txt = combine_response_content(&self.sse_content, &self.sse_reasoning);
-            g.finish(
-                if self.saw_error { 500 } else { 200 },
-                self.saw_error,
-                self.prompt_tokens,
-                self.completion_tokens,
-                lat_ms,
-                resp_txt,
-                now,
-            );
+            if !self.finished && !self.saw_done && !self.saw_error {
+                g.finish_aborted(
+                    499,
+                    self.prompt_tokens,
+                    self.completion_tokens,
+                    lat_ms,
+                    resp_txt,
+                    now,
+                );
+            } else {
+                g.finish(
+                    if self.saw_error { 500 } else { 200 },
+                    self.saw_error,
+                    self.prompt_tokens,
+                    self.completion_tokens,
+                    lat_ms,
+                    resp_txt,
+                    now,
+                );
+            }
         }
     }
 

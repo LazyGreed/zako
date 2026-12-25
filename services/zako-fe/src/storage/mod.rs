@@ -3,6 +3,7 @@ pub mod schema;
 pub mod usage;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -24,6 +25,7 @@ pub enum StorageError {
 
 pub struct AccessStore {
     conn: Mutex<Connection>,
+    request_log_clear_gen: AtomicU64,
 }
 
 impl AccessStore {
@@ -33,6 +35,7 @@ impl AccessStore {
         apply_schema_and_migrations(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            request_log_clear_gen: AtomicU64::new(0),
         })
     }
 
@@ -42,7 +45,12 @@ impl AccessStore {
         apply_schema_and_migrations(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            request_log_clear_gen: AtomicU64::new(0),
         })
+    }
+
+    pub fn request_log_clear_gen(&self) -> u64 {
+        self.request_log_clear_gen.load(Ordering::Acquire)
     }
 
     pub fn with_conn<F, T>(&self, f: F) -> Result<T, StorageError>
@@ -520,7 +528,23 @@ impl AccessStore {
         entry: &request_log::RequestLogEntry,
         max_rows: i64,
     ) -> Result<(), StorageError> {
+        self.insert_request_log_if_gen(entry, max_rows, None).map(|_| ())
+    }
+
+    /// Insert a request log row unless `clear_request_logs` incremented `request_log_clear_gen`
+    /// since `expected_gen` was captured (checked inside the SQLite mutex to prevent resurrection).
+    pub fn insert_request_log_if_gen(
+        &self,
+        entry: &request_log::RequestLogEntry,
+        max_rows: i64,
+        expected_gen: Option<u64>,
+    ) -> Result<bool, StorageError> {
         self.with_conn(|conn| {
+            if let Some(expected) = expected_gen {
+                if self.request_log_clear_gen.load(Ordering::Acquire) != expected {
+                    return Ok(false);
+                }
+            }
             conn.execute(
                 "INSERT OR REPLACE INTO request_logs (
                     id, created_at, finished_at, status, http_status,
@@ -560,38 +584,106 @@ impl AccessStore {
                     rusqlite::params![max_rows],
                 )?;
             }
-            Ok(())
+            Ok(true)
         })
     }
 
     pub fn list_request_logs(
         &self,
         filter: &request_log::RequestLogFilter,
-    ) -> Result<Vec<request_log::RequestLogEntry>, StorageError> {
-        let limit = filter.limit.clamp(1, 500);
+    ) -> Result<Vec<request_log::RequestLogSummary>, StorageError> {
+        fn like_pattern(raw: &str) -> String {
+            let mut out = String::with_capacity(raw.len() + 2);
+            out.push('%');
+            for ch in raw.chars() {
+                if matches!(ch, '\\' | '%' | '_') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out.push('%');
+            out
+        }
+
+        let limit = filter.limit.clamp(1, 500) as i64;
+        let mut clauses: Vec<String> = Vec::new();
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+        let push_val = |vals: &mut Vec<rusqlite::types::Value>, v: String| -> usize {
+            vals.push(rusqlite::types::Value::Text(v));
+            vals.len()
+        };
+
+        if let Some(ref s) = filter.status {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("all") {
+                let p = push_val(&mut bind_vals, trimmed.to_lowercase());
+                clauses.push(format!("LOWER(status) = ?{p}"));
+            }
+        }
+        if let Some(ref m) = filter.model {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() {
+                let p = push_val(&mut bind_vals, like_pattern(&trimmed.to_lowercase()));
+                clauses.push(format!("LOWER(model) LIKE ?{p} ESCAPE '\\'"));
+            }
+        }
+        if let Some(ref u) = filter.user {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() {
+                let p = push_val(&mut bind_vals, like_pattern(&trimmed.to_lowercase()));
+                clauses.push(format!(
+                    "(LOWER(username) LIKE ?{p} ESCAPE '\\' OR LOWER(user_id) LIKE ?{p} ESCAPE '\\')"
+                ));
+            }
+        }
+        if let Some(ref k) = filter.key {
+            let trimmed = k.trim();
+            if !trimmed.is_empty() {
+                let p = push_val(&mut bind_vals, like_pattern(&trimmed.to_lowercase()));
+                clauses.push(format!(
+                    "(LOWER(COALESCE(key_name, '')) LIKE ?{p} ESCAPE '\\' OR LOWER(COALESCE(key_prefix, '')) LIKE ?{p} ESCAPE '\\' OR LOWER(COALESCE(key_id, '')) LIKE ?{p} ESCAPE '\\')"
+                ));
+            }
+        }
+        if let Some(ref q) = filter.query {
+            let trimmed = q.trim();
+            if !trimmed.is_empty() {
+                let p = push_val(&mut bind_vals, like_pattern(&trimmed.to_lowercase()));
+                clauses.push(format!(
+                    "(LOWER(id) LIKE ?{p} ESCAPE '\\' OR LOWER(model) LIKE ?{p} ESCAPE '\\' OR LOWER(username) LIKE ?{p} ESCAPE '\\' OR LOWER(endpoint) LIKE ?{p} ESCAPE '\\' OR LOWER(COALESCE(node, '')) LIKE ?{p} ESCAPE '\\' OR LOWER(request_content) LIKE ?{p} ESCAPE '\\' OR LOWER(response_content) LIKE ?{p} ESCAPE '\\')"
+                ));
+            }
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        bind_vals.push(rusqlite::types::Value::Integer(limit));
+        let lim_idx = bind_vals.len();
+
+        let sql = format!(
+            "SELECT id, created_at, finished_at, status, http_status,
+                    user_id, username, key_id, key_name, key_prefix,
+                    auth_method, endpoint, model, node, stream,
+                    prompt_tokens, completion_tokens, latency_ms,
+                    SUBSTR(request_content, 1, 1024), SUBSTR(response_content, 1, 1024),
+                    LENGTH(CAST(request_content AS BLOB)), LENGTH(CAST(response_content AS BLOB))
+             FROM request_logs
+             {where_sql}
+             ORDER BY created_at DESC
+             LIMIT ?{lim_idx}"
+        );
+
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, created_at, finished_at, status, http_status,
-                        user_id, username, key_id, key_name, key_prefix,
-                        auth_method, endpoint, model, node, stream,
-                        prompt_tokens, completion_tokens, latency_ms,
-                        request_content, response_content
-                 FROM request_logs
-                 ORDER BY created_at DESC
-                 LIMIT ?1",
-            )?;
-            let fetch_lim = if filter.model.is_some()
-                || filter.user.is_some()
-                || filter.key.is_some()
-                || filter.status.is_some()
-                || filter.query.is_some()
-            {
-                request_log::MAX_DB_ROWS
-            } else {
-                limit as i64
-            };
-            let rows = stmt.query_map(rusqlite::params![fetch_lim], |r| {
-                Ok(request_log::RequestLogEntry {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals.iter()), |r| {
+                let req_head: String = r.get(18)?;
+                let resp_head: String = r.get(19)?;
+                let req_bytes: i64 = r.get(20)?;
+                let resp_bytes: i64 = r.get(21)?;
+                Ok(request_log::RequestLogSummary {
                     id: r.get(0)?,
                     created_at: r.get(1)?,
                     finished_at: r.get(2)?,
@@ -610,19 +702,15 @@ impl AccessStore {
                     prompt_tokens: r.get(15)?,
                     completion_tokens: r.get(16)?,
                     latency_ms: r.get(17)?,
-                    request_content: r.get(18)?,
-                    response_content: r.get(19)?,
+                    request_preview: request_log::make_preview(&req_head),
+                    response_preview: request_log::make_preview(&resp_head),
+                    request_bytes: req_bytes.max(0) as usize,
+                    response_bytes: resp_bytes.max(0) as usize,
                 })
             })?;
             let mut out = Vec::new();
             for row in rows {
-                let entry = row?;
-                if request_log::matches_filter(&entry, filter) {
-                    out.push(entry);
-                    if out.len() >= limit {
-                        break;
-                    }
-                }
+                out.push(row?);
             }
             Ok(out)
         })
@@ -675,6 +763,7 @@ impl AccessStore {
 
     pub fn clear_request_logs(&self) -> Result<usize, StorageError> {
         self.with_conn(|conn| {
+            self.request_log_clear_gen.fetch_add(1, Ordering::SeqCst);
             let n = conn.execute("DELETE FROM request_logs", [])?;
             Ok(n)
         })

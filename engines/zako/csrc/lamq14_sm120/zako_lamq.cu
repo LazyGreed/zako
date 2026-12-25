@@ -779,6 +779,7 @@ int main(int argc, char** argv) {
                 int think_tokens_generated = 0;
                 bool has_grammar = false;
         bool want_logprobs = false;
+        bool disable_lora = false;
         uint8_t top_logprobs = 0;
                 zako_grammar::JsonGrammarMask grammar;
             };
@@ -969,6 +970,7 @@ int main(int argc, char** argv) {
                     st.n_gen = std::max(1, std::min(req_max_new, eng.slot_caches[free_si].max_seq - static_cast<int>(pa.pids.size())));
                     st.in_think = st.sp.detect_in_think_from_prompt(pa.pids);
                     st.want_logprobs = (pa.hdr_flags & zako_ipc::FLAG_LOGPROBS) != 0;
+                    st.disable_lora = (pa.hdr_flags & zako_ipc::FLAG_DISABLE_LORA) != 0;
                     st.top_logprobs = static_cast<uint8_t>(std::min<uint32_t>(pa.areq.hdr._pad0 & 0xFFu, zako_ipc::MAX_TOP_LOGPROBS));
                     st.pf = {};
                     st.pf.prompt_ids = std::move(pa.pids);
@@ -1006,6 +1008,7 @@ int main(int argc, char** argv) {
                     }
                     IpcSlot& st = slots[best_pf];
                     eng.bind_slot(best_pf);
+                    eng.shexp_lora.set_runtime_enabled(!st.disable_lora, eng.stream);
                     bool init_ok = true;
                     if (!st.pf.initialized) {
                         eng.ensure_kv_pages_for_slot(best_pf, 0, st.pf.total + 1);
@@ -1085,6 +1088,11 @@ int main(int argc, char** argv) {
                     b_grammars.push_back(slots[si].has_grammar ? &slots[si].grammar : nullptr);
                 }
                 if (b_slots.empty()) continue;
+
+                bool b_lora_en[zako_lora::kMaxBatchSlots];
+                const int n_lora = std::min((int)b_slots.size(), zako_lora::kMaxBatchSlots);
+                for (int bi = 0; bi < n_lora; ++bi) b_lora_en[bi] = !slots[b_slots[bi]].disable_lora;
+                eng.shexp_lora.set_batch_enabled(b_lora_en, n_lora, eng.stream);
 
                 auto next_toks = eng.decode_batch_step(b_slots, b_toks, b_sps, b_counts, b_rngs, b_thinks, b_grammars);
                 for (size_t bi = 0; bi < b_slots.size(); ++bi) {

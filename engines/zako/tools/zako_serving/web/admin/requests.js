@@ -548,6 +548,13 @@
           onConfirm: async () => {
             try {
               const res = await apiRequest("DELETE", "/admin/api/requests");
+              knownUsers.clear();
+              knownKeys.clear();
+              knownModels.clear();
+              for (const fid of ["req-filter-user", "req-filter-key", "req-filter-model"]) {
+                const el = document.getElementById(fid);
+                if (el) el.value = "";
+              }
               closeInspector();
               showToast("Cleared " + fmtInt((res && res.cleared) || 0) + " logged requests.", "ok");
               await refreshRequests(true);
