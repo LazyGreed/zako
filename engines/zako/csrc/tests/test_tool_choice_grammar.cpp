@@ -142,11 +142,44 @@ static void test_json_object_still_restricts_keys() {
     assert(g.can_finish());
 }
 
+static void test_json_object_no_leading_ws_and_ws_cap() {
+    std::vector<std::string> vocab = {
+        "<eos>", " ", "\n", "{", "\"ok\"", ":", "true", "}"
+    };
+    JsonGrammarMask g;
+    g.init(vocab, {0});
+    g.reset(GrammarMode::JSON_OBJECT, {});
+
+    // Leading whitespace must be rejected before root '{'
+    assert(!g.can_accept_token(1)); // " "
+    assert(!g.can_accept_token(2)); // "\n"
+    assert(g.can_accept_token(3));  // "{"
+    assert(g.advance(3));
+
+    // Structural whitespace inside object capped at kMaxWsRun (4 bytes)
+    for (int i = 0; i < JsonGrammarMask::kMaxWsRun; ++i) {
+        assert(g.can_accept_token(1));
+        assert(g.advance(1));
+    }
+    assert(!g.can_accept_token(1)); // 5th consecutive ws rejected
+    assert(!g.can_accept_token(2));
+    assert(g.can_accept_token(4));  // ""ok""
+    assert(g.advance(4));
+    // Non-ws resets ws_run
+    assert(g.can_accept_token(1));
+    assert(g.advance(1));
+    assert(g.advance(5)); // :
+    assert(g.advance(6)); // true
+    assert(g.advance(7)); // }
+    assert(g.can_finish());
+}
+
 int main() {
     test_gemma4_named_tool_choice();
     test_gemma4_required_multiple_tools();
     test_qwen_tool_choice();
     test_json_object_still_restricts_keys();
-    std::cout << "test_tool_choice_grammar: ALL 4 TESTS PASSED\n";
+    test_json_object_no_leading_ws_and_ws_cap();
+    std::cout << "test_tool_choice_grammar: ALL 5 TESTS PASSED\n";
     return 0;
 }

@@ -636,7 +636,7 @@ public:
         {
             size_t free_vram = 0, total_vram = 0;
             if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && free_vram > (24ULL << 30)) {
-                chunk_cap = std::max(chunk_cap, 1024);
+                chunk_cap = std::max(chunk_cap, 2048);
             }
         }
         chunk_cap = std::max(chunk_cap, DFlash2Assistant::kMaxDraftTokens);

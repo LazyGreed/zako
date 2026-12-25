@@ -4,7 +4,7 @@
 
 > **Native C++/CUDA inference engine and distributed Rust serving stack for Qwen 4 and Gemma 4.**
 
-[![Version](https://img.shields.io/badge/version-0.2.31-17191B?style=flat-square)](https://github.com/LazyGreed/zako/releases) [![CUDA](https://img.shields.io/badge/CUDA-sm__86%20%7C%20sm__120a%20%7C%20sm__121a-485BFF?style=flat-square)](docs/01-architecture.md) [![License](https://img.shields.io/badge/license-GPL--3.0-656A67?style=flat-square)](LICENSE)
+[![Version](https://img.shields.io/badge/version-0.3.0-17191B?style=flat-square)](https://github.com/LazyGreed/zako/releases) [![CUDA](https://img.shields.io/badge/CUDA-sm__86%20%7C%20sm__120a%20%7C%20sm__121a-485BFF?style=flat-square)](docs/01-architecture.md) [![License](https://img.shields.io/badge/license-GPL--3.0-656A67?style=flat-square)](LICENSE)
 
 [Website](https://github.com/LazyGreed/zako) · [Documentation](https://github.com/LazyGreed/zako/docs) · [Benchmarks](docs/04-benchmarks.md) · [API Reference](docs/08-api-reference.md)
 

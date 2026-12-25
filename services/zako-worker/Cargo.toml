@@ -1,6 +1,6 @@
 [package]
 name = "zako-worker"
-version = "0.2.31"
+version = "0.3.0"
 edition = "2021"
 description = "Pure-Rust distributed inference worker for Zako (Phase R2)"
 license = "GPL-3.0-or-later"

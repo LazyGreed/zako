@@ -1,4 +1,5 @@
 #pragma once
+#include "../include/parallel_slab_loader.hpp"
 
 #include "gemma4_format.hpp"
 #include "gemma4_kernels.cuh"
@@ -459,34 +460,13 @@ public:
         gpu_allocs.push_back(d_weight_slab);
         weight_slab_bytes = payload_sz;
 
-        constexpr size_t kChunk = 64ULL * 1024ULL * 1024ULL;
-        void* h_stage = nullptr;
-        GEMMA4_ASST_CUDA_CHECK(cudaMallocHost(&h_stage, std::min<uint64_t>(kChunk, payload_sz)));
-
         const int      fd         = model_file.fd();
         const uint64_t data_start = model_file.header().data_start;
-        uint64_t       copied     = 0;
-        while (copied < payload_sz) {
-            size_t to_read = static_cast<size_t>(std::min<uint64_t>(kChunk, payload_sz - copied));
-            size_t got = 0;
-            while (got < to_read) {
-                ssize_t r = ::pread(fd, static_cast<uint8_t*>(h_stage) + got,
-                                    to_read - got, static_cast<off_t>(data_start + copied + got));
-                if (r < 0 && errno == EINTR) continue;
-                if (r <= 0) {
-                    cudaFreeHost(h_stage);
-                    if (err_out) *err_out = "pread failed on g4as file: " + g4as_path;
-                    unload();
-                    return false;
-                }
-                got += static_cast<size_t>(r);
-            }
-            GEMMA4_ASST_CUDA_CHECK(cudaMemcpy(d_weight_slab + copied, h_stage, to_read, cudaMemcpyHostToDevice));
-            ::posix_fadvise(fd, static_cast<off_t>(data_start + copied), static_cast<off_t>(to_read),
-                            POSIX_FADV_DONTNEED);
-            copied += to_read;
+        if (!zako_io::stream_file_to_gpu(fd, data_start, payload_sz, d_weight_slab, "gemma4-assistant")) {
+            if (err_out) *err_out = "parallel slab load failed on g4as file: " + g4as_path;
+            unload();
+            return false;
         }
-        GEMMA4_ASST_CUDA_CHECK(cudaFreeHost(h_stage));
 
         // Bind global tensors & infer dynamic dims (supports both 26B-A4B D_bb=2816 and dense 12B D_bb=3840)
         {

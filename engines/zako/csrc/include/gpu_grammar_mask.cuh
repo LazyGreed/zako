@@ -442,8 +442,10 @@ public:
         uint8_t   num_phase = 0; // 0:minus, 1:zero, 2:int, 3:dot_start, 4:frac, 5:exp_sign, 6:exp_digit_start, 7:exp_digit
         uint8_t   lit_kind  = 0; // 0:true, 1:false, 2:null
         uint8_t   lit_pos   = 0;
+        uint8_t   ws_run    = 0; // consecutive structural whitespace bytes (anti-stall guard)
         std::string current_key;
     };
+    static constexpr uint8_t kMaxWsRun = 4;
 
     JsonGrammarMask() = default;
 
@@ -767,9 +769,11 @@ private:
             // tool_phase == 5: done
             return is_ws(c);
         }
+        if (s.state != JsonState::STRING && s.state != JsonState::STRING_ESCAPE) {
+            if (!is_ws(c)) s.ws_run = 0;
+        }
         switch (s.state) {
             case JsonState::OBJECT_START:
-                if (is_ws(c)) return true;
                 if (c == '{') {
                     if (s.depth >= max_depth_) return false;
                     s.stack[s.depth++] = 0;
@@ -780,7 +784,7 @@ private:
                 return false;
 
             case JsonState::OBJECT_KEY:
-                if (is_ws(c)) return true;
+                if (is_ws(c)) { if (s.ws_run >= kMaxWsRun) return false; s.ws_run++; return true; }
                 if (c == '}') {
                     if (!s.can_close_container || s.depth <= 0 || s.stack[s.depth - 1] != 0) return false;
                     s.depth--;
@@ -797,7 +801,7 @@ private:
                 return false;
 
             case JsonState::OBJECT_COLON:
-                if (is_ws(c)) return true;
+                if (is_ws(c)) { if (s.ws_run >= kMaxWsRun) return false; s.ws_run++; return true; }
                 if (c == ':') {
                     s.state = JsonState::OBJECT_VALUE;
                     return true;
@@ -806,7 +810,7 @@ private:
 
             case JsonState::OBJECT_VALUE:
             case JsonState::ARRAY_VALUE_OR_END:
-                if (is_ws(c)) return true;
+                if (is_ws(c)) { if (s.ws_run >= kMaxWsRun) return false; s.ws_run++; return true; }
                 if (s.state == JsonState::ARRAY_VALUE_OR_END && c == ']') {
                     if (!s.can_close_container || s.depth <= 0 || s.stack[s.depth - 1] != 1) return false;
                     s.depth--;
@@ -869,7 +873,7 @@ private:
                 return false;
 
             case JsonState::OBJECT_COMMA_OR_END:
-                if (is_ws(c)) return true;
+                if (is_ws(c)) { if (s.ws_run >= kMaxWsRun) return false; s.ws_run++; return true; }
                 if (c == ',') {
                     s.state = JsonState::OBJECT_KEY;
                     s.can_close_container = false;
@@ -884,7 +888,7 @@ private:
                 return false;
 
             case JsonState::ARRAY_COMMA_OR_END:
-                if (is_ws(c)) return true;
+                if (is_ws(c)) { if (s.ws_run >= kMaxWsRun) return false; s.ws_run++; return true; }
                 if (c == ',') {
                     s.state = JsonState::ARRAY_VALUE_OR_END;
                     s.can_close_container = false;
@@ -1019,7 +1023,9 @@ private:
     void compute_allowed_first_bytes(const ParserState& s, std::array<uint8_t, 256>& ok) const {
         ok.fill(0);
         auto allow_ws = [&]() {
-            ok[' '] = ok['\t'] = ok['\n'] = ok['\r'] = 1;
+            if (s.ws_run < kMaxWsRun) {
+                ok[' '] = ok['\t'] = ok['\n'] = ok['\r'] = 1;
+            }
         };
         auto allow_digits = [&]() {
             for (int d = '0'; d <= '9'; ++d) ok[static_cast<size_t>(d)] = 1;
@@ -1076,7 +1082,6 @@ private:
         }
         switch (s.state) {
             case JsonState::OBJECT_START:
-                allow_ws();
                 if (s.depth < max_depth_) ok['{'] = 1;
                 break;
             case JsonState::OBJECT_KEY:

@@ -408,7 +408,8 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
         s.generated_history.push_back(tok);
         s.generated_tokens += 1;
         s.kv_len += 1;
-        if (s.grammar.mode() != zako_grammar::GrammarMode::NONE) {
+        if (!r.in_think && tok != kGemma4StartChannelTok && tok != kGemma4EndChannelTok &&
+            s.grammar.mode() != zako_grammar::GrammarMode::NONE) {
             s.grammar.advance(tok);
             if (s.grammar.is_done()) {
                 s.status = zako_grammar::SlotStatus::FINISHED;
@@ -1382,7 +1383,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
             s.kv_len            = prompt_len;
             s.status            = zako_grammar::SlotStatus::DECODE;
             zako_grammar::JsonGrammarMask* active_g =
-                (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
+                (!r.in_think && s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
             r.next_tok = sample_token_with_grammar(
                 r.sp, r.rng, r.token_counts, r.scratch_dist, active_g, sid);
             if (r.want_logprobs) {
@@ -1601,7 +1602,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                 }
                 r.pos += 1;
                 zako_grammar::JsonGrammarMask* active_g =
-                    (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
+                    (!r.in_think && s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
                 r.next_tok = r.force_close_think
                     ? kGemma4EndChannelTok
                     : sample_token_with_grammar(
@@ -1662,7 +1663,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                         &r.rng,
                         &r.token_counts,
                         &r.scratch_dist,
-                        (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr,
+                        (!r.in_think && s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr,
                         sid
                     };
                 }
@@ -1703,7 +1704,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                 }
                 r.pos += 1;
                 zako_grammar::JsonGrammarMask* active_g =
-                    (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
+                    (!r.in_think && s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
                 r.next_tok = r.force_close_think
                     ? kGemma4EndChannelTok
                     : sample_token_with_grammar(

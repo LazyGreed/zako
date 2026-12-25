@@ -1781,7 +1781,10 @@ inline void warmup_batch_decode_graphs(Gemma4Engine& eng, int max_batch_slots) {
             pos = comma + 1;
         }
     } else {
-        for (int b : {2, 4, 8, 16}) {
+        for (int b = detail::BatchDecodeGraphCache::kMinB; b <= std::min(cap_b, 8); ++b) {
+            targets.push_back(b);
+        }
+        for (int b : {12, 16}) {
             if (b <= cap_b) targets.push_back(b);
         }
         if (cap_b >= detail::BatchDecodeGraphCache::kMinB &&
