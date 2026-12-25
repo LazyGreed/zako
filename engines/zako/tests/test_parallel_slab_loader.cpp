@@ -47,6 +47,12 @@ int main() {
 
     ::close(rfd);
     ::unlink(path.c_str());
+    {
+        std::vector<uint8_t> dummy(8ULL * 1024ULL * 1024ULL);
+        int werr = 0;
+        bool ok_bad = zako_io::parallel_pread(-1, dummy.data(), dummy.size(), 0, 4, &werr);
+        assert(!ok_bad && werr == EBADF);
+    }
     std::printf("test_parallel_slab_loader: ALL CHECKS PASSED\n");
     return 0;
 }

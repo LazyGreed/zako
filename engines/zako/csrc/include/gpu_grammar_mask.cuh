@@ -445,7 +445,7 @@ public:
         uint8_t   ws_run    = 0; // consecutive structural whitespace bytes (anti-stall guard)
         std::string current_key;
     };
-    static constexpr uint8_t kMaxWsRun = 4;
+    static constexpr uint8_t kMaxWsRun = 16;
 
     JsonGrammarMask() = default;
 

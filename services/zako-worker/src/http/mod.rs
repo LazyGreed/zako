@@ -79,6 +79,7 @@ pub struct AppState {
     pub mm_semaphore: Arc<Semaphore>,
     pub image_cache: Arc<ImagePreprocessCache>,
     pub max_body_bytes: usize,
+    pub ramp_meter: Arc<crate::domain::RampMeter>,
 }
 
 impl AppState {
@@ -108,6 +109,7 @@ impl AppState {
             mm_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_MM_PREPROCESS)),
             image_cache: Arc::new(ImagePreprocessCache::default()),
             max_body_bytes: MAX_HTTP_BODY_BYTES,
+            ramp_meter: Arc::new(crate::domain::RampMeter::from_env()),
         }
     }
 
@@ -640,6 +642,25 @@ async fn metrics(State(state): State<AppState>) -> Response {
          # HELP zako_worker_rerank_requests_total Total /v1/rerank requests served.\n\
          # TYPE zako_worker_rerank_requests_total counter\n\
          zako_worker_rerank_requests_total {rerank_reqs}\n"
+    ));
+    let rm = state.ramp_meter.snapshot();
+    body.push_str(&format!(
+        "# HELP zako_worker_rampmeter_open_sessions Active agentic sessions tracked by RampMeter.\n\
+         # TYPE zako_worker_rampmeter_open_sessions gauge\n\
+         zako_worker_rampmeter_open_sessions {}\n\
+         # HELP zako_worker_rampmeter_sessions_deferred_total New sessions deferred by RampMeter high-water gate.\n\
+         # TYPE zako_worker_rampmeter_sessions_deferred_total counter\n\
+         zako_worker_rampmeter_sessions_deferred_total {}\n\
+         # HELP zako_worker_rampmeter_returning_bypasses_total Returning agentic turns prioritized by RampMeter.\n\
+         # TYPE zako_worker_rampmeter_returning_bypasses_total counter\n\
+         zako_worker_rampmeter_returning_bypasses_total {}\n\
+         # HELP zako_worker_kv_evictions_before_use_total Returning-session prefix misses indicating host/GPU KV eviction before reuse.\n\
+         # TYPE zako_worker_kv_evictions_before_use_total counter\n\
+         zako_worker_kv_evictions_before_use_total {}\n",
+        rm.open_sessions,
+        rm.sessions_deferred_total,
+        rm.returning_bypasses_total,
+        rm.evictions_before_use_total,
     ));
     WORKER_TTFT_HIST.render(
         "gen_ai_server_time_to_first_token_seconds",
@@ -2243,6 +2264,24 @@ async fn handle_chat_completions(
     }
     if let Some(a) = mm.aud_handle.take() {
         shm_guards.push(Box::new(a));
+    }
+    // RampMeter session-aware KV admission gate (arXiv:2612.38927):
+    // returning agentic turns bypass; brand-new sessions yield briefly under high KV demand.
+    let rm_session_key = crate::domain::RampMeter::session_key(None, &add_req.prompt_ids);
+    let rm_kv_cap = (entry.max_slots.max(1) as u64).saturating_mul(entry.max_seq.max(1) as u64);
+    for _ in 0..15 {
+        match state.ramp_meter.evaluate_at(
+            &canonical,
+            rm_session_key,
+            prompt_tokens as u64,
+            rm_kv_cap,
+            Instant::now(),
+        ) {
+            crate::domain::AdmitDecision::DeferNewSession { .. } => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            _ => break,
+        }
     }
     let t_ipc = Instant::now();
     lease.arm_cancel_tracking();

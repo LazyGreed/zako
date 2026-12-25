@@ -174,12 +174,37 @@ static void test_json_object_no_leading_ws_and_ws_cap() {
     assert(g.can_finish());
 }
 
+static void test_json_object_pretty_printed_nested() {
+    std::vector<std::string> vocab = {
+        "<eos>", "{", "\n    ", "\"a\"", ":", " ", "\n        ", "\"b\"", "1", "}", "\n"
+    };
+    JsonGrammarMask g;
+    g.init(vocab, {0});
+    g.reset(GrammarMode::JSON_OBJECT, {});
+    assert(g.advance(1));  // {
+    assert(g.advance(2));  // "\n    " (5 bytes, valid 4-space indent)
+    assert(g.advance(3));  // "a"
+    assert(g.advance(4));  // :
+    assert(g.advance(5));  // " "
+    assert(g.advance(1));  // {
+    assert(g.advance(6));  // "\n        " (9 bytes, valid nested 8-space indent)
+    assert(g.advance(7));  // "b"
+    assert(g.advance(4));  // :
+    assert(g.advance(8));  // 1
+    assert(g.advance(2));  // "\n    "
+    assert(g.advance(9));  // }
+    assert(g.advance(10)); // "\n"
+    assert(g.advance(9));  // }
+    assert(g.can_finish());
+}
+
 int main() {
     test_gemma4_named_tool_choice();
     test_gemma4_required_multiple_tools();
     test_qwen_tool_choice();
     test_json_object_still_restricts_keys();
     test_json_object_no_leading_ws_and_ws_cap();
-    std::cout << "test_tool_choice_grammar: ALL 5 TESTS PASSED\n";
+    test_json_object_pretty_printed_nested();
+    std::cout << "test_tool_choice_grammar: ALL 6 TESTS PASSED\n";
     return 0;
 }

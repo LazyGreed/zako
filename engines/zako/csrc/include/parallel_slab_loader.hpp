@@ -27,13 +27,21 @@ inline int default_io_threads() {
     return 8;
 }
 
-inline bool pread_exact(int fd, uint8_t* dst, size_t nbytes, uint64_t file_off) {
+inline bool pread_exact(int fd, uint8_t* dst, size_t nbytes, uint64_t file_off,
+                        int* err_out = nullptr) {
     size_t got = 0;
     while (got < nbytes) {
         ssize_t r = ::pread(fd, dst + got, nbytes - got,
                             static_cast<off_t>(file_off + got));
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return false;
+        if (r < 0) {
+            if (err_out) *err_out = errno;
+            return false;
+        }
+        if (r == 0) {
+            if (err_out) *err_out = EIO; // unexpected EOF
+            return false;
+        }
         got += static_cast<size_t>(r);
     }
     return true;
@@ -42,21 +50,23 @@ inline bool pread_exact(int fd, uint8_t* dst, size_t nbytes, uint64_t file_off) 
 // Multi-threaded pread into host buffer `dst` for large slices (>= 8 MiB).
 // Falls back to single-threaded pread for small reads to avoid thread spawn overhead.
 inline bool parallel_pread(int fd, void* dst, size_t nbytes, uint64_t file_off,
-                           int nthreads = 0) {
+                           int nthreads = 0, int* err_out = nullptr) {
+    if (err_out) *err_out = 0;
     if (nbytes == 0) return true;
     uint8_t* out = static_cast<uint8_t*>(dst);
     int nt = (nthreads > 0) ? nthreads : default_io_threads();
     constexpr size_t kMinParallelBytes = 8ULL * 1024ULL * 1024ULL;
     if (nt <= 1 || nbytes < kMinParallelBytes) {
-        return pread_exact(fd, out, nbytes, file_off);
+        return pread_exact(fd, out, nbytes, file_off, err_out);
     }
     // Cap threads so each worker reads at least 2 MiB
     int max_nt = static_cast<int>(nbytes / (2ULL * 1024ULL * 1024ULL));
     if (max_nt < 1) max_nt = 1;
     if (nt > max_nt) nt = max_nt;
-    if (nt <= 1) return pread_exact(fd, out, nbytes, file_off);
+    if (nt <= 1) return pread_exact(fd, out, nbytes, file_off, err_out);
 
     std::atomic<bool> ok{true};
+    std::atomic<int> first_err{0};
     constexpr size_t kAlign = 4096ULL;
     size_t stripe = ((nbytes + static_cast<size_t>(nt) - 1) / static_cast<size_t>(nt));
     stripe = (stripe + kAlign - 1) & ~(kAlign - 1);
@@ -67,14 +77,22 @@ inline bool parallel_pread(int fd, void* dst, size_t nbytes, uint64_t file_off,
         size_t off = static_cast<size_t>(t) * stripe;
         if (off >= nbytes) break;
         size_t len = std::min(stripe, nbytes - off);
-        workers.emplace_back([fd, out, file_off, off, len, &ok]() {
-            if (!pread_exact(fd, out + off, len, file_off + off)) {
+        workers.emplace_back([fd, out, file_off, off, len, &ok, &first_err]() {
+            int werr = 0;
+            if (!pread_exact(fd, out + off, len, file_off + off, &werr)) {
+                int expected = 0;
+                first_err.compare_exchange_strong(expected, werr ? werr : EIO,
+                                                  std::memory_order_relaxed);
                 ok.store(false, std::memory_order_relaxed);
             }
         });
     }
     for (auto& w : workers) w.join();
-    return ok.load(std::memory_order_relaxed);
+    if (!ok.load(std::memory_order_relaxed)) {
+        if (err_out) *err_out = first_err.load(std::memory_order_relaxed);
+        return false;
+    }
+    return true;
 }
 
 #if defined(__CUDACC__) || defined(__CUDA_RUNTIME_H__)
@@ -135,9 +153,10 @@ inline bool stream_file_to_gpu(int fd, uint64_t file_off, uint64_t nbytes,
             ::posix_fadvise(fd, static_cast<off_t>(next_off), static_cast<off_t>(next_len),
                             POSIX_FADV_WILLNEED);
         }
-        if (!parallel_pread(fd, h_stage[cur], to_read, file_off + copied, nthreads)) {
+        int io_err = 0;
+        if (!parallel_pread(fd, h_stage[cur], to_read, file_off + copied, nthreads, &io_err)) {
             std::fprintf(stderr, "[%s] parallel_pread failed at offset %llu (errno=%d)\n",
-                         tag, static_cast<unsigned long long>(file_off + copied), errno);
+                         tag, static_cast<unsigned long long>(file_off + copied), io_err);
             cleanup();
             return false;
         }

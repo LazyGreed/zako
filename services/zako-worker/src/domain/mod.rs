@@ -1,3 +1,4 @@
+pub mod admission;
 pub mod config;
 pub mod gpu_profile;
 pub mod types;
@@ -25,3 +26,5 @@ pub use types::{
     PromptTokensDetails, SlotState, StreamOptions, UsageStats, WorkerError, WorkerResult,
     ZakoMetrics, WORKER_SECRET_HEADER,
 };
+
+pub use admission::{AdmitDecision, RampMeter, RampMeterSnapshot};

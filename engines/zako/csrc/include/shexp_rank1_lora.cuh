@@ -123,20 +123,30 @@ __global__ void shexp_rank1_swiglu_add_f32_kernel(
 }
 
 struct ShExpRank1Lora {
-    float*   d_a_slab        = nullptr; // [kMaxLayers, kInDim]
-    float*   d_b_slab        = nullptr; // [kMaxLayers, kOutDim]
-    float*   d_eff_scale     = nullptr; // [kMaxBatchSlots] CUDA-Graph-safe per-slot scales
-    int*     d_scale_stride  = nullptr; // [1] 0=broadcast d_eff_scale[0], 1=per-token d_eff_scale[t]
-    float*   h_eff_scale_pin = nullptr; // pinned host mirror [kMaxBatchSlots]
-    int*     h_stride_pin    = nullptr; // pinned host mirror [1]
-    uint64_t layer_mask      = 0;
-    float    alpha           = 1.0f;
-    float    eff_scale       = 0.0f;
-    float    cur_eff_scale   = 0.0f;
-    int      cur_stride      = 0;
-    int      num_layers      = 0;
+    static constexpr int kPinRing = 4;
+
+    float*      d_a_slab                 = nullptr; // [kMaxLayers, kInDim]
+    float*      d_b_slab                 = nullptr; // [kMaxLayers, kOutDim]
+    float*      d_eff_scale              = nullptr; // [kMaxBatchSlots] CUDA-Graph-safe per-slot scales
+    int*        d_scale_stride           = nullptr; // [1] 0=broadcast d_eff_scale[0], 1=per-token d_eff_scale[t]
+    float*      h_eff_scale_pin          = nullptr; // pinned host ring [kPinRing * kMaxBatchSlots]
+    int*        h_stride_pin             = nullptr; // pinned host ring [kPinRing]
+    cudaEvent_t h_pin_done[kPinRing]     = {};
+    bool        h_pin_inflight[kPinRing] = {};
+    int         h_pin_cursor             = 0;
+    uint64_t    layer_mask               = 0;
+    float       alpha                    = 1.0f;
+    float       eff_scale                = 0.0f;
+    float       cur_eff_scale            = 0.0f;
+    int         cur_stride               = 0;
+    int         num_layers               = 0;
 
     void release() {
+        for (int i = 0; i < kPinRing; ++i) {
+            if (h_pin_done[i]) { cudaEventDestroy(h_pin_done[i]); h_pin_done[i] = nullptr; }
+            h_pin_inflight[i] = false;
+        }
+        h_pin_cursor = 0;
         if (d_a_slab)        { cudaFree(d_a_slab);            d_a_slab        = nullptr; }
         if (d_b_slab)        { cudaFree(d_b_slab);            d_b_slab        = nullptr; }
         if (d_eff_scale)     { cudaFree(d_eff_scale);         d_eff_scale     = nullptr; }
@@ -150,22 +160,43 @@ struct ShExpRank1Lora {
         num_layers    = 0;
     }
 
-    // CUDA-Graph-safe broadcast runtime enable/disable (async H2D on target stream).
+    int acquire_pin_slot() {
+        const int idx = h_pin_cursor;
+        h_pin_cursor = (h_pin_cursor + 1) % kPinRing;
+        if (h_pin_inflight[idx] && h_pin_done[idx]) {
+            cudaEventSynchronize(h_pin_done[idx]);
+            h_pin_inflight[idx] = false;
+        }
+        return idx;
+    }
+
+    // CUDA-Graph-safe broadcast runtime enable/disable (ring-buffered async H2D on target stream).
     void set_runtime_enabled(bool enabled, cudaStream_t stream) {
         if (!d_eff_scale || !d_scale_stride || !h_eff_scale_pin || !h_stride_pin || !active()) return;
         const float target = enabled ? eff_scale : 0.0f;
         if (cur_stride == 0 && target == cur_eff_scale) return;
         cur_stride = 0;
         cur_eff_scale = target;
-        h_eff_scale_pin[0] = target;
-        *h_stride_pin = 0;
-        cudaMemcpyAsync(d_eff_scale, h_eff_scale_pin, sizeof(float), cudaMemcpyHostToDevice, stream);
-        cudaMemcpyAsync(d_scale_stride, h_stride_pin, sizeof(int), cudaMemcpyHostToDevice, stream);
+        const int slot = acquire_pin_slot();
+        float* h_scale = h_eff_scale_pin + (size_t)slot * kMaxBatchSlots;
+        int*   h_str   = h_stride_pin + slot;
+        h_scale[0] = target;
+        *h_str = 0;
+        cudaMemcpyAsync(d_eff_scale, h_scale, sizeof(float), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_scale_stride, h_str, sizeof(int), cudaMemcpyHostToDevice, stream);
+        if (h_pin_done[slot]) {
+            cudaEventRecord(h_pin_done[slot], stream);
+            h_pin_inflight[slot] = true;
+        }
     }
 
     // CUDA-Graph-safe per-slot batch enable/disable for mixed-flag serve_batch decode steps.
     void set_batch_enabled(const bool* enabled_per_tok, int T, cudaStream_t stream) {
         if (!d_eff_scale || !d_scale_stride || !h_eff_scale_pin || !h_stride_pin || !active() || T <= 0) return;
+        if (T > kMaxBatchSlots) {
+            fprintf(stderr, "[shexp-lora] WARNING: batch T=%d exceeds kMaxBatchSlots=%d; clamping per-slot LoRA flags\n",
+                    T, kMaxBatchSlots);
+        }
         const int n = (T < kMaxBatchSlots) ? T : kMaxBatchSlots;
         bool all_same = true;
         for (int i = 1; i < n; ++i) {
@@ -177,12 +208,19 @@ struct ShExpRank1Lora {
         }
         cur_stride = 1;
         cur_eff_scale = -1.0f;
+        const int slot = acquire_pin_slot();
+        float* h_scale = h_eff_scale_pin + (size_t)slot * kMaxBatchSlots;
+        int*   h_str   = h_stride_pin + slot;
         for (int i = 0; i < n; ++i) {
-            h_eff_scale_pin[i] = enabled_per_tok[i] ? eff_scale : 0.0f;
+            h_scale[i] = enabled_per_tok[i] ? eff_scale : 0.0f;
         }
-        *h_stride_pin = 1;
-        cudaMemcpyAsync(d_eff_scale, h_eff_scale_pin, (size_t)n * sizeof(float), cudaMemcpyHostToDevice, stream);
-        cudaMemcpyAsync(d_scale_stride, h_stride_pin, sizeof(int), cudaMemcpyHostToDevice, stream);
+        *h_str = 1;
+        cudaMemcpyAsync(d_eff_scale, h_scale, (size_t)n * sizeof(float), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_scale_stride, h_str, sizeof(int), cudaMemcpyHostToDevice, stream);
+        if (h_pin_done[slot]) {
+            cudaEventRecord(h_pin_done[slot], stream);
+            h_pin_inflight[slot] = true;
+        }
     }
 
     bool active() const { return layer_mask != 0 && eff_scale != 0.0f; }
@@ -340,10 +378,17 @@ struct ShExpRank1Lora {
             cudaMalloc(&d_b_slab, h_b.size() * sizeof(float)) != cudaSuccess ||
             cudaMalloc(&d_eff_scale, kMaxBatchSlots * sizeof(float)) != cudaSuccess ||
             cudaMalloc(&d_scale_stride, sizeof(int)) != cudaSuccess ||
-            cudaHostAlloc(&h_eff_scale_pin, kMaxBatchSlots * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
-            cudaHostAlloc(&h_stride_pin, sizeof(int), cudaHostAllocDefault) != cudaSuccess) {
+            cudaHostAlloc(&h_eff_scale_pin, (size_t)kPinRing * kMaxBatchSlots * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&h_stride_pin, (size_t)kPinRing * sizeof(int), cudaHostAllocDefault) != cudaSuccess) {
             release();
             return false;
+        }
+        for (int i = 0; i < kPinRing; ++i) {
+            if (cudaEventCreateWithFlags(&h_pin_done[i], cudaEventDisableTiming) != cudaSuccess) {
+                release();
+                return false;
+            }
+            h_pin_inflight[i] = false;
         }
         cur_eff_scale = eff_scale;
         cur_stride = 0;
