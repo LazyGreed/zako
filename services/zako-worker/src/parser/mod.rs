@@ -74,6 +74,7 @@ pub struct ReasoningToolParser {
     extract_fenced_json_tools: bool,
     emitted_any_tool_call: bool,
     accumulated_content: String,
+    seen_tool_calls: std::collections::HashSet<(String, String)>,
     tool_schemas: std::collections::HashMap<String, Value>,
     is_glimmer: bool,
     prefilled_atem: bool,
@@ -93,6 +94,7 @@ impl ReasoningToolParser {
             extract_fenced_json_tools,
             emitted_any_tool_call: false,
             accumulated_content: String::new(),
+            seen_tool_calls: std::collections::HashSet::new(),
             tool_schemas: std::collections::HashMap::new(),
             is_glimmer: false,
             prefilled_atem: false,
@@ -167,9 +169,11 @@ impl ReasoningToolParser {
             let body = std::mem::take(&mut self.tool_buf);
             let complete = body.contains("</atem:invoke>") || body.contains("</atem:function_calls>");
             if complete {
-                let calls = self.parse_atem_function_calls(&body);
-                if !calls.is_empty() {
-                    out.tool_calls.extend(calls);
+                let parsed = self.parse_atem_function_calls(&body);
+                if !parsed.is_empty() {
+                    for (name, args) in parsed {
+                        self.emit_tool_call(&mut out.tool_calls, name, args);
+                    }
                 } else if !body.is_empty() && !self.prefilled_atem {
                     out.content.push_str(&body);
                 }
@@ -186,8 +190,8 @@ impl ReasoningToolParser {
             let complete = body.contains("</function>")
                 || (body.trim().starts_with('{') && serde_json::from_str::<Value>(body.trim()).is_ok());
             if complete {
-                if let Some(tc) = self.parse_tool_call_body(&body) {
-                    out.tool_calls.push(tc);
+                if let Some((name, args)) = self.parse_tool_call_body(&body) {
+                    self.emit_tool_call(&mut out.tool_calls, name, args);
                 } else {
                     out.content.push_str(&body);
                 }
@@ -198,8 +202,8 @@ impl ReasoningToolParser {
         } else if self.mode == ParserMode::InGemmaToolCall {
             let body = std::mem::take(&mut self.tool_buf);
             if body.trim_end().ends_with('}') {
-                if let Some(tc) = self.parse_gemma_tool_call_body(&body) {
-                    out.tool_calls.push(tc);
+                if let Some((name, args)) = self.parse_gemma_tool_call_body(&body) {
+                    self.emit_tool_call(&mut out.tool_calls, name, args);
                 } else if !body.is_empty() {
                     out.content.push_str(&body);
                 }
@@ -513,9 +517,11 @@ impl ReasoningToolParser {
                         }
                         self.buf.drain(..pos + tag.len());
                         let body = std::mem::take(&mut self.tool_buf);
-                        let calls = self.parse_atem_function_calls(&body);
-                        if !calls.is_empty() {
-                            out.tool_calls.extend(calls);
+                        let parsed = self.parse_atem_function_calls(&body);
+                        if !parsed.is_empty() {
+                            for (name, args) in parsed {
+                                self.emit_tool_call(&mut out.tool_calls, name, args);
+                            }
                         } else if !body.is_empty() {
                             out.content.push_str(ATEM_FC_OPEN);
                             out.content.push_str(&body);
@@ -545,8 +551,8 @@ impl ReasoningToolParser {
                         }
                         self.buf.drain(..pos + tag.len());
                         let body = std::mem::take(&mut self.tool_buf);
-                        if let Some(tc) = self.parse_tool_call_body(&body) {
-                            out.tool_calls.push(tc);
+                        if let Some((name, args)) = self.parse_tool_call_body(&body) {
+                            self.emit_tool_call(&mut out.tool_calls, name, args);
                         } else {
                             out.content.push_str(TOOL_CALL_OPEN);
                             out.content.push_str(&body);
@@ -576,8 +582,8 @@ impl ReasoningToolParser {
                         }
                         self.buf.drain(..pos + tag.len());
                         let body = std::mem::take(&mut self.tool_buf);
-                        if let Some(tc) = self.parse_gemma_tool_call_body(&body) {
-                            out.tool_calls.push(tc);
+                        if let Some((name, args)) = self.parse_gemma_tool_call_body(&body) {
+                            self.emit_tool_call(&mut out.tool_calls, name, args);
                         } else {
                             out.content.push_str(&body);
                         }
@@ -615,9 +621,17 @@ impl ReasoningToolParser {
         })
     }
 
+    fn emit_tool_call(&mut self, out: &mut Vec<Value>, name: String, arguments: String) {
+        let key = (name.clone(), canonicalize_tool_arguments(&arguments));
+        if !self.seen_tool_calls.insert(key) {
+            return;
+        }
+        out.push(self.next_tool_call_value(name, arguments));
+    }
+
     /// Parse inner `<tool_call>...</tool_call>` body as either JSON (`{"name": ..., "arguments": ...}`)
     /// or Qwen4 XML (`<function=name><parameter=k>v</parameter></function>`).
-    fn parse_atem_function_calls(&mut self, body: &str) -> Vec<Value> {
+    fn parse_atem_function_calls(&mut self, body: &str) -> Vec<(String, String)> {
         let mut calls = Vec::new();
         let mut rest = body;
         while let Some(inv_idx) = rest.find("<atem:invoke") {
@@ -665,26 +679,15 @@ impl ReasoningToolParser {
                 p_rest = p_next;
             }
             if !name.is_empty() {
-                let id = format!("call_{}", self.tool_call_seq);
-                let index = self.tool_call_seq;
-                self.tool_call_seq += 1;
                 let arguments = Value::Object(args).to_string();
-                calls.push(serde_json::json!({
-                    "index": index,
-                    "id": id,
-                    "type": "function",
-                    "function": {
-                        "name": name,
-                        "arguments": arguments,
-                    }
-                }));
+                calls.push((name, arguments));
             }
             rest = next_rest;
         }
         calls
     }
 
-    fn parse_tool_call_body(&mut self, raw: &str) -> Option<Value> {
+    fn parse_tool_call_body(&mut self, raw: &str) -> Option<(String, String)> {
         let body = strip_special_tokens(raw).trim().to_string();
         if body.is_empty() {
             return None;
@@ -692,7 +695,7 @@ impl ReasoningToolParser {
         // 1. JSON format
         if let Ok(val) = serde_json::from_str::<Value>(&body) {
             if let Some((name, args)) = extract_name_and_args(&val) {
-                return Some(self.next_tool_call_value(name, args));
+                return Some((name, args));
             }
         }
         // 2. Qwen4 XML format: <function=foo><parameter=bar>val</parameter></function>
@@ -777,13 +780,13 @@ impl ReasoningToolParser {
                 cursor = next_cursor;
             }
             let args_json = serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".into());
-            return Some(self.next_tool_call_value(fn_name, args_json));
+            return Some((fn_name, args_json));
         }
         None
     }
 
     /// Parse Gemma 4 native `call:fn_name{key:<|"|>val<|"|>,num:42}` body.
-    fn parse_gemma_tool_call_body(&mut self, raw: &str) -> Option<Value> {
+    fn parse_gemma_tool_call_body(&mut self, raw: &str) -> Option<(String, String)> {
         let s = raw.trim();
         let rest = s.strip_prefix("call:")?;
         let brace = rest.find('{')?;
@@ -794,7 +797,7 @@ impl ReasoningToolParser {
         let args_raw = rest[brace..].trim();
         if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(args_raw) {
             let args_str = serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".into());
-            return Some(self.next_tool_call_value(fn_name, args_str));
+            return Some((fn_name, args_str));
         }
         let inner = rest[brace + 1..].strip_suffix('}')?.trim();
         let mut json_buf = String::with_capacity(inner.len() + 16);
@@ -868,7 +871,7 @@ impl ReasoningToolParser {
             Ok(v) => serde_json::to_string(&v).unwrap_or_else(|_| "{}".into()),
             Err(_) => "{}".to_string(),
         };
-        Some(self.next_tool_call_value(fn_name, args_str))
+        Some((fn_name, args_str))
     }
 
     /// Extract fenced ```json {"name": ..., "arguments": ...} ``` or standalone JSON tool calls.
@@ -894,12 +897,12 @@ impl ReasoningToolParser {
                     }
                     if all_valid {
                         for (n, a) in parsed {
-                            calls.push(self.next_tool_call_value(n, a));
+                            self.emit_tool_call(&mut calls, n, a);
                         }
                         return (String::new(), calls);
                     }
                 } else if let Some((n, a)) = extract_name_and_args(&val) {
-                    calls.push(self.next_tool_call_value(n, a));
+                    self.emit_tool_call(&mut calls, n, a);
                     return (String::new(), calls);
                 }
             }
@@ -924,7 +927,7 @@ impl ReasoningToolParser {
                 if let Ok(val) = serde_json::from_str::<Value>(block_body) {
                     if let Some((n, a)) = extract_name_and_args(&val) {
                         cleaned.push_str(&rest[..fence_start]);
-                        calls.push(self.next_tool_call_value(n, a));
+                        self.emit_tool_call(&mut calls, n, a);
                         rest = &body_start[fence_end + 3..];
                         matched = true;
                     }
@@ -938,6 +941,32 @@ impl ReasoningToolParser {
         }
         cleaned.push_str(rest);
         (cleaned.trim().to_string(), calls)
+    }
+}
+
+fn canonicalize_json_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = serde_json::Map::with_capacity(map.len());
+            for k in keys {
+                sorted.insert(k.clone(), canonicalize_json_value(&map[k]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn canonicalize_tool_arguments(raw: &str) -> String {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(val) => {
+            let canon = canonicalize_json_value(&val);
+            serde_json::to_string(&canon).unwrap_or_else(|_| raw.trim().to_string())
+        }
+        Err(_) => raw.trim().to_string(),
     }
 }
 
@@ -1228,5 +1257,83 @@ mod glimmer_tests {
         out.content.push_str(&tail.content);
         assert!(out.tool_calls.is_empty());
         assert!(out.content.is_empty(), "leaked xml: {:?}", out.content);
+    }
+
+    #[test]
+    fn dedupes_identical_gemma_tool_calls_preserving_order_and_indices() {
+        let raw = concat!(
+            "<|call>call:get_weather{city:<|\"|>Phnom Penh<|\"|>}<call|>",
+            "<|call>call:get_exchange_rate{from:<|\"|>USD<|\"|>,to:<|\"|>KHR<|\"|>}<call|>",
+            "<|call>call:get_exchange_rate{from:<|\"|>USD<|\"|>,to:<|\"|>KHR<|\"|>}<call|>",
+            "<|call>call:get_exchange_rate{from:<|\"|>USD<|\"|>,to:<|\"|>KHR<|\"|>}<call|>",
+            "<|call>call:get_weather{city:<|\"|>Phnom Penh<|\"|>}<call|>",
+        );
+        let parsed = ReasoningToolParser::parse_complete(raw, false, true);
+        assert!(parsed.content.is_empty(), "duplicate leaked into content: {:?}", parsed.content);
+        assert_eq!(parsed.tool_calls.len(), 2);
+        assert_eq!(parsed.tool_calls[0]["index"], 0);
+        assert_eq!(parsed.tool_calls[0]["id"], "call_1");
+        assert_eq!(parsed.tool_calls[0]["function"]["name"], "get_weather");
+        assert_eq!(parsed.tool_calls[1]["index"], 1);
+        assert_eq!(parsed.tool_calls[1]["id"], "call_2");
+        assert_eq!(parsed.tool_calls[1]["function"]["name"], "get_exchange_rate");
+    }
+
+    #[test]
+    fn preserves_parallel_calls_with_same_name_and_different_args() {
+        let raw = concat!(
+            "<|call>call:get_weather{city:<|\"|>Tokyo<|\"|>}<call|>",
+            "<|call>call:get_weather{city:<|\"|>London<|\"|>}<call|>",
+            "<|call>call:get_weather{city:<|\"|>Tokyo<|\"|>}<call|>",
+        );
+        let parsed = ReasoningToolParser::parse_complete(raw, false, true);
+        assert!(parsed.content.is_empty());
+        assert_eq!(parsed.tool_calls.len(), 2);
+        let a0: Value =
+            serde_json::from_str(parsed.tool_calls[0]["function"]["arguments"].as_str().unwrap())
+                .unwrap();
+        let a1: Value =
+            serde_json::from_str(parsed.tool_calls[1]["function"]["arguments"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(a0["city"], "Tokyo");
+        assert_eq!(a1["city"], "London");
+    }
+
+    #[test]
+    fn dedupes_json_whitespace_and_key_order_equivalents_across_stream() {
+        let mut p = ReasoningToolParser::new(false, true);
+        let chunks = [
+            r#"<tool_call>{"name":"get_exchange_rate","arguments":{"from":"USD","to":"KHR"}}</tool_call>"#,
+            r#"<tool_call>{"name":"get_exchange_rate","arguments":{  "to": "KHR",  "from": "USD"  }}</tool_call>"#,
+        ];
+        let mut calls = Vec::new();
+        let mut content = String::new();
+        for c in chunks {
+            let d = p.push(c);
+            calls.extend(d.tool_calls);
+            content.push_str(&d.content);
+        }
+        let tail = p.finish();
+        calls.extend(tail.tool_calls);
+        content.push_str(&tail.content);
+        assert!(content.is_empty(), "duplicate leaked into content: {content:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_exchange_rate");
+    }
+
+    #[test]
+    fn canonicalize_tool_arguments_falls_back_to_trimmed_raw_for_invalid_json() {
+        assert_eq!(
+            canonicalize_tool_arguments(" { \"b\": 1, \"a\": [2, {\"y\": 3, \"x\": 4}] } "),
+            r#"{"a":[2,{"x":4,"y":3}],"b":1}"#
+        );
+        assert_eq!(
+            canonicalize_tool_arguments("  {not valid json  "),
+            "{not valid json"
+        );
+        assert_eq!(
+            canonicalize_tool_arguments("  {not valid json  "),
+            canonicalize_tool_arguments("{not valid json")
+        );
     }
 }

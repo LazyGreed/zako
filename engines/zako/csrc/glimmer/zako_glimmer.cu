@@ -2577,7 +2577,9 @@ public:
                     bool   use_df;
                 };
                 std::vector<PfPiece> pieces;
-                const int pf_budget = !active.empty() ? std::min(chunk_cap, 256) : chunk_cap;
+                const int pf_budget = !active.empty()
+                    ? std::min(chunk_cap, 256)
+                    : (prefilling.size() > 1 ? std::min(chunk_cap, 512) : chunk_cap);
                 int budget = pf_budget;
                 for (size_t idx : order) {
                     if (budget <= 0) break;
