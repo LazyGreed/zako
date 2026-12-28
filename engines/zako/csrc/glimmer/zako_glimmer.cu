@@ -148,6 +148,10 @@ public:
     int max_seq   = 32768;
     int max_slots = 1;
     int chunk_cap = 512;
+    // Sliding-window ring buffer MUST hold at least (sliding_window + chunk_cap - 1)
+    // slots so a chunked prefill write of up to `chunk_cap` tokens never overwrites
+    // past positions in [pos_start + 1 - sliding_window, pos_start - 1] before attention reads them.
+    int swa_ring_cap() const { return cfg.sliding_window + chunk_cap; }
     enum class KvMode { BF16 = 0, FP8 = 1, NVFP4_MIXED = 2 };
     KvMode kv_mode   = KvMode::BF16;
     bool   keep_l0_k = false;
@@ -350,7 +354,7 @@ public:
         size_t bytes = 0;
         for (int l = 0; l < cfg.num_layers; ++l) {
             bool sliding = cfg.is_sliding_layer(l);
-            int cap = sliding ? cfg.sliding_window : global_cap;
+            int cap = sliding ? swa_ring_cap() : global_cap;
             if (kv_mode == KvMode::FP8 && !layer_keep_bf16(l)) {
                 bytes += static_cast<size_t>(cap) * KVdim * 2 * sizeof(uint8_t)
                        + static_cast<size_t>(cap) * cfg.num_kv_heads * 2 * sizeof(float);
@@ -450,7 +454,7 @@ public:
                     if (old_cap > 0 && sliding) {
                         nkb[l] = slot_k_caches[slot][l]; nvb[l] = slot_v_caches[slot][l];
                     } else {
-                        int cap = sliding ? cfg.sliding_window : target;
+                        int cap = sliding ? swa_ring_cap() : target;
                         nkb[l] = slot_kv_alloc<__nv_bfloat16>(static_cast<size_t>(cap) * KVdim);
                         nvb[l] = slot_kv_alloc<__nv_bfloat16>(static_cast<size_t>(cap) * KVdim);
                     }
@@ -461,7 +465,7 @@ public:
                     nks[l] = slot_k_scales_fp8[slot][l]; nvs[l] = slot_v_scales_fp8[slot][l];
                     continue;
                 }
-                int cap = sliding ? cfg.sliding_window : target;
+                int cap = sliding ? swa_ring_cap() : target;
                 nk[l]  = slot_kv_alloc<uint8_t>(static_cast<size_t>(cap) * KVdim);
                 nv[l]  = slot_kv_alloc<uint8_t>(static_cast<size_t>(cap) * KVdim);
                 nks[l] = slot_kv_alloc<float>(static_cast<size_t>(cap) * cfg.num_kv_heads);
@@ -496,7 +500,7 @@ public:
                     if (old_cap > 0) {
                         nk[l] = slot_k_caches[slot][l]; nv[l] = slot_v_caches[slot][l];
                     } else {
-                        size_t elems = static_cast<size_t>(cfg.sliding_window) * KVdim;
+                        size_t elems = static_cast<size_t>(swa_ring_cap()) * KVdim;
                         nk[l] = slot_kv_alloc<__nv_bfloat16>(elems);
                         nv[l] = slot_kv_alloc<__nv_bfloat16>(elems);
                     }
@@ -539,7 +543,7 @@ public:
                     nk[l] = slot_k_caches[slot][l]; nv[l] = slot_v_caches[slot][l];
                     continue;
                 }
-                int cap = sliding ? cfg.sliding_window : target;
+                int cap = sliding ? swa_ring_cap() : target;
                 nk[l] = slot_kv_alloc<__nv_bfloat16>(static_cast<size_t>(cap) * KVdim);
                 nv[l] = slot_kv_alloc<__nv_bfloat16>(static_cast<size_t>(cap) * KVdim);
                 if (copy_len > 0 && !sliding) {
@@ -645,11 +649,6 @@ public:
         slot_v_scales_fp4.resize(max_slots);
         slot_cached_tokens.resize(max_slots);
         slot_global_cap.assign(max_slots, 0);
-        ensure_slot_kv(0, std::min(max_seq, 16384));
-        if (kv_mode == KvMode::BF16) {
-            k_caches = slot_k_caches[0];
-            v_caches = slot_v_caches[0];
-        }
         {
             size_t free_vram = 0, total_vram = 0;
             if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && free_vram > (24ULL << 30)) {
@@ -657,6 +656,11 @@ public:
             }
         }
         chunk_cap = std::max(chunk_cap, DFlash2Assistant::kMaxDraftTokens);
+        ensure_slot_kv(0, std::min(max_seq, 16384));
+        if (kv_mode == KvMode::BF16) {
+            k_caches = slot_k_caches[0];
+            v_caches = slot_v_caches[0];
+        }
         max_batch_tokens = std::max({max_slots, DFlash2Assistant::kMaxDraftTokens, chunk_cap});
         const int max_logit_rows = std::max(max_slots, 128);
         size_t total_kv_bytes = kv_bytes_for_cap(slot_global_cap[0]);
@@ -899,7 +903,7 @@ public:
         for (int l = 0; l < cfg.num_layers; ++l) {
             const auto& lw = layers[l];
             bool sliding = cfg.is_sliding_layer(l);
-            int kv_cap = sliding ? cfg.sliding_window : slot_global_cap[slot];
+            int kv_cap = sliding ? swa_ring_cap() : slot_global_cap[slot];
 
             launch_glimmer_centered_rmsnorm(d_hidden, lw.input_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
 
@@ -1149,7 +1153,7 @@ public:
         for (int l = 0; l < cfg.num_layers; ++l) {
             const auto& lw = layers[l];
             bool sliding = cfg.is_sliding_layer(l);
-            int kv_cap = sliding ? cfg.sliding_window : max_seq;
+            int kv_cap = sliding ? swa_ring_cap() : max_seq;
             launch_glimmer_centered_rmsnorm(d_hidden, lw.input_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
 
             if (B >= 2 && lw.qkvg_fused.w_packed != nullptr) {
@@ -1369,7 +1373,7 @@ public:
         for (int l = 0; l < cfg.num_layers; ++l) {
             const auto& lw = layers[l];
             bool sliding = cfg.is_sliding_layer(l);
-            int kv_cap = sliding ? cfg.sliding_window : max_seq;
+            int kv_cap = sliding ? swa_ring_cap() : max_seq;
             launch_glimmer_centered_rmsnorm(d_hidden, lw.input_ln, d_normed, B, D, cfg.rms_norm_eps, stream);
 
             if (B >= 2 && lw.qkvg_fused.w_packed != nullptr) {
@@ -1508,7 +1512,7 @@ public:
         if (best_idx < 0) return 0;
         auto& snap = swa_snapshots[best_idx];
         snap.last_used = ++swa_snap_clock;
-        const size_t swa_elems = static_cast<size_t>(cfg.sliding_window) * cfg.num_kv_heads * cfg.head_dim;
+        const size_t swa_elems = static_cast<size_t>(swa_ring_cap()) * cfg.num_kv_heads * cfg.head_dim;
         const size_t glob_kv_bytes = static_cast<size_t>(best_len) * cfg.num_kv_heads * (cfg.head_dim / 2);
         const size_t glob_sc_bytes = static_cast<size_t>(best_len) * cfg.num_kv_heads * (cfg.head_dim / 16);
         for (int l = 0; l < cfg.num_layers; ++l) {
@@ -1564,7 +1568,7 @@ public:
         dst->glob_v.resize(cfg.num_layers);
         dst->glob_ks.resize(cfg.num_layers);
         dst->glob_vs.resize(cfg.num_layers);
-        const size_t swa_elems = static_cast<size_t>(cfg.sliding_window) * cfg.num_kv_heads * cfg.head_dim;
+        const size_t swa_elems = static_cast<size_t>(swa_ring_cap()) * cfg.num_kv_heads * cfg.head_dim;
         const size_t glob_kv_bytes = static_cast<size_t>(snap_len) * cfg.num_kv_heads * (cfg.head_dim / 2);
         const size_t glob_sc_bytes = static_cast<size_t>(snap_len) * cfg.num_kv_heads * (cfg.head_dim / 16);
         for (int l = 0; l < cfg.num_layers; ++l) {
