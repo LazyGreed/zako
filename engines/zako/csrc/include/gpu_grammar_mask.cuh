@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "serve_protocol.hpp"
@@ -447,6 +448,17 @@ public:
         uint8_t   lit_pos   = 0;
         uint8_t   ws_run    = 0; // consecutive structural whitespace bytes (anti-stall guard)
         std::string current_key;
+        std::string active_tool;
+        std::string active_param;
+    };
+
+    enum class ParamType : uint8_t {
+        ANY = 0,
+        STRING,
+        NUMBER,
+        BOOL,
+        ARRAY,
+        OBJECT,
     };
     static constexpr uint8_t kMaxWsRun = 16;
 
@@ -502,7 +514,42 @@ public:
 
     void reset(GrammarMode mode, const std::vector<std::string>& allowed_top_level_keys = {}) {
         mode_ = mode;
-        allowed_top_level_keys_ = allowed_top_level_keys;
+        allowed_top_level_keys_.clear();
+        tool_param_types_.clear();
+        if (is_tool_call_grammar(mode)) {
+            for (const auto& raw : allowed_top_level_keys) {
+                size_t bar = raw.find('|');
+                if (bar == std::string::npos) {
+                    if (!raw.empty()) allowed_top_level_keys_.push_back(raw);
+                } else {
+                    std::string tname = raw.substr(0, bar);
+                    if (tname.empty()) continue;
+                    allowed_top_level_keys_.push_back(tname);
+                    auto& pmap = tool_param_types_[tname];
+                    size_t pos = bar + 1;
+                    while (pos < raw.size()) {
+                        size_t semi = raw.find(';', pos);
+                        if (semi == std::string::npos) semi = raw.size();
+                        size_t eq = raw.find('=', pos);
+                        if (eq != std::string::npos && eq > pos && eq + 1 < semi) {
+                            std::string pname = raw.substr(pos, eq - pos);
+                            char tc = raw[eq + 1];
+                            ParamType pt = ParamType::ANY;
+                            if (tc == 's') pt = ParamType::STRING;
+                            else if (tc == 'n') pt = ParamType::NUMBER;
+                            else if (tc == 'b') pt = ParamType::BOOL;
+                            else if (tc == 'a') pt = ParamType::ARRAY;
+                            else if (tc == 'o') pt = ParamType::OBJECT;
+                            if (pt != ParamType::ANY) pmap[pname] = pt;
+                        }
+                        if (semi == raw.size()) break;
+                        pos = semi + 1;
+                    }
+                }
+            }
+        } else {
+            allowed_top_level_keys_ = allowed_top_level_keys;
+        }
         ps_ = ParserState{};
         if (mode_ == GrammarMode::JSON_OBJECT) {
             ps_.state = JsonState::OBJECT_START;
@@ -702,6 +749,17 @@ private:
         return false;
     }
 
+    ParamType expected_param_type(const ParserState& s) const {
+        if (!is_tool_call_grammar(mode_) || s.state != JsonState::OBJECT_VALUE || s.depth != 1) {
+            return ParamType::ANY;
+        }
+        if (s.active_tool.empty() || s.active_param.empty()) return ParamType::ANY;
+        auto tit = tool_param_types_.find(s.active_tool);
+        if (tit == tool_param_types_.end()) return ParamType::ANY;
+        auto pit = tit->second.find(s.active_param);
+        return (pit != tit->second.end()) ? pit->second : ParamType::ANY;
+    }
+
     bool feed_bytes(ParserState& s, const std::string& piece) const {
         for (unsigned char c : piece) {
             if (!feed_byte(s, c)) return false;
@@ -730,6 +788,7 @@ private:
                         ? !s.tool_buf.empty()
                         : key_exact_allowed(s.tool_buf);
                     if (!exact) return false;
+                    s.active_tool = s.tool_buf;
                     s.tool_buf.clear();
                     if (mode_ == GrammarMode::TOOL_CALL_GEMMA4) {
                         s.tool_phase = 0;
@@ -807,10 +866,12 @@ private:
                     s.string_is_key = true;
                     s.unicode_hex_remaining = 0;
                     s.current_key.clear();
+                    if (s.depth == 1) s.active_param.clear();
                     return true;
                 }
                 if (mode_ == GrammarMode::TOOL_CALL_GEMMA4 && is_ident_start(c)) {
                     s.state = JsonState::GEMMA_BARE_KEY;
+                    if (s.depth == 1) s.active_param.assign(1, static_cast<char>(c));
                     return true;
                 }
                 return false;
@@ -824,7 +885,7 @@ private:
                 return false;
 
             case JsonState::OBJECT_VALUE:
-            case JsonState::ARRAY_VALUE_OR_END:
+            case JsonState::ARRAY_VALUE_OR_END: {
                 if (is_ws(c)) { if (s.ws_run >= kMaxWsRun) return false; s.ws_run++; return true; }
                 if (s.state == JsonState::ARRAY_VALUE_OR_END && c == ']') {
                     if (!s.can_close_container || s.depth <= 0 || s.stack[s.depth - 1] != 1) return false;
@@ -832,7 +893,9 @@ private:
                     after_value(s);
                     return true;
                 }
+                const ParamType ptype = expected_param_type(s);
                 if (c == '{') {
+                    if (ptype != ParamType::ANY && ptype != ParamType::OBJECT) return false;
                     if (s.depth >= max_depth_) return false;
                     s.stack[s.depth++] = 0;
                     s.state = JsonState::OBJECT_KEY;
@@ -840,6 +903,7 @@ private:
                     return true;
                 }
                 if (c == '[') {
+                    if (ptype != ParamType::ANY && ptype != ParamType::ARRAY) return false;
                     if (s.depth >= max_depth_) return false;
                     s.stack[s.depth++] = 1;
                     s.state = JsonState::ARRAY_VALUE_OR_END;
@@ -847,50 +911,59 @@ private:
                     return true;
                 }
                 if (c == '"') {
+                    if (ptype != ParamType::ANY && ptype != ParamType::STRING) return false;
                     s.state = JsonState::STRING;
                     s.string_is_key = false;
                     s.unicode_hex_remaining = 0;
                     return true;
                 }
                 if (mode_ == GrammarMode::TOOL_CALL_GEMMA4 && c == '<') {
+                    if (ptype != ParamType::ANY && ptype != ParamType::STRING) return false;
                     s.state = JsonState::GEMMA_STR_OPEN;
                     s.lit_pos = 1;
                     return true;
                 }
                 if (c == '-') {
+                    if (ptype != ParamType::ANY && ptype != ParamType::NUMBER) return false;
                     s.state = JsonState::NUMBER;
                     s.num_phase = 0;
                     return true;
                 }
                 if (c == '0') {
+                    if (ptype != ParamType::ANY && ptype != ParamType::NUMBER) return false;
                     s.state = JsonState::NUMBER;
                     s.num_phase = 1;
                     return true;
                 }
                 if (c >= '1' && c <= '9') {
+                    if (ptype != ParamType::ANY && ptype != ParamType::NUMBER) return false;
                     s.state = JsonState::NUMBER;
                     s.num_phase = 2;
                     return true;
                 }
                 if (c == 't') {
+                    if (ptype != ParamType::ANY && ptype != ParamType::BOOL) return false;
                     s.state = JsonState::LITERAL;
                     s.lit_kind = 0;
                     s.lit_pos = 1;
                     return true;
                 }
                 if (c == 'f') {
+                    if (ptype != ParamType::ANY && ptype != ParamType::BOOL) return false;
                     s.state = JsonState::LITERAL;
                     s.lit_kind = 1;
                     s.lit_pos = 1;
                     return true;
                 }
                 if (c == 'n') {
+                    if (ptype != ParamType::ANY) return false;
                     s.state = JsonState::LITERAL;
                     s.lit_kind = 2;
                     s.lit_pos = 1;
                     return true;
                 }
                 return false;
+            }
 
             case JsonState::OBJECT_COMMA_OR_END:
                 if (is_ws(c)) { if (s.ws_run >= kMaxWsRun) return false; s.ws_run++; return true; }
@@ -953,6 +1026,8 @@ private:
                     next_key.push_back(static_cast<char>(c));
                     if (!key_prefix_allowed(next_key)) return false;
                     s.current_key = std::move(next_key);
+                } else if (is_tool_call_grammar(mode_) && s.string_is_key && s.depth == 1 && s.active_param.size() < 128) {
+                    s.active_param.push_back(static_cast<char>(c));
                 }
                 return true;
             }
@@ -1035,7 +1110,12 @@ private:
             }
 
             case JsonState::GEMMA_BARE_KEY:
-                if (is_ident_char(c)) return true;
+                if (is_ident_char(c)) {
+                    if (s.depth == 1 && s.active_param.size() < 128) {
+                        s.active_param.push_back(static_cast<char>(c));
+                    }
+                    return true;
+                }
                 if (c == ':') {
                     s.state = JsonState::OBJECT_VALUE;
                     return true;
@@ -1158,19 +1238,28 @@ private:
                 ok[':'] = 1;
                 break;
             case JsonState::OBJECT_VALUE:
-            case JsonState::ARRAY_VALUE_OR_END:
+            case JsonState::ARRAY_VALUE_OR_END: {
                 allow_ws();
                 if (s.state == JsonState::ARRAY_VALUE_OR_END && s.can_close_container) ok[']'] = 1;
+                const ParamType ptype = expected_param_type(s);
                 if (s.depth < max_depth_) {
-                    ok['{'] = 1;
-                    ok['['] = 1;
+                    if (ptype == ParamType::ANY || ptype == ParamType::OBJECT) ok['{'] = 1;
+                    if (ptype == ParamType::ANY || ptype == ParamType::ARRAY) ok['['] = 1;
                 }
-                ok['"'] = 1;
-                if (mode_ == GrammarMode::TOOL_CALL_GEMMA4) ok['<'] = 1;
-                ok['-'] = 1;
-                allow_digits();
-                ok['t'] = ok['f'] = ok['n'] = 1;
+                if (ptype == ParamType::ANY || ptype == ParamType::STRING) {
+                    ok['"'] = 1;
+                    if (mode_ == GrammarMode::TOOL_CALL_GEMMA4) ok['<'] = 1;
+                }
+                if (ptype == ParamType::ANY || ptype == ParamType::NUMBER) {
+                    ok['-'] = 1;
+                    allow_digits();
+                }
+                if (ptype == ParamType::ANY || ptype == ParamType::BOOL) {
+                    ok['t'] = ok['f'] = 1;
+                }
+                if (ptype == ParamType::ANY) ok['n'] = 1;
                 break;
+            }
             case JsonState::OBJECT_COMMA_OR_END:
                 allow_ws();
                 ok[','] = 1;
@@ -1248,6 +1337,7 @@ private:
     std::vector<int32_t>     eos_token_ids_;
     std::vector<uint8_t>     is_eos_token_;
     std::vector<std::string> allowed_top_level_keys_;
+    std::unordered_map<std::string, std::unordered_map<std::string, ParamType>> tool_param_types_;
     std::array<std::vector<int32_t>, 256> by_first_byte_;
     std::vector<uint32_t>    string_safe_mask_;
     std::vector<int32_t>     string_special_tokens_;

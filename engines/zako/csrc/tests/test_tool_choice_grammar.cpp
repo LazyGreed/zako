@@ -217,6 +217,48 @@ static void test_json_object_pretty_printed_nested() {
     assert(g.can_finish());
 }
 
+
+static void test_gemma4_typed_tool_params_block_nested_object() {
+    auto vocab = build_test_vocab();
+    JsonGrammarMask g;
+    g.init(vocab, {0});
+    g.reset(GrammarMode::TOOL_CALL_GEMMA4, {"get_weather|city=s"});
+
+    // Unquoted bare key path: <|tool_call>call:get_weather{city:<|"|>Phnom Penh<|"|>}
+    assert(g.advance(1));  // <|tool_call>
+    assert(g.advance(2));  // call:
+    assert(g.can_accept_token(3));  // get_weather
+    assert(!g.can_accept_token(4)); // get_time blocked
+    assert(g.advance(3));  // get_weather
+    assert(g.advance(6));  // {
+    assert(g.advance(18)); // city (bare key)
+    assert(g.advance(8));  // :
+    assert(!g.can_accept_token(6)); // '{' MUST be blocked for string param!
+    assert(g.can_accept_token(17)); // '"' allowed
+    assert(g.can_accept_token(19)); // <|"|> allowed
+    assert(g.advance(19)); // <|"|>
+    assert(g.advance(20)); // Phnom Penh
+    assert(g.advance(19)); // <|"|>
+    assert(g.advance(10)); // }
+    assert(g.advance(11)); // <tool_call|>
+    assert(g.can_finish());
+
+    // Quoted key path: <|tool_call>call:get_weather{"city":"Phnom Penh"}<tool_call|>
+    g.reset(GrammarMode::TOOL_CALL_GEMMA4, {"get_weather|city=s"});
+    assert(g.advance(1));  // <|tool_call>
+    assert(g.advance(2));  // call:
+    assert(g.advance(3));  // get_weather
+    assert(g.advance(6));  // {
+    assert(g.advance(7));  // "city"
+    assert(g.advance(8));  // :
+    assert(!g.can_accept_token(6)); // '{' blocked for quoted string param too!
+    assert(g.can_accept_token(9));  // "Phnom Penh" allowed
+    assert(g.advance(9));
+    assert(g.advance(10)); // }
+    assert(g.advance(11)); // <tool_call|>
+    assert(g.can_finish());
+}
+
 int main() {
     test_gemma4_named_tool_choice();
     test_gemma4_required_multiple_tools();
@@ -224,6 +266,7 @@ int main() {
     test_json_object_still_restricts_keys();
     test_json_object_no_leading_ws_and_ws_cap();
     test_json_object_pretty_printed_nested();
-    std::cout << "test_tool_choice_grammar: ALL 6 TESTS PASSED\n";
+    test_gemma4_typed_tool_params_block_nested_object();
+    std::cout << "test_tool_choice_grammar: ALL 7 TESTS PASSED\n";
     return 0;
 }

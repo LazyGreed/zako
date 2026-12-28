@@ -260,11 +260,65 @@ fn extract_tool_names(tools: Option<&[serde_json::Value]>) -> Vec<String> {
 /// Resolve `(grammar_mode, schema_keys)` combining `tool_choice` grammar enforcement and `response_format`.
 /// For engines that wire `gpu_grammar_mask.cuh` (Gemma 4 / LAMQ14), forced tool_choice (`"required"` or
 /// named function) takes precedence over `response_format` and constrains decoding at the logit mask level.
+fn format_tool_grammar_specs(
+    forced_names: &[String],
+    tools: Option<&[serde_json::Value]>,
+) -> String {
+    let mut specs = Vec::with_capacity(forced_names.len());
+    for name in forced_names {
+        let mut typed_params: Vec<String> = Vec::new();
+        if let Some(list) = tools {
+            if let Some(tool) = list.iter().find(|t| {
+                t.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| t.get("name").and_then(serde_json::Value::as_str))
+                    .map(str::trim)
+                    == Some(name.as_str())
+            }) {
+                let props = tool
+                    .get("function")
+                    .and_then(|f| f.get("parameters"))
+                    .or_else(|| tool.get("parameters"))
+                    .and_then(|p| p.get("properties"))
+                    .and_then(serde_json::Value::as_object);
+                if let Some(map) = props {
+                    for (pname, pschema) in map {
+                        if pname.is_empty()
+                            || pname.contains([',', '|', ';', '='])
+                        {
+                            continue;
+                        }
+                        let code = match pschema.get("type").and_then(serde_json::Value::as_str) {
+                            Some("string") => Some('s'),
+                            Some("number" | "integer") => Some('n'),
+                            Some("boolean") => Some('b'),
+                            Some("array") => Some('a'),
+                            Some("object") => Some('o'),
+                            _ => None,
+                        };
+                        if let Some(c) = code {
+                            typed_params.push(format!("{pname}={c}"));
+                        }
+                    }
+                }
+            }
+        }
+        if typed_params.is_empty() {
+            specs.push(name.clone());
+        } else {
+            specs.push(format!("{name}|{}", typed_params.join(";")));
+        }
+    }
+    specs.join(",")
+}
+
 fn resolve_request_grammar(
     is_gemma4: bool,
     is_lamq14: bool,
     response_format: Option<&serde_json::Value>,
     forced_tool_names: Option<&[String]>,
+    tools: Option<&[serde_json::Value]>,
 ) -> (u8, String) {
     // Only Gemma 4 and LAMQ14 wire gpu_grammar_mask.cuh; zako-core mux IPC rejects
     // non-zero grammar_mode / schema_keys with `unsupported_batch_options`.
@@ -272,11 +326,12 @@ fn resolve_request_grammar(
         return (zako_ipc::GRAMMAR_MODE_NONE, String::new());
     }
     if let Some(names) = forced_tool_names.filter(|n| !n.is_empty()) {
+        let specs = format_tool_grammar_specs(names, tools);
         if is_gemma4 {
-            return (zako_ipc::GRAMMAR_MODE_TOOL_CALL_GEMMA4, names.join(","));
+            return (zako_ipc::GRAMMAR_MODE_TOOL_CALL_GEMMA4, specs);
         }
         if is_lamq14 {
-            return (zako_ipc::GRAMMAR_MODE_TOOL_CALL_QWEN, names.join(","));
+            return (zako_ipc::GRAMMAR_MODE_TOOL_CALL_QWEN, specs);
         }
     }
     parse_response_format(response_format)
@@ -2246,6 +2301,7 @@ async fn handle_chat_completions(
         entry.is_lamq14(),
         req.response_format.as_ref(),
         forced_tool_names.as_deref(),
+        effective_tools.as_deref(),
     );
 
     let add_req = AddRequest {
@@ -3352,7 +3408,7 @@ async fn handle_completions(
 
     let stop_ids = resolve_stop_ids(&tok, req.stop.as_ref());
     let stop_strings = extract_stop_strings(req.stop.as_ref());
-    let (grammar_mode, schema_keys) = resolve_request_grammar(entry.is_gemma4(), entry.is_lamq14(), req.response_format.as_ref(), None);
+    let (grammar_mode, schema_keys) = resolve_request_grammar(entry.is_gemma4(), entry.is_lamq14(), req.response_format.as_ref(), None, None);
     let add_req = AddRequest {
         max_new: req.max_tokens,
         temperature: req.temperature,
@@ -4267,15 +4323,33 @@ mod finish_reason_tests {
             false,
             Some(&serde_json::json!({"type": "json_object"})),
             Some(&forced),
+            None,
         );
         assert_eq!(mode, zako_ipc::GRAMMAR_MODE_TOOL_CALL_GEMMA4);
         assert_eq!(keys, "get_weather,get_time");
 
-        let (mode_q, keys_q) = resolve_request_grammar(false, true, None, Some(&forced[..1]));
+        let typed_tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"}
+                    }
+                }
+            }
+        })];
+        let (mode_typed, keys_typed) =
+            resolve_request_grammar(true, false, None, Some(&forced[..1]), Some(&typed_tools));
+        assert_eq!(mode_typed, zako_ipc::GRAMMAR_MODE_TOOL_CALL_GEMMA4);
+        assert_eq!(keys_typed, "get_weather|city=s");
+
+        let (mode_q, keys_q) = resolve_request_grammar(false, true, None, Some(&forced[..1]), None);
         assert_eq!(mode_q, zako_ipc::GRAMMAR_MODE_TOOL_CALL_QWEN);
         assert_eq!(keys_q, "get_weather");
 
-        let (mode_fb, keys_fb) = resolve_request_grammar(false, false, None, Some(&forced));
+        let (mode_fb, keys_fb) = resolve_request_grammar(false, false, None, Some(&forced), None);
         assert_eq!(mode_fb, zako_ipc::GRAMMAR_MODE_NONE);
         assert!(keys_fb.is_empty());
 
@@ -4283,6 +4357,7 @@ mod finish_reason_tests {
             false,
             false,
             Some(&serde_json::json!({"type": "json_object"})),
+            None,
             None,
         );
         assert_eq!(mode_core_rf, zako_ipc::GRAMMAR_MODE_NONE);
@@ -4292,6 +4367,7 @@ mod finish_reason_tests {
             true,
             false,
             Some(&serde_json::json!({"type": "json_object"})),
+            None,
             None,
         );
         assert_eq!(mode_g4_rf, zako_ipc::GRAMMAR_MODE_JSON_OBJECT);
