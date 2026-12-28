@@ -35,6 +35,11 @@ const SPECIAL_STOP_TOKENS: &[&str] = &[
     "<end_of_turn>",
     "<eos>",
     "<|eot_id|>",
+    "<|tool_response>",
+    "<tool_response|>",
+    "<channel|>",
+    "<tool_call|>",
+    "<call|>",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,6 +296,11 @@ impl ReasoningToolParser {
                         "<end_of_turn>",
                         "<eos>",
                         "<|eot_id|>",
+                        "<|tool_response>",
+                        "<tool_response|>",
+                        "<channel|>",
+                        "<tool_call|>",
+                        "<call|>",
                         "</function>",
                         "</tool_call>",
                     ];
@@ -575,7 +585,13 @@ impl ReasoningToolParser {
                     break;
                 }
                 ParserMode::InGemmaToolCall => {
-                    let close_tags = &[GEMMA_TOOL_CALL_CLOSE, GEMMA_ALT_CALL_CLOSE];
+                    let close_tags = &[
+                        GEMMA_TOOL_CALL_CLOSE,
+                        GEMMA_ALT_CALL_CLOSE,
+                        "<|tool_response>",
+                        "<turn|>",
+                        "<eos>",
+                    ];
                     if let Some((pos, tag)) = find_earliest_tag(&self.buf, close_tags) {
                         if pos > 0 {
                             self.tool_buf.push_str(&self.buf[..pos]);
@@ -1336,4 +1352,20 @@ mod glimmer_tests {
             canonicalize_tool_arguments("{not valid json")
         );
     }
+
+    #[test]
+    fn gemma4_strips_tool_response_and_stray_channel_tags() {
+        let mut p = ReasoningToolParser::new(false, false);
+        let raw = "<|tool_call>call:get_weather{city:<|\"|>Phnom Penh<|\"|>}<tool_call|><|tool_response><channel|>Sunny";
+        let mut out = p.push(raw);
+        let tail = p.finish();
+        out.content.push_str(&tail.content);
+        out.tool_calls.extend(tail.tool_calls);
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0]["function"]["name"], "get_weather");
+        assert!(!out.content.contains("<|tool_response>"), "leaked tool_response: {}", out.content);
+        assert!(!out.content.contains("<channel|>"), "leaked channel: {}", out.content);
+        assert!(!out.content.contains("<tool_call|>"), "leaked tool_call: {}", out.content);
+    }
+
 }

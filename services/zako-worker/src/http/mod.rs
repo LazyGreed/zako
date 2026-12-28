@@ -996,7 +996,12 @@ fn prepare_multimodal(
         (None, Vec::new())
     };
 
-    let (aud_handle, aud_token_counts) = if native_audio && !extracted.audio_clips.is_empty() {
+    let (aud_handle, aud_token_counts) = if !extracted.audio_clips.is_empty() {
+        if !native_audio {
+            return Err(WorkerError::BadRequest(
+                "audio input requires a model with native audio support".to_string(),
+            ));
+        }
         let mut processed_audio = Vec::with_capacity(extracted.audio_clips.len());
         for clip in &extracted.audio_clips {
             processed_audio.push(preprocess_gemma4_audio(&clip.data)?);
@@ -1008,6 +1013,12 @@ fn prepare_multimodal(
             GEMMA4_AUDIO_FRAME_DIM as u32,
         )?;
         let counts = handle.token_counts.clone();
+        eprintln!(
+            "[zako-worker] audio_mm req_id={} clips={} aud_token_counts={:?}",
+            req_id,
+            extracted.audio_clips.len(),
+            counts
+        );
         (Some(handle), counts)
     } else {
         (None, Vec::new())
@@ -1079,12 +1090,28 @@ fn build_choice_logprobs(
     tokens: &[u32],
     logprobs: &[zako_ipc::TokenLogprob],
 ) -> Option<ChoiceLogprobs> {
+    build_choice_logprobs_filtered(tok, tokens, logprobs, false)
+}
+
+fn build_choice_logprobs_filtered(
+    tok: &TokenizerWrapper,
+    tokens: &[u32],
+    logprobs: &[zako_ipc::TokenLogprob],
+    filter_content_only: bool,
+) -> Option<ChoiceLogprobs> {
     if tokens.is_empty() || logprobs.len() != tokens.len() {
         return None;
     }
+    let mut parser = filter_content_only.then(|| ReasoningToolParser::new(false, false));
     let mut content = Vec::with_capacity(tokens.len());
     for (&tid, lp) in tokens.iter().zip(logprobs.iter()) {
         let t_str = tok.decode(&[tid], false).unwrap_or_default();
+        if let Some(ref mut p) = parser {
+            let delta = p.push(&t_str);
+            if delta.content.is_empty() {
+                continue;
+            }
+        }
         let top_logprobs = lp
             .top
             .iter()
@@ -1103,6 +1130,9 @@ fn build_choice_logprobs(
             logprob: lp.logprob,
             top_logprobs,
         });
+    }
+    if content.is_empty() {
+        return None;
     }
     Some(ChoiceLogprobs { content })
 }
@@ -1342,6 +1372,7 @@ fn resolve_stop_ids(tok: &TokenizerWrapper, stop: Option<&serde_json::Value>) ->
         "<|eot_id|>",
         "<|eot|>",
         "<|end_of_text|>",
+        "<|tool_response>",
     ] {
         if let Some(id) = tok.token_to_id(default_stop) {
             if !out.contains(&id) {
@@ -2537,17 +2568,17 @@ async fn handle_chat_completions(
                                 let drained_toks = pending_toks.clone();
                                 let decoded = flush_utf8_tokens(&tok, &mut pending_toks, false);
                                 let consumed = before_len.saturating_sub(pending_toks.len());
-                                let chunk_logprobs = if want_logprobs && consumed > 0 && pending_lps.len() >= consumed {
+                                let raw_chunk_logprobs = if want_logprobs && consumed > 0 && pending_lps.len() >= consumed {
                                     let lps_slice: Vec<_> = pending_lps.drain(..consumed).collect();
                                     build_choice_logprobs(&tok, &drained_toks[..consumed], &lps_slice)
                                 } else {
                                     None
                                 };
-                                if decoded.is_empty() && chunk_logprobs.is_none() {
+                                if decoded.is_empty() {
                                     continue;
                                 }
                                 let delta = parser.push(&decoded);
-                                if delta.is_empty() && chunk_logprobs.is_none() {
+                                if delta.is_empty() {
                                     continue;
                                 }
                                 if !delta.tool_calls.is_empty() {
@@ -2557,6 +2588,11 @@ async fn handle_chat_completions(
                                     stop_filter.push(&delta.content)
                                 } else {
                                     (String::new(), false)
+                                };
+                                let chunk_logprobs = if !filtered_content.is_empty() {
+                                    raw_chunk_logprobs
+                                } else {
+                                    None
                                 };
                                 if !filtered_content.is_empty()
                                     || !delta.reasoning.is_empty()
@@ -2957,7 +2993,7 @@ async fn handle_chat_completions(
         choices: vec![ChatChoice {
             index: 0,
             logprobs: if want_logprobs {
-                build_choice_logprobs(&tok, &all_tokens, &all_logprobs)
+                build_choice_logprobs_filtered(&tok, &all_tokens, &all_logprobs, true)
             } else {
                 None
             },
@@ -3297,10 +3333,9 @@ async fn handle_completions(
         }
     };
     if entry.is_gemma4() && !req.prompt.starts_with("<bos>") {
-        if let Some(bos_id) = tok.token_to_id("<bos>") {
-            if prompt_ids.first().copied() != Some(bos_id) {
-                prompt_ids.insert(0, bos_id);
-            }
+        let bos_id = tok.token_to_id("<bos>").unwrap_or(2);
+        if prompt_ids.first().copied() != Some(bos_id) {
+            prompt_ids.insert(0, bos_id);
         }
     }
     let prompt_tokens = prompt_ids.len() as u32;

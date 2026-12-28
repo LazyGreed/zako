@@ -932,6 +932,31 @@ pub async fn handle_inference(
         };
 
 
+    let client_wants_usage = parsed_forward
+        .as_ref()
+        .and_then(|v| v.get("stream_options"))
+        .and_then(|o| o.get("include_usage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let strip_usage_chunk = matches!(kind, ProtocolKind::OpenAi) && is_stream && !client_wants_usage;
+    let mut forward_bytes = forward_bytes;
+    let mut parsed_forward = parsed_forward;
+    if is_stream && !client_wants_usage {
+        if let Some(Value::Object(ref mut obj)) = parsed_forward {
+            match obj.get_mut("stream_options") {
+                Some(Value::Object(so)) => {
+                    so.insert("include_usage".to_string(), json!(true));
+                }
+                _ => {
+                    obj.insert("stream_options".to_string(), json!({"include_usage": true}));
+                }
+            }
+            if let Ok(encoded) = serde_json::to_vec(obj) {
+                forward_bytes = Bytes::from(encoded);
+            }
+        }
+    }
+
     // Track 3: strictly opt-in bounded gateway memory (`X-Zako-Memory-Id`).
     // Zero overhead when the header is absent.
     let mut memory_status: Option<&'static str> = None;
@@ -1289,7 +1314,8 @@ pub async fn handle_inference(
                         .with_quota(quota.take())
                         .with_metrics(Arc::clone(&state.metrics), upstream_started)
                         .with_keepalive(keepalive)
-                        .with_request_log(req_guard.take());
+                        .with_request_log(req_guard.take())
+                        .with_strip_usage_chunk(strip_usage_chunk);
                         return out_builder.body(body.boxed()).expect("valid sse response");
                     }
                     let ttft = upstream_started.elapsed();
@@ -2103,6 +2129,8 @@ struct TranslatedSseBody<B> {
     request_log: Option<RequestLogGuard>,
     sse_content: String,
     sse_reasoning: String,
+    strip_usage_chunk: bool,
+    pending_skip_blank: bool,
 }
 
 impl<B> TranslatedSseBody<B> {
@@ -2137,6 +2165,8 @@ impl<B> TranslatedSseBody<B> {
             request_log: None,
             sse_content: String::new(),
             sse_reasoning: String::new(),
+            strip_usage_chunk: false,
+            pending_skip_blank: false,
         }
     }
 
@@ -2152,6 +2182,11 @@ impl<B> TranslatedSseBody<B> {
 
     fn with_request_log(mut self, guard: Option<RequestLogGuard>) -> Self {
         self.request_log = guard;
+        self
+    }
+
+    fn with_strip_usage_chunk(mut self, strip: bool) -> Self {
+        self.strip_usage_chunk = strip;
         self
     }
 
@@ -2236,10 +2271,27 @@ impl<B> TranslatedSseBody<B> {
 
     fn process_sse_line(&mut self, line: &[u8]) {
         let Ok(text) = std::str::from_utf8(line) else {
+            if self.strip_usage_chunk {
+                self.pending_out.extend_from_slice(line);
+            }
             return;
         };
         let trimmed = text.trim();
+        if trimmed.is_empty() {
+            if self.strip_usage_chunk {
+                if self.pending_skip_blank {
+                    self.pending_skip_blank = false;
+                } else {
+                    self.pending_out.extend_from_slice(line);
+                }
+            }
+            return;
+        }
+        self.pending_skip_blank = false;
         let Some(payload_str) = trimmed.strip_prefix("data:") else {
+            if self.strip_usage_chunk {
+                self.pending_out.extend_from_slice(line);
+            }
             return;
         };
         let payload_str = payload_str.trim();
@@ -2249,11 +2301,13 @@ impl<B> TranslatedSseBody<B> {
                 for ev in tr.finish() {
                     self.pending_out.extend_from_slice(ev.to_sse_frame().as_bytes());
                 }
+            } else if self.strip_usage_chunk {
+                self.pending_out.extend_from_slice(line);
             }
             return;
         }
         // In passthrough mode, skip JSON parsing unless needed for error, usage, or request logging.
-        if self.translator.is_none() && self.request_log.is_none() {
+        if self.translator.is_none() && self.request_log.is_none() && !self.strip_usage_chunk {
             let need_usage = self.usage_buffer.is_some()
                 || self.quota.is_some()
                 || self.lease.as_ref().is_some_and(NodeLease::has_hint);
@@ -2261,7 +2315,7 @@ impl<B> TranslatedSseBody<B> {
                 return;
             }
         }
-        if let Ok(val) = serde_json::from_str::<Value>(payload_str) {
+        if let Ok(mut val) = serde_json::from_str::<Value>(payload_str) {
             self.saw_error |= !val["error"].is_null();
             if self.request_log.is_some() {
                 append_sse_delta(&mut self.sse_content, &mut self.sse_reasoning, &val);
@@ -2282,7 +2336,31 @@ impl<B> TranslatedSseBody<B> {
                 for ev in tr.feed(&val) {
                     self.pending_out.extend_from_slice(ev.to_sse_frame().as_bytes());
                 }
+            } else if self.strip_usage_chunk {
+                let is_usage_only = val
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                    && val.get("usage").is_some_and(|u| !u.is_null());
+                if is_usage_only {
+                    if val.get("zako_metrics").is_some_and(|m| !m.is_null()) {
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.remove("usage");
+                        }
+                        if let Ok(s) = serde_json::to_string(&val) {
+                            self.pending_out.extend_from_slice(b"data: ");
+                            self.pending_out.extend_from_slice(s.as_bytes());
+                            self.pending_out.extend_from_slice(b"\n");
+                        }
+                    } else {
+                        self.pending_skip_blank = true;
+                    }
+                } else {
+                    self.pending_out.extend_from_slice(line);
+                }
             }
+        } else if self.strip_usage_chunk {
+            self.pending_out.extend_from_slice(line);
         }
     }
 
@@ -2349,9 +2427,11 @@ impl<B: Body<Data = Bytes> + Unpin> Body for TranslatedSseBody<B> {
                             self.flush_usage();
                             return Poll::Ready(None);
                         }
-                        if self.translator.is_some() {
+                        if self.translator.is_some() || self.strip_usage_chunk {
                             if !self.pending_out.is_empty() {
                                 let out = self.pending_out.split().freeze();
+                                self.trailing_newlines =
+                                    crate::sse::advance_sse_boundary(self.trailing_newlines, &out);
                                 return Poll::Ready(Some(Ok(Frame::data(out))));
                             }
                             continue;

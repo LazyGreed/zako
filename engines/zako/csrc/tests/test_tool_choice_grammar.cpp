@@ -15,7 +15,7 @@ using zako_grammar::grammar_mode_from_u8;
 static std::vector<std::string> build_test_vocab() {
     return {
         "<eos>",                       // 0 (EOS)
-        "<|call>",                     // 1
+        "<|tool_call>",                // 1
         "call:",                       // 2
         "get_weather",                 // 3
         "get_time",                    // 4
@@ -25,13 +25,16 @@ static std::vector<std::string> build_test_vocab() {
         ":",                           // 8
         "\"Phnom Penh\"",              // 9
         "}",                           // 10
-        "<call|>",                     // 11
+        "<tool_call|>",                // 11
         "<tool_call>",                 // 12
         "{\"name\":\"",                // 13
         "\",\"arguments\":",           // 14
         "}</tool_call>",               // 15
         "Hello world",                 // 16
         "\"",                          // 17
+        "city",                        // 18
+        "<|\"|>",                      // 19
+        "Phnom Penh",                  // 20
     };
 }
 
@@ -72,13 +75,29 @@ static void test_gemma4_named_tool_choice() {
     assert(bit_set(mask, 11)); // <call|> allowed
     assert(!bit_set(mask, 0)); // EOS still blocked
 
-    assert(g.advance(11)); // <call|>
+    assert(g.advance(11)); // <tool_call|>
     assert(g.can_finish());
     assert(g.is_done());
 
     g.build_bitmask(mask.data());
     assert(bit_set(mask, 0)); // EOS now allowed
     assert(g.advance(0));
+
+    // Also verify Gemma 4 native unquoted keys + <|"|> string delimiters!
+    g.reset(GrammarMode::TOOL_CALL_GEMMA4, {"get_weather"});
+    assert(g.advance(1));  // <|tool_call>
+    assert(g.advance(2));  // call:
+    assert(g.advance(3));  // get_weather
+    assert(g.advance(6));  // {
+    assert(g.advance(18)); // city (unquoted)
+    assert(g.advance(8));  // :
+    assert(g.advance(19)); // <|"|>
+    assert(g.advance(20)); // Phnom Penh
+    assert(g.advance(19)); // <|"|>
+    assert(g.advance(10)); // }
+    assert(g.advance(11)); // <tool_call|>
+    assert(g.can_finish());
+    assert(g.is_done());
 }
 
 static void test_gemma4_required_multiple_tools() {

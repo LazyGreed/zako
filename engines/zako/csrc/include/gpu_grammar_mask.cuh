@@ -416,6 +416,9 @@ enum class JsonState : uint8_t {
     STRING_ESCAPE,
     NUMBER,
     LITERAL,
+    GEMMA_BARE_KEY,
+    GEMMA_STR_OPEN,
+    GEMMA_STR,
     DONE,
 };
 
@@ -642,9 +645,17 @@ private:
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
     }
 
+    static inline bool is_ident_start(unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    }
+
+    static inline bool is_ident_char(unsigned char c) {
+        return is_ident_start(c) || (c >= '0' && c <= '9') || c == '-';
+    }
+
     inline const char* tool_prefix() const {
         return mode_ == GrammarMode::TOOL_CALL_GEMMA4
-            ? "<|call>call:"
+            ? "<|tool_call>call:"
             : "<tool_call>{\"name\":\"";
     }
 
@@ -653,7 +664,7 @@ private:
     }
 
     inline const char* tool_suffix() const {
-        return mode_ == GrammarMode::TOOL_CALL_GEMMA4 ? "<call|>" : "}</tool_call>";
+        return mode_ == GrammarMode::TOOL_CALL_GEMMA4 ? "<tool_call|>" : "}</tool_call>";
     }
 
     inline unsigned char tool_name_delim() const {
@@ -798,6 +809,10 @@ private:
                     s.current_key.clear();
                     return true;
                 }
+                if (mode_ == GrammarMode::TOOL_CALL_GEMMA4 && is_ident_start(c)) {
+                    s.state = JsonState::GEMMA_BARE_KEY;
+                    return true;
+                }
                 return false;
 
             case JsonState::OBJECT_COLON:
@@ -835,6 +850,11 @@ private:
                     s.state = JsonState::STRING;
                     s.string_is_key = false;
                     s.unicode_hex_remaining = 0;
+                    return true;
+                }
+                if (mode_ == GrammarMode::TOOL_CALL_GEMMA4 && c == '<') {
+                    s.state = JsonState::GEMMA_STR_OPEN;
+                    s.lit_pos = 1;
                     return true;
                 }
                 if (c == '-') {
@@ -1014,6 +1034,45 @@ private:
                 return true;
             }
 
+            case JsonState::GEMMA_BARE_KEY:
+                if (is_ident_char(c)) return true;
+                if (c == ':') {
+                    s.state = JsonState::OBJECT_VALUE;
+                    return true;
+                }
+                if (is_ws(c)) {
+                    s.state = JsonState::OBJECT_COLON;
+                    s.ws_run = 1;
+                    return true;
+                }
+                return false;
+
+            case JsonState::GEMMA_STR_OPEN: {
+                static constexpr const char* kGemmaQuote = "<|\"|>";
+                if (c != static_cast<unsigned char>(kGemmaQuote[s.lit_pos])) return false;
+                s.lit_pos++;
+                if (s.lit_pos >= 5) {
+                    s.state = JsonState::GEMMA_STR;
+                    s.lit_pos = 0;
+                }
+                return true;
+            }
+
+            case JsonState::GEMMA_STR: {
+                static constexpr const char* kGemmaQuote = "<|\"|>";
+                if (c < 0x20 && c != '\n' && c != '\t' && c != '\r') return false;
+                if (c == static_cast<unsigned char>(kGemmaQuote[s.lit_pos])) {
+                    s.lit_pos++;
+                    if (s.lit_pos >= 5) {
+                        s.lit_pos = 0;
+                        after_value(s);
+                    }
+                } else {
+                    s.lit_pos = (c == '<') ? 1 : 0;
+                }
+                return true;
+            }
+
             case JsonState::DONE:
                 return is_ws(c);
         }
@@ -1087,6 +1146,11 @@ private:
             case JsonState::OBJECT_KEY:
                 allow_ws();
                 ok['"'] = 1;
+                if (mode_ == GrammarMode::TOOL_CALL_GEMMA4) {
+                    for (int c = 'a'; c <= 'z'; ++c) ok[static_cast<size_t>(c)] = 1;
+                    for (int c = 'A'; c <= 'Z'; ++c) ok[static_cast<size_t>(c)] = 1;
+                    ok['_'] = 1;
+                }
                 if (s.can_close_container) ok['}'] = 1;
                 break;
             case JsonState::OBJECT_COLON:
@@ -1102,6 +1166,7 @@ private:
                     ok['['] = 1;
                 }
                 ok['"'] = 1;
+                if (mode_ == GrammarMode::TOOL_CALL_GEMMA4) ok['<'] = 1;
                 ok['-'] = 1;
                 allow_digits();
                 ok['t'] = ok['f'] = ok['n'] = 1;
@@ -1152,6 +1217,22 @@ private:
                 ok[static_cast<unsigned char>(kLits[s.lit_kind][s.lit_pos])] = 1;
                 break;
             }
+            case JsonState::GEMMA_BARE_KEY:
+                for (int c = 'a'; c <= 'z'; ++c) ok[static_cast<size_t>(c)] = 1;
+                for (int c = 'A'; c <= 'Z'; ++c) ok[static_cast<size_t>(c)] = 1;
+                allow_digits();
+                ok['_'] = ok['-'] = ok[':'] = 1;
+                allow_ws();
+                break;
+            case JsonState::GEMMA_STR_OPEN: {
+                static constexpr const char* kGemmaQuote = "<|\"|>";
+                ok[static_cast<unsigned char>(kGemmaQuote[s.lit_pos])] = 1;
+                break;
+            }
+            case JsonState::GEMMA_STR:
+                for (int c = 0x20; c < 256; ++c) ok[static_cast<size_t>(c)] = 1;
+                ok['\n'] = ok['\t'] = ok['\r'] = 1;
+                break;
             case JsonState::DONE:
                 allow_ws();
                 break;
