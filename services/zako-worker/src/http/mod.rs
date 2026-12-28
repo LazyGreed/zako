@@ -3368,6 +3368,19 @@ async fn drive_completion_stream(
     }
 }
 
+/// For Gemma 4 IT models on raw `/v1/completions`, bare `<bos><text>` is
+/// out-of-distribution (causes `thought` leaks on 12B and repetition loops on
+/// 26B). When the caller has not already supplied `<bos>` or `<|turn>` framing,
+/// prepend the minimal model-turn + closed-thought prefix so generation starts
+/// cleanly from the prompt text.
+fn prepare_completion_prompt<'a>(is_gemma4: bool, prompt: &'a str) -> std::borrow::Cow<'a, str> {
+    if is_gemma4 && !prompt.contains("<|turn>") && !prompt.starts_with("<bos>") {
+        std::borrow::Cow::Owned(format!("<bos><|turn>model\n<|thought>\n<thought|>{prompt}"))
+    } else {
+        std::borrow::Cow::Borrowed(prompt)
+    }
+}
+
 async fn handle_completions(
     state: AppState,
     req: CompletionRequest,
@@ -3386,7 +3399,8 @@ async fn handle_completions(
         }
     };
 
-    let mut prompt_ids = match tok.encode(&req.prompt, false) {
+    let effective_prompt = prepare_completion_prompt(entry.is_gemma4(), &req.prompt);
+    let mut prompt_ids = match tok.encode(effective_prompt.as_ref(), false) {
         Ok(ids) => ids,
         Err(e) => {
             lease.release().await;
@@ -3394,7 +3408,7 @@ async fn handle_completions(
             return Err(e);
         }
     };
-    if entry.is_gemma4() && !req.prompt.starts_with("<bos>") {
+    if entry.is_gemma4() && !effective_prompt.starts_with("<bos>") {
         let bos_id = tok.token_to_id("<bos>").unwrap_or(2);
         if prompt_ids.first().copied() != Some(bos_id) {
             prompt_ids.insert(0, bos_id);
@@ -4479,5 +4493,26 @@ mod finish_reason_tests {
         }))
         .unwrap();
         assert_eq!(super::resolve_sampling(&entry, &req_explicit).max_new, 2048);
+    }
+
+    #[test]
+    fn test_prepare_completion_prompt_gemma4() {
+        assert_eq!(
+            crate::http::prepare_completion_prompt(true, "The capital of Cambodia is").as_ref(),
+            "<bos><|turn>model\n<|thought>\n<thought|>The capital of Cambodia is"
+        );
+        // Preserve explicit Gemma 4 framing or non-Gemma4 models verbatim
+        assert_eq!(
+            crate::http::prepare_completion_prompt(true, "<bos>raw").as_ref(),
+            "<bos>raw"
+        );
+        assert_eq!(
+            crate::http::prepare_completion_prompt(true, "<|turn>user\nhi<turn|>").as_ref(),
+            "<|turn>user\nhi<turn|>"
+        );
+        assert_eq!(
+            crate::http::prepare_completion_prompt(false, "The capital of Cambodia is").as_ref(),
+            "The capital of Cambodia is"
+        );
     }
 }
