@@ -299,6 +299,12 @@ fn resolve_tool_choice(
             match s {
                 "none" => {
                     effective_tools = None;
+                    if tools.is_some_and(|t| !t.is_empty()) {
+                        forced_tool_hint = Some(
+                            "Tool calling is disabled for this response. Do NOT call any tool or emit tool-call syntax (such as call:...); reply directly in plain text."
+                                .into(),
+                        );
+                    }
                 }
                 "auto" => {}
                 "required" => {
