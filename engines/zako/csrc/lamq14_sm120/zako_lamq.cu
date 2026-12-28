@@ -472,6 +472,7 @@ int main(int argc, char** argv) {
     int max_tokens = 32;
     int max_seq = 4096;
     int kv_mode = 1; // 1=q8_0, 3=fp4
+    bool keep_l0_k = false;
     double vram_target_mib = 12280.0;
     double gu_ratio = 0.60;
     int adapt_min_cnt = 1;
@@ -528,6 +529,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        else if (a == "--keep-l0-k" || a == "--keep-l0-keys") keep_l0_k = true;
         else if (a == "--vram-target-mib" && i + 1 < argc) vram_target_mib = std::stod(argv[++i]);
         else if (a == "--gu-ratio" && i + 1 < argc) gu_ratio = std::stod(argv[++i]);
         else if (a == "--adapt-min-cnt" && i + 1 < argc) adapt_min_cnt = std::stoi(argv[++i]);
@@ -687,7 +689,11 @@ int main(int argc, char** argv) {
     }
     eng.load(model_dir, max_seq, vram_target_mib, gu_ratio, dflash_path,
              (max_slots == 1) && ((spec_mode != "nospec") || serve_stdin || !ipc_uds_path.empty() || self_test_rollback),
-             kv_mode, max_slots, host_kv_cap_mib);
+             kv_mode, max_slots, host_kv_cap_mib, keep_l0_k);
+    if (keep_l0_k) {
+        fprintf(stderr, "[zako-lamq] KeepL0 enabled: FullAttn layer 0 K in BF16 (512 B/head/tok), V & layers 1..9 in %s\n",
+                kv_mode == 3 ? "fp4" : "q8_0");
+    }
     bw_contract::ExpertResidencyManager residency_mgr;
     {
         bool policy_ok = true;

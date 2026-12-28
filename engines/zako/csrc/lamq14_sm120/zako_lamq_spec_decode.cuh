@@ -1092,16 +1092,18 @@
         std::vector<std::vector<int8_t>> ref_kq8(10), ref_vq8(10);
         std::vector<std::vector<uint16_t>> ref_ksc(10), ref_vsc(10), ref_qcmp(10);
         for (int fi = 0; fi < 10; ++fi) {
-            ref_kq8[fi].resize((size_t)2 * ref_seen * 256);
-            ref_vq8[fi].resize((size_t)2 * ref_seen * 256);
+            const size_t k_bpt = cache.kv_bpt_k(fi);
+            const size_t v_bpt = cache.kv_bpt_v();
+            ref_kq8[fi].resize((size_t)2 * ref_seen * k_bpt);
+            ref_vq8[fi].resize((size_t)2 * ref_seen * v_bpt);
             ref_ksc[fi].resize((size_t)2 * ref_seen * 8);
             ref_vsc[fi].resize((size_t)2 * ref_seen * 8);
             ref_qcmp[fi].resize((size_t)ref_groups * 128);
             for (int h = 0; h < 2; ++h) {
-                CUDA_CHECK(cudaMemcpy(ref_kq8[fi].data() + (size_t)h * ref_seen * 256,
-                                      cache.k_q8[fi] + (size_t)h * cache.kv_vram_cap * 256, (size_t)ref_seen * 256, cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(ref_vq8[fi].data() + (size_t)h * ref_seen * 256,
-                                      cache.v_q8[fi] + (size_t)h * cache.kv_vram_cap * 256, (size_t)ref_seen * 256, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(ref_kq8[fi].data() + (size_t)h * ref_seen * k_bpt,
+                                      cache.k_q8[fi] + (size_t)h * cache.kv_vram_cap * k_bpt, (size_t)ref_seen * k_bpt, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(ref_vq8[fi].data() + (size_t)h * ref_seen * v_bpt,
+                                      cache.v_q8[fi] + (size_t)h * cache.kv_vram_cap * v_bpt, (size_t)ref_seen * v_bpt, cudaMemcpyDeviceToHost));
                 CUDA_CHECK(cudaMemcpy(ref_ksc[fi].data() + (size_t)h * ref_seen * 8,
                                       cache.k_sc[fi] + (size_t)h * cache.kv_vram_cap * 8, (size_t)ref_seen * 8 * 2, cudaMemcpyDeviceToHost));
                 CUDA_CHECK(cudaMemcpy(ref_vsc[fi].data() + (size_t)h * ref_seen * 8,
@@ -1131,20 +1133,23 @@
             for (size_t i = 0; i < gr.size(); ++i) if (gr[i] != ref_gdn_rec[li][i]) gdn_rec_diffs++;
         }
         for (int fi = 0; fi < 10; ++fi) {
-            std::vector<int8_t> kq((size_t)2 * ref_seen * 256), vq((size_t)2 * ref_seen * 256);
+            const size_t k_bpt = cache.kv_bpt_k(fi);
+            const size_t v_bpt = cache.kv_bpt_v();
+            std::vector<int8_t> kq((size_t)2 * ref_seen * k_bpt), vq((size_t)2 * ref_seen * v_bpt);
             std::vector<uint16_t> ks((size_t)2 * ref_seen * 8), vs((size_t)2 * ref_seen * 8), qc((size_t)ref_groups * 128);
             for (int h = 0; h < 2; ++h) {
-                CUDA_CHECK(cudaMemcpy(kq.data() + (size_t)h * ref_seen * 256,
-                                      cache.k_q8[fi] + (size_t)h * cache.kv_vram_cap * 256, (size_t)ref_seen * 256, cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(vq.data() + (size_t)h * ref_seen * 256,
-                                      cache.v_q8[fi] + (size_t)h * cache.kv_vram_cap * 256, (size_t)ref_seen * 256, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(kq.data() + (size_t)h * ref_seen * k_bpt,
+                                      cache.k_q8[fi] + (size_t)h * cache.kv_vram_cap * k_bpt, (size_t)ref_seen * k_bpt, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(vq.data() + (size_t)h * ref_seen * v_bpt,
+                                      cache.v_q8[fi] + (size_t)h * cache.kv_vram_cap * v_bpt, (size_t)ref_seen * v_bpt, cudaMemcpyDeviceToHost));
                 CUDA_CHECK(cudaMemcpy(ks.data() + (size_t)h * ref_seen * 8,
                                       cache.k_sc[fi] + (size_t)h * cache.kv_vram_cap * 8, (size_t)ref_seen * 8 * 2, cudaMemcpyDeviceToHost));
                 CUDA_CHECK(cudaMemcpy(vs.data() + (size_t)h * ref_seen * 8,
                                       cache.v_sc[fi] + (size_t)h * cache.kv_vram_cap * 8, (size_t)ref_seen * 8 * 2, cudaMemcpyDeviceToHost));
             }
             CUDA_CHECK(cudaMemcpy(qc.data(), cache.qsa_k_cmp[fi], (size_t)ref_groups * 128 * 2, cudaMemcpyDeviceToHost));
-            for (size_t i = 0; i < kq.size(); ++i) if (kq[i] != ref_kq8[fi][i] || vq[i] != ref_vq8[fi][i]) kv_diffs++;
+            for (size_t i = 0; i < kq.size(); ++i) if (kq[i] != ref_kq8[fi][i]) kv_diffs++;
+            for (size_t i = 0; i < vq.size(); ++i) if (vq[i] != ref_vq8[fi][i]) kv_diffs++;
             for (size_t i = 0; i < ks.size(); ++i) if (ks[i] != ref_ksc[fi][i] || vs[i] != ref_vsc[fi][i]) kv_diffs++;
             for (size_t i = 0; i < qc.size(); ++i) if (qc[i] != ref_qcmp[fi][i]) qsa_diffs++;
         }

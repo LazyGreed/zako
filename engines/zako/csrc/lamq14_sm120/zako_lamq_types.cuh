@@ -430,12 +430,16 @@ struct EngineCache {
     int kv_vram_cap = 0;
     int kv_uva_cap = 0;
     int kv_mode = 1; // 1=q8_0, 3=fp4
+    bool keep_l0_k = false; // KeepL0 (arXiv:2612.38796): keep FullAttn layer 0 K in BF16 (512 B/head/tok)
     // Optional shared dynamic VRAM KV page table (ZAKO_DYNAMIC_KV=1 in multi-slot mode).
     // nullptr => legacy contiguous two-tier [0..kv_vram_cap) VRAM / [kv_vram_cap..max_seq) UVA.
     int32_t* d_vram_page_tbl = nullptr; // [kv_max_log_pages], phys_page or -1 (UVA spill)
     int kv_page_shift = 0;
     int kv_max_log_pages = 0;
-    size_t kv_bpt() const { return kv_mode == 3 ? 128ULL : 256ULL; }
+    bool is_k_bf16(int fi) const { return keep_l0_k && fi == 0; }
+    size_t kv_bpt_v() const { return kv_mode == 3 ? 128ULL : 256ULL; }
+    size_t kv_bpt_k(int fi) const { return is_k_bf16(fi) ? 512ULL : kv_bpt_v(); }
+    size_t kv_bpt() const { return kv_bpt_v(); }
 
     // GDN states (30 layers)
     std::array<__nv_bfloat16*, 40> gdn_conv{}; // [3, 8192]
@@ -464,12 +468,13 @@ struct EngineCache {
     std::array<__nv_bfloat16*, 10> qsa_k_raw{}; // [16, 128]
     std::array<__nv_bfloat16*, 10> qsa_k_cmp{}; // [max_groups, 128]
 
-    void init(int cap, int req_kv_mode = 1, int kv_vram_cap_override = -1, int kv_uva_cap_override = -1) {
+    void init(int cap, int req_kv_mode = 1, int kv_vram_cap_override = -1, int kv_uva_cap_override = -1, bool req_keep_l0_k = false) {
         max_seq = cap;
         seen_tokens = 0;
         ple_p0 = 248044;
         ple_p1 = 248044;
         kv_mode = req_kv_mode;
+        keep_l0_k = req_keep_l0_k;
         gdn_conv.fill(nullptr);
         gdn_rec.fill(nullptr);
         for (int i = 0; i < 40; ++i) {
@@ -501,26 +506,29 @@ struct EngineCache {
             kv_uva_cap = std::max(0, max_seq - kv_vram_cap);
         }
         max_groups = (max_seq + 3) / 4;
-        const size_t bpt = kv_bpt();
-        size_t kv_v_bytes = (size_t)2 * kv_vram_cap * bpt;
+        const size_t bpt_v = kv_bpt_v();
+        size_t kv_v_v_bytes = (size_t)2 * kv_vram_cap * bpt_v;
         size_t sc_v_bytes = (size_t)2 * kv_vram_cap * 8 * 2;
-        size_t kv_u_bytes = (size_t)2 * kv_uva_cap * bpt;
+        size_t kv_u_v_bytes = (size_t)2 * kv_uva_cap * bpt_v;
         size_t sc_u_bytes = (size_t)2 * kv_uva_cap * 8 * 2;
         for (int fi = 0; fi < 10; ++fi) {
+            const size_t bpt_k = kv_bpt_k(fi);
+            const size_t kv_v_k_bytes = (size_t)2 * kv_vram_cap * bpt_k;
+            const size_t kv_u_k_bytes = (size_t)2 * kv_uva_cap * bpt_k;
             if (kv_vram_cap > 0) {
-                k_q8[fi] = (int8_t*)gpu_alloc_zero(kv_v_bytes, AllocCat::VRAM_KV);
+                k_q8[fi] = (int8_t*)gpu_alloc_zero(kv_v_k_bytes, AllocCat::VRAM_KV);
                 k_sc[fi] = (__half*)gpu_alloc_zero(sc_v_bytes, AllocCat::VRAM_KV);
-                v_q8[fi] = (int8_t*)gpu_alloc_zero(kv_v_bytes, AllocCat::VRAM_KV);
+                v_q8[fi] = (int8_t*)gpu_alloc_zero(kv_v_v_bytes, AllocCat::VRAM_KV);
                 v_sc[fi] = (__half*)gpu_alloc_zero(sc_v_bytes, AllocCat::VRAM_KV);
             }
             if (kv_uva_cap > 0) {
-                CUDA_CHECK(lamq_cuda_host_alloc((void**)&k_q8_uva[fi], kv_u_bytes, cudaHostAllocMapped, AllocCat::HOST_KV_UVA));
+                CUDA_CHECK(lamq_cuda_host_alloc((void**)&k_q8_uva[fi], kv_u_k_bytes, cudaHostAllocMapped, AllocCat::HOST_KV_UVA));
                 CUDA_CHECK(lamq_cuda_host_alloc((void**)&k_sc_uva[fi], sc_u_bytes, cudaHostAllocMapped, AllocCat::HOST_KV_UVA));
-                CUDA_CHECK(lamq_cuda_host_alloc((void**)&v_q8_uva[fi], kv_u_bytes, cudaHostAllocMapped, AllocCat::HOST_KV_UVA));
+                CUDA_CHECK(lamq_cuda_host_alloc((void**)&v_q8_uva[fi], kv_u_v_bytes, cudaHostAllocMapped, AllocCat::HOST_KV_UVA));
                 CUDA_CHECK(lamq_cuda_host_alloc((void**)&v_sc_uva[fi], sc_u_bytes, cudaHostAllocMapped, AllocCat::HOST_KV_UVA));
-                std::memset(k_q8_uva[fi], 0, kv_u_bytes);
+                std::memset(k_q8_uva[fi], 0, kv_u_k_bytes);
                 std::memset(k_sc_uva[fi], 0, sc_u_bytes);
-                std::memset(v_q8_uva[fi], 0, kv_u_bytes);
+                std::memset(v_q8_uva[fi], 0, kv_u_v_bytes);
                 std::memset(v_sc_uva[fi], 0, sc_u_bytes);
                 CUDA_CHECK(cudaHostGetDevicePointer(&k_q8_uva_dev[fi], k_q8_uva[fi], 0));
                 CUDA_CHECK(cudaHostGetDevicePointer(&k_sc_uva_dev[fi], k_sc_uva[fi], 0));
