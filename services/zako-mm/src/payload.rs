@@ -1,6 +1,9 @@
 //! OpenAI multimodal content block parser, base64/data-URL decoder, and SSRF guard.
 
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::engine::general_purpose::{
+    STANDARD as BASE64_STANDARD, STANDARD_NO_PAD as BASE64_STANDARD_NO_PAD,
+    URL_SAFE as BASE64_URL_SAFE,
+};
 use base64::Engine;
 use serde_json::{Map, Value};
 
@@ -91,6 +94,19 @@ fn strip_ascii_whitespace(s: &str) -> String {
     out
 }
 
+
+fn decode_base64_payload(cleaned: &str) -> std::result::Result<Vec<u8>, base64::DecodeError> {
+    let bytes = cleaned.as_bytes();
+    BASE64_STANDARD
+        .decode(bytes)
+        .or_else(|e| {
+            BASE64_STANDARD_NO_PAD
+                .decode(bytes)
+                .or_else(|_| BASE64_URL_SAFE.decode(bytes))
+                .map_err(|_| e)
+        })
+}
+
 /// Parse `data:image/<subtype>[;param]*;base64,<payload>` without regex overhead.
 fn parse_image_data_url(raw_url: &str) -> Option<(String, &str)> {
     let rest = raw_url.strip_prefix("data:")?;
@@ -156,8 +172,7 @@ pub fn decode_image_url(
             )));
         }
         let cleaned = strip_ascii_whitespace(b64_raw);
-        let data = BASE64_STANDARD
-            .decode(cleaned.as_bytes())
+        let data = decode_base64_payload(&cleaned)
             .map_err(|e| MmError::invalid_image_data(format!("Invalid base64 image payload: {e}")))?;
         if data.is_empty() {
             return Err(MmError::invalid_image_data("Image payload is empty"));
@@ -268,8 +283,7 @@ pub fn decode_input_audio(audio_obj: &Value) -> Result<AudioPayload> {
             MAX_AUDIO_BYTES / (1024 * 1024)
         )));
     }
-    let data = BASE64_STANDARD
-        .decode(cleaned.as_bytes())
+    let data = decode_base64_payload(&cleaned)
         .map_err(|e| MmError::invalid_audio(format!("Invalid base64 audio payload: {e}")))?;
     if data.is_empty() {
         return Err(MmError::invalid_audio(
@@ -318,8 +332,7 @@ pub fn decode_video_url(
             .trim()
             .to_ascii_lowercase();
         let cleaned = strip_ascii_whitespace(b64_part);
-        let data = BASE64_STANDARD
-            .decode(cleaned.as_bytes())
+        let data = decode_base64_payload(&cleaned)
             .map_err(|e| MmError::invalid_image_data(format!("Invalid video base64: {e}")))?;
         if data.is_empty() {
             return Err(MmError::invalid_image_data("Empty video payload"));
@@ -574,5 +587,24 @@ mod tests {
             err.to_string().contains("exceeds"),
             "expected pre-decode size rejection, got: {err}"
         );
+    }
+
+    #[test]
+    fn decode_image_url_accepts_urlsafe_and_unpadded_but_rejects_garbage() {
+        // Bytes containing 0xfb, 0xff, 0xfe -> standard "+/+/", url-safe "-_-_"
+        let raw = vec![0x89u8, 0x50, 0x4e, 0x47, 0xfb, 0xff, 0xfe, 0x00, 0x01];
+        let url_safe = BASE64_URL_SAFE.encode(&raw);
+        assert!(url_safe.contains('-') || url_safe.contains('_'));
+        let url = format!("data:image/png;base64,{url_safe}");
+        let p = decode_image_url(&url, "auto", false, None).expect("padded url-safe base64");
+        assert_eq!(p.data, raw);
+
+        let unpadded = BASE64_STANDARD_NO_PAD.encode(&raw[..7]);
+        let url2 = format!("data:image/png;base64,{unpadded}");
+        let p2 = decode_image_url(&url2, "auto", false, None).expect("unpadded standard base64");
+        assert_eq!(p2.data, &raw[..7]);
+
+        let bad = decode_image_url("data:image/png;base64,not_base64", "auto", false, None);
+        assert!(bad.is_err(), "unpadded garbage with underscore must still fail");
     }
 }

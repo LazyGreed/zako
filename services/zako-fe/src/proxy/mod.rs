@@ -1108,10 +1108,21 @@ pub async fn handle_inference(
             Ok(pair) => pair,
             Err(DispatchError::Unavailable)
                 if !exclude.is_empty() || !state.cluster.is_serial(model_ref) => break,
-            Err(err) => return dispatch_error(err),
+            Err(err) => {
+                let resp = dispatch_error(err);
+                if let Some(g) = req_guard.take() {
+                    g.finish_error(resp.status().as_u16() as i64, format!("[error] dispatch failed ({})", resp.status().as_u16()));
+                }
+                return resp;
+            }
         };
         if let Err(e) = check_serial_model(ctx.as_ref(), model_ref, lease.serial_model.as_deref()) {
-            return auth_err_response(e);
+            let msg = format!("[error] {e}");
+            let resp = auth_err_response(e);
+            if let Some(g) = req_guard.take() {
+                g.finish_error(resp.status().as_u16() as i64, msg);
+            }
+            return resp;
         }
         exclude.push(node.name.clone());
         if let Some(ref g) = req_guard { g.set_node(&node.name); }
@@ -1493,10 +1504,14 @@ pub async fn handle_inference(
                 .iter()
                 .any(|g| g.name == model_ref);
         if has_healthy_node && !known_model {
+            let msg = format!("model '{model_ref}' not found");
+            if let Some(g) = req_guard.take() {
+                g.finish_error(StatusCode::NOT_FOUND.as_u16() as i64, format!("[error] {msg}"));
+            }
             return json_response(
                 StatusCode::NOT_FOUND,
                 error_envelope(
-                    format!("model '{model_ref}' not found"),
+                    msg,
                     "invalid_request_error",
                     Some("model"),
                     "model_not_found",
@@ -1514,10 +1529,14 @@ pub async fn handle_inference(
                 && !model_nodes.is_empty()
                 && !model_nodes.iter().any(|n| n.model_supports_audio(model_ref))
             {
+                let msg = format!("model '{model_ref}' does not support audio input");
+                if let Some(g) = req_guard.take() {
+                    g.finish_error(StatusCode::BAD_REQUEST.as_u16() as i64, format!("[error] {msg}"));
+                }
                 return json_response(
                     StatusCode::BAD_REQUEST,
                     error_envelope(
-                        format!("model '{model_ref}' does not support audio input"),
+                        msg,
                         "invalid_request_error",
                         Some("messages"),
                         "audio_not_supported",
@@ -1528,10 +1547,14 @@ pub async fn handle_inference(
                 && !model_nodes.is_empty()
                 && !model_nodes.iter().any(|n| n.model_supports_vision(model_ref))
             {
+                let msg = format!("model '{model_ref}' does not support vision input");
+                if let Some(g) = req_guard.take() {
+                    g.finish_error(StatusCode::BAD_REQUEST.as_u16() as i64, format!("[error] {msg}"));
+                }
                 return json_response(
                     StatusCode::BAD_REQUEST,
                     error_envelope(
-                        format!("model '{model_ref}' does not support vision input"),
+                        msg,
                         "invalid_request_error",
                         Some("messages"),
                         "vision_not_supported",
@@ -1541,10 +1564,14 @@ pub async fn handle_inference(
         }
     }
 
+    let msg = format!("all upstream nodes failed: {last_err}");
+    if let Some(g) = req_guard.take() {
+        g.finish_error(StatusCode::BAD_GATEWAY.as_u16() as i64, format!("[error] {msg}"));
+    }
     json_response(
         StatusCode::BAD_GATEWAY,
         error_envelope(
-            format!("all upstream nodes failed: {last_err}"),
+            msg,
             "server_error",
             None,
             "upstream_unavailable",

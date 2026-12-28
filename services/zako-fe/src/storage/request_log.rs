@@ -621,6 +621,25 @@ impl RequestLogGuard {
         }
     }
 
+    pub fn finish_error(mut self, http_status: i64, response_content: String) {
+        if let Some(id) = self.id.take() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            self.tracker.finish(
+                &id,
+                http_status,
+                true,
+                0,
+                0,
+                self.started_at.elapsed().as_secs_f64() * 1000.0,
+                response_content,
+                now,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn finish_aborted(
         mut self,
@@ -758,5 +777,20 @@ mod tests {
         assert!(combined.len() <= MAX_CONTENT_BYTES + 64);
         assert!(combined.contains("[reasoning]"));
         assert!(combined.contains("[response]\nFINAL_ANSWER_42"));
+    }
+
+    #[test]
+    fn guard_finish_error_records_exact_status_and_message() {
+        let store = Arc::new(AccessStore::open_in_memory().unwrap());
+        let tracker = Arc::new(RequestLogTracker::new(Some(Arc::clone(&store))));
+        let mut entry = sample_entry("req_test_audio_400", "muse-glimmer-1.5", "kosal", "running", "[audio]", "", 1000.0);
+        entry.finished_at = None;
+        entry.http_status = None;
+        let g = RequestLogGuard::start(Arc::clone(&tracker), entry);
+        g.finish_error(400, "[error] model 'muse-glimmer-1.5' does not support audio input".to_string());
+        let row = store.get_request_log("req_test_audio_400").unwrap().expect("logged row");
+        assert_eq!(row.status, "error");
+        assert_eq!(row.http_status, Some(400));
+        assert!(row.response_content.contains("does not support audio input"));
     }
 }
