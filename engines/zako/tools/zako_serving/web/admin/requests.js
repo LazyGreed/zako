@@ -323,6 +323,192 @@
     return blocks;
   }
 
+  function appendInlineMarkdown(parent, text) {
+    const s = String(text || "");
+    const re = /(`[^`\n]+`|\*\*[^*\n]+?\*\*|\*[^*\n]+?\*)/g;
+    let last = 0;
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      if (m.index > last) parent.appendChild(document.createTextNode(s.slice(last, m.index)));
+      const tok = m[0];
+      if (tok.startsWith("`")) {
+        parent.appendChild(el("code", { className: "req-md-inline-code" }, tok.slice(1, -1)));
+      } else if (tok.startsWith("**")) {
+        parent.appendChild(el("strong", {}, tok.slice(2, -2)));
+      } else {
+        parent.appendChild(el("em", {}, tok.slice(1, -1)));
+      }
+      last = m.index + tok.length;
+    }
+    if (last < s.length) parent.appendChild(document.createTextNode(s.slice(last)));
+  }
+
+  function makeCodeBlock(lang, source) {
+    let display = source;
+    const normLang = (lang || "").toLowerCase();
+    if (normLang === "json" || (!normLang && /^\s*[\[{]/.test(source))) {
+      try {
+        display = JSON.stringify(JSON.parse(source), null, 2);
+      } catch (_) {
+        // Keep original text when JSON is truncated (e.g. finish_reason=length)
+      }
+    }
+    const copyBtn = el("button", { className: "req-msg-copy-btn", type: "button" }, "Copy");
+    copyBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      copyText(display, (normLang || "Code") + " block");
+    });
+    return el("div", { className: "req-md-code-block" }, [
+      el("div", { className: "req-md-code-head" }, [
+        el("span", {}, normLang || "code"),
+        copyBtn,
+      ]),
+      el("pre", { className: "req-md-code-pre" }, display),
+    ]);
+  }
+
+  function splitTableRow(line) {
+    return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+  }
+
+  function isTableSep(line) {
+    return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line);
+  }
+
+  function renderFormattedBody(text) {
+    const trimmed = String(text || "").trim();
+    const wrap = el("div", { className: "req-md" });
+    if (!trimmed) {
+      wrap.appendChild(el("span", { className: "req-muted" }, "(empty)"));
+      return wrap;
+    }
+
+    // Standalone JSON payload (e.g. tool_calls or structured JSON output without fences)
+    if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+      try {
+        JSON.parse(trimmed);
+        wrap.appendChild(makeCodeBlock("json", trimmed));
+        return wrap;
+      } catch (_) {}
+    }
+
+    const lines = trimmed.replace(/\r\n/g, "\n").split("\n");
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i++; continue; }
+
+      // Fenced code block
+      const fence = line.match(/^\s*```([A-Za-z0-9_+-]*)\s*$/);
+      if (fence) {
+        const lang = fence[1] || "";
+        const buf = [];
+        i++;
+        while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+          buf.push(lines[i++]);
+        }
+        if (i < lines.length) i++;
+        wrap.appendChild(makeCodeBlock(lang, buf.join("\n")));
+        continue;
+      }
+
+      // Headings
+      const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
+      if (hMatch) {
+        const h = el("h" + hMatch[1].length);
+        appendInlineMarkdown(h, hMatch[2].trim());
+        wrap.appendChild(h);
+        i++;
+        continue;
+      }
+
+      // Markdown table
+      if (line.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        const headers = splitTableRow(line);
+        i += 2;
+        const thead = el("thead");
+        const htr = el("tr");
+        headers.forEach((cell) => {
+          const th = el("th");
+          appendInlineMarkdown(th, cell);
+          htr.appendChild(th);
+        });
+        thead.appendChild(htr);
+        const tbody = el("tbody");
+        while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+          const cells = splitTableRow(lines[i++]);
+          const tr = el("tr");
+          for (let c = 0; c < Math.max(headers.length, cells.length); c++) {
+            const td = el("td");
+            appendInlineMarkdown(td, cells[c] || "");
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        wrap.appendChild(el("div", { className: "req-md-table-wrap" }, el("table", { className: "req-md-table" }, [thead, tbody])));
+        continue;
+      }
+
+      // Blockquote
+      if (/^\s*>\s?/.test(line)) {
+        const bqLines = [];
+        while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+          bqLines.push(lines[i++].replace(/^\s*>\s?/, ""));
+        }
+        const bq = el("blockquote");
+        appendInlineMarkdown(bq, bqLines.join(" "));
+        wrap.appendChild(bq);
+        continue;
+      }
+
+      // Unordered list
+      if (/^\s*[-*•]\s+/.test(line)) {
+        const ul = el("ul");
+        while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+          const li = el("li");
+          appendInlineMarkdown(li, lines[i++].replace(/^\s*[-*•]\s+/, ""));
+          ul.appendChild(li);
+        }
+        wrap.appendChild(ul);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const ol = el("ol");
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          const li = el("li");
+          appendInlineMarkdown(li, lines[i++].replace(/^\s*\d+\.\s+/, ""));
+          ol.appendChild(li);
+        }
+        wrap.appendChild(ol);
+        continue;
+      }
+
+      // Paragraph (accumulate until blank or structural line)
+      const pLines = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !/^\s*```/.test(lines[i]) &&
+        !/^#{1,4}\s+/.test(lines[i]) &&
+        !/^\s*[-*•]\s+/.test(lines[i]) &&
+        !/^\s*\d+\.\s+/.test(lines[i]) &&
+        !/^\s*>\s?/.test(lines[i]) &&
+        !(lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1]))
+      ) {
+        pLines.push(lines[i++]);
+      }
+      const p = el("p");
+      pLines.forEach((pl, idx) => {
+        if (idx > 0) p.appendChild(document.createElement("br"));
+        appendInlineMarkdown(p, pl);
+      });
+      wrap.appendChild(p);
+    }
+    return wrap;
+  }
+
   function renderContentPane(containerId, text, emptyMsg) {
     const box = document.getElementById(containerId);
     if (!box) return;
@@ -337,29 +523,36 @@
     }
     let blocks = parseRoleBlocks(text);
     if (!blocks.length) {
-      if (containerId === "req-insp-response-view") {
-        blocks = [{ role: "response", body: text }];
-      } else {
-        box.appendChild(el("pre", { className: "req-content-pre" }, text));
-        return;
-      }
+      blocks = [{ role: containerId === "req-insp-response-view" ? "response" : "user", body: text }];
     }
     const list = el("div", { className: "req-msg-list" });
     blocks.forEach((b) => {
-      const body = b.body || "(empty)";
+      const body = b.body || "";
       const label = b.role === "response" ? "OUTPUT" : b.role.replace("_", " ").toUpperCase();
+      const copyBtn = el("button", { className: "req-msg-copy-btn", type: "button" }, "Copy");
+      copyBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        copyText(body, label);
+      });
       if (b.role === "reasoning") {
         list.appendChild(el("details", { className: "req-msg-block req-role-reasoning req-msg-details", open: true }, [
           el("summary", { className: "req-msg-role" }, [
-            el("span", {}, "REASONING"),
-            el("span", { className: "req-msg-summary-meta" }, fmtBytes(body.length) + " · toggle"),
+            el("span", {}, "REASONING · " + fmtBytes(body.length)),
+            el("span", { className: "req-msg-role-actions" }, [
+              el("span", { className: "req-msg-summary-meta" }, "toggle"),
+              copyBtn,
+            ]),
           ]),
-          el("pre", { className: "req-msg-body" }, body),
+          renderFormattedBody(body),
         ]));
       } else {
         list.appendChild(el("div", { className: "req-msg-block req-role-" + b.role }, [
-          el("div", { className: "req-msg-role" }, label + " · " + fmtBytes(body.length)),
-          el("pre", { className: "req-msg-body" }, body),
+          el("div", { className: "req-msg-role" }, [
+            el("span", {}, label + " · " + fmtBytes(body.length)),
+            copyBtn,
+          ]),
+          renderFormattedBody(body),
         ]));
       }
     });
