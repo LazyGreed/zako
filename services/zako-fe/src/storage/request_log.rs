@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::storage::AccessStore;
 
-pub const MAX_CONTENT_BYTES: usize = 32 * 1024;
+pub const MAX_CONTENT_BYTES: usize = 128 * 1024;
 pub const MAX_PREVIEW_CHARS: usize = 220;
 pub const MAX_DB_ROWS: i64 = 1000;
 const MAX_MEM_RECENT: usize = 200;
@@ -488,7 +488,7 @@ pub fn extract_response_content(body: &Value) -> String {
             let mut content = String::new();
             let mut reasoning = String::new();
             if let Some(msg) = first.get("message") {
-                if let Some(r) = msg.get("reasoning_content").and_then(Value::as_str) {
+                if let Some(r) = msg.get("reasoning_content").or_else(|| msg.get("reasoning")).and_then(Value::as_str) {
                     push_capped(&mut reasoning, r, MAX_CONTENT_BYTES);
                 }
                 if let Some(c) = msg.get("content") {
@@ -525,11 +525,25 @@ pub fn append_sse_delta(content: &mut String, reasoning: &mut String, val: &Valu
     if let Some(choices) = val.get("choices").and_then(Value::as_array) {
         if let Some(first) = choices.first() {
             if let Some(delta) = first.get("delta") {
-                if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str) {
+                if let Some(r) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(Value::as_str)
+                {
                     push_capped(reasoning, r, MAX_CONTENT_BYTES);
                 }
                 if let Some(c) = delta.get("content").and_then(Value::as_str) {
                     push_capped(content, c, MAX_CONTENT_BYTES);
+                }
+                if let Some(tc) = delta.get("tool_calls").and_then(Value::as_array) {
+                    if !tc.is_empty() {
+                        if !content.is_empty() && !content.ends_with('\n') {
+                            push_capped(content, "\n", MAX_CONTENT_BYTES);
+                        }
+                        push_capped(content, "[tool_calls] ", MAX_CONTENT_BYTES);
+                        push_capped(content, &serde_json::to_string(tc).unwrap_or_default(), MAX_CONTENT_BYTES);
+                        push_capped(content, "\n", MAX_CONTENT_BYTES);
+                    }
                 }
             } else if let Some(txt) = first.get("text").and_then(Value::as_str) {
                 push_capped(content, txt, MAX_CONTENT_BYTES);

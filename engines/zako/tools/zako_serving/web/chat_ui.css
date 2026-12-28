@@ -1,9 +1,26 @@
+@font-face {
+  font-family: "Inter Khmer Looped";
+  src: url("/fonts/InterKhmerLooped-Variable.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+1780-17FF, U+19E0-19FF, U+25CC;
+}
+@font-face {
+  font-family: "Inter Khmer Looped";
+  src: url("/fonts/InterKhmerLooped-Italic-Variable.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: swap;
+  unicode-range: U+1780-17FF, U+19E0-19FF, U+25CC;
+}
+
 :root {
   color-scheme: light;
   --paper:#F7F7F2; --paper-alt:#EFEFE8; --ink:#17191B; --cobalt:#485BFF; --cobalt-deep:#3548D5; --graphite:#656A67; --rules:#DCDDD5;
-  --serif: "Instrument Serif", Georgia, "Times New Roman", serif;
-  --sans: "Instrument Sans", "Segoe UI", system-ui, -apple-system, "Noto Sans Khmer", sans-serif;
-  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+  --serif: "Instrument Serif", "Inter Khmer Looped", Georgia, "Times New Roman", serif;
+  --sans: "Instrument Sans", "Inter Khmer Looped", "Segoe UI", system-ui, -apple-system, "Inter Khmer Looped", sans-serif;
+  --mono: "IBM Plex Mono", "Inter Khmer Looped", ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {color-scheme:dark;--paper:#17191B;--paper-alt:#202326;--ink:#F1F1EB;--cobalt:#8896FF;--cobalt-deep:#A6B0FF;--graphite:#A9AEAA;--rules:#373C3B;}
@@ -555,9 +572,9 @@ a {color:var(--cobalt-deep);text-underline-offset:3px;}
   --warn: #9A5B06;
   --danger: #B8292F;
   --danger-ink: #F7F7F2;
-  --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-serif: "Instrument Serif", Georgia, "Times New Roman", serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: "Instrument Sans", "Inter Khmer Looped", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: "Instrument Serif", "Inter Khmer Looped", Georgia, "Times New Roman", serif;
+  --font-mono: "IBM Plex Mono", "Inter Khmer Looped", ui-monospace, SFMono-Regular, Menlo, monospace;
   --text-xs: 0.875rem;
   --text-sm: 1rem;
   --text-base: 1.0625rem;

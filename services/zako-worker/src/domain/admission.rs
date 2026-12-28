@@ -83,8 +83,20 @@ impl RampMeter {
     }
 
     /// Derive a stable 64-bit session fingerprint from an explicit user/session tag
-    /// or the leading prompt token prefix (up to 128 tokens) for multi-turn agentic calls.
+    /// or the leading prompt prefix (up to 512 tokens) + optional first-turn salt.
     pub fn session_key(explicit_tag: Option<&str>, prompt_ids: &[u32]) -> u64 {
+        Self::session_key_with_salt(explicit_tag, prompt_ids, None)
+    }
+
+    /// Derive a stable 64-bit session fingerprint using an explicit tag if present,
+    /// otherwise hashing the leading prompt prefix (up to 512 tokens) plus an optional
+    /// per-conversation salt (e.g. first user message) so unrelated sessions sharing a
+    /// long system prompt do not collide while multi-turn continuations stay stable.
+    pub fn session_key_with_salt(
+        explicit_tag: Option<&str>,
+        prompt_ids: &[u32],
+        fallback_salt: Option<&str>,
+    ) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325;
         const FNV_PRIME: u64 = 0x100000001b3;
         if let Some(tag) = explicit_tag.map(str::trim).filter(|s| !s.is_empty()) {
@@ -94,15 +106,23 @@ impl RampMeter {
             }
             return h;
         }
-        let prefix_len = prompt_ids.len().min(128);
+        let prefix_len = prompt_ids.len().min(512);
         for &tok in &prompt_ids[..prefix_len] {
             h ^= tok as u64;
             h = h.wrapping_mul(FNV_PRIME);
         }
+        if let Some(salt) = fallback_salt.map(str::trim).filter(|s| !s.is_empty()) {
+            h ^= 0xff;
+            h = h.wrapping_mul(FNV_PRIME);
+            for &b in salt.as_bytes().iter().take(512) {
+                h ^= b as u64;
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+        }
         h
     }
 
-    /// Evaluate admission for a request at `now`.
+    /// Evaluate admission for a request at `now` (counting a deferral if deferred).
     pub fn evaluate_at(
         &self,
         model_id: &str,
@@ -111,6 +131,27 @@ impl RampMeter {
         kv_capacity_tokens: u64,
         now: Instant,
     ) -> AdmitDecision {
+        self.evaluate_at_with_policy(
+            model_id,
+            session_key,
+            prompt_tokens,
+            kv_capacity_tokens,
+            now,
+            true,
+        )
+    }
+
+    /// Evaluate admission for a request at `now`, incrementing `sessions_deferred_total`
+    /// only when `count_deferral` is true (e.g. first poll of a retry loop).
+    pub fn evaluate_at_with_policy(
+        &self,
+        model_id: &str,
+        session_key: u64,
+        prompt_tokens: u64,
+        kv_capacity_tokens: u64,
+        now: Instant,
+        count_deferral: bool,
+    ) -> AdmitDecision {
         if !self.enabled || kv_capacity_tokens == 0 {
             return AdmitDecision::AllowNew;
         }
@@ -118,19 +159,26 @@ impl RampMeter {
         let model_sessions = map.entry(model_id.to_string()).or_default();
         model_sessions.retain(|_, s| now.saturating_duration_since(s.last_seen) <= self.session_ttl);
 
+        let open_demand: u64 = model_sessions.values().map(|s| s.est_kv_tokens).sum();
+
         if let Some(existing) = model_sessions.get_mut(&session_key) {
+            let projected_if_new = open_demand.saturating_add(prompt_tokens);
+            let demand_ratio = projected_if_new as f64 / kv_capacity_tokens as f64;
             existing.est_kv_tokens = existing.est_kv_tokens.max(prompt_tokens);
             existing.last_seen = now;
-            self.returning_bypasses_total.fetch_add(1, Ordering::Relaxed);
+            if demand_ratio > self.high_water {
+                self.returning_bypasses_total.fetch_add(1, Ordering::Relaxed);
+            }
             return AdmitDecision::AllowReturning;
         }
 
-        let open_demand: u64 = model_sessions.values().map(|s| s.est_kv_tokens).sum();
         let projected = open_demand.saturating_add(prompt_tokens);
         let demand_ratio = projected as f64 / kv_capacity_tokens as f64;
 
         if !model_sessions.is_empty() && demand_ratio > self.high_water {
-            self.sessions_deferred_total.fetch_add(1, Ordering::Relaxed);
+            if count_deferral {
+                self.sessions_deferred_total.fetch_add(1, Ordering::Relaxed);
+            }
             return AdmitDecision::DeferNewSession {
                 open_sessions: model_sessions.len(),
                 demand_ratio,
@@ -145,6 +193,33 @@ impl RampMeter {
             },
         );
         AdmitDecision::AllowNew
+    }
+
+    /// Force-register a session that was admitted after exhausting the deferral retry cap
+    /// so it is counted in `open_demand` and recognized as returning on subsequent turns.
+    pub fn register_admitted(
+        &self,
+        model_id: &str,
+        session_key: u64,
+        prompt_tokens: u64,
+        now: Instant,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let model_sessions = map.entry(model_id.to_string()).or_default();
+        model_sessions.retain(|_, s| now.saturating_duration_since(s.last_seen) <= self.session_ttl);
+        model_sessions
+            .entry(session_key)
+            .and_modify(|e| {
+                e.est_kv_tokens = e.est_kv_tokens.max(prompt_tokens);
+                e.last_seen = now;
+            })
+            .or_insert(SessionEntry {
+                est_kv_tokens: prompt_tokens,
+                last_seen: now,
+            });
     }
 
     /// Record a completed turn's final token count and prefix cache outcome
@@ -259,5 +334,49 @@ mod tests {
         assert_eq!(snap.prefix_hits_total, 1);
         assert_eq!(snap.prefix_misses_total, 2);
         assert_eq!(snap.evictions_before_use_total, 1);
+    }
+
+    #[test]
+    fn returning_bypass_metric_only_counts_above_high_water() {
+        let rm = RampMeter::new(true, 0.85, Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert_eq!(rm.evaluate_at("m", 1, 1000, 10_000, t0), AdmitDecision::AllowNew);
+        // Below high_water (2000 / 10000 = 0.20 <= 0.85): returning allowed, bypass counter stays 0
+        assert_eq!(rm.evaluate_at("m", 1, 2000, 10_000, t0), AdmitDecision::AllowReturning);
+        assert_eq!(rm.snapshot().returning_bypasses_total, 0);
+        // Above high_water (9000 / 10000 = 0.90 > 0.85): returning bypass increments once
+        assert_eq!(rm.evaluate_at("m", 1, 9000, 10_000, t0), AdmitDecision::AllowReturning);
+        assert_eq!(rm.snapshot().returning_bypasses_total, 1);
+    }
+
+    #[test]
+    fn deferral_poll_counts_once_and_register_admitted_tracks_session() {
+        let rm = RampMeter::new(true, 0.85, Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert_eq!(rm.evaluate_at("m", 1, 8000, 10_000, t0), AdmitDecision::AllowNew);
+        for attempt in 0..15 {
+            let dec = rm.evaluate_at_with_policy("m", 2, 2000, 10_000, t0, attempt == 0);
+            assert!(matches!(dec, AdmitDecision::DeferNewSession { .. }));
+        }
+        assert_eq!(rm.snapshot().sessions_deferred_total, 1);
+        rm.register_admitted("m", 2, 2000, t0);
+        assert_eq!(rm.snapshot().open_sessions, 2);
+        assert_eq!(rm.evaluate_at("m", 2, 2500, 10_000, t0), AdmitDecision::AllowReturning);
+    }
+
+    #[test]
+    fn session_key_with_salt_avoids_long_system_prompt_collision() {
+        let shared_sys: Vec<u32> = (1..=200).collect();
+        let mut p1 = shared_sys.clone();
+        p1.extend_from_slice(&[9001, 9002]);
+        let mut p2 = shared_sys.clone();
+        p2.extend_from_slice(&[9003, 9004]);
+        let k1 = RampMeter::session_key_with_salt(None, &p1, Some("first user question A"));
+        let k2 = RampMeter::session_key_with_salt(None, &p2, Some("first user question B"));
+        assert_ne!(k1, k2);
+        // Same explicit tag overrides prompt differences across turns
+        let e1 = RampMeter::session_key_with_salt(Some("sess-42"), &p1, Some("A"));
+        let e2 = RampMeter::session_key_with_salt(Some("sess-42"), &p2, Some("B"));
+        assert_eq!(e1, e2);
     }
 }

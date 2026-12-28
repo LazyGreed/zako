@@ -299,7 +299,7 @@ pub fn handle_public_invite_get(
         .header("referrer-policy", "no-referrer")
         .header(
             "content-security-policy",
-            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            "default-src 'none'; style-src 'unsafe-inline'; font-src 'self' data:; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         )
         .body(Full::new(Bytes::from(html)).map_err(|n| match n {}).boxed())
         .expect("valid invite html response")
@@ -525,7 +525,23 @@ const INVITE_HTML_TEMPLATE: &str = r#"<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Zako — Account Invite</title>
   <style>
-    :root {
+    @font-face {
+  font-family: "Inter Khmer Looped";
+  src: url("/fonts/InterKhmerLooped-Variable.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+1780-17FF, U+19E0-19FF, U+25CC;
+}
+@font-face {
+  font-family: "Inter Khmer Looped";
+  src: url("/fonts/InterKhmerLooped-Italic-Variable.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: swap;
+  unicode-range: U+1780-17FF, U+19E0-19FF, U+25CC;
+}
+:root {
       color-scheme: light dark;
       --paper: #F7F7F2;
       --paper-alt: #EFEFE8;

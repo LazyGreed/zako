@@ -306,7 +306,7 @@
 
   function parseRoleBlocks(text) {
     if (!text) return [];
-    const re = /^\[(system|user|assistant|tool|developer|reasoning|error)\]\s*/gim;
+    const re = /^\[(system|user|assistant|tool|tool_calls|developer|reasoning|response|error)\]\s*/gim;
     const matches = [];
     let m;
     while ((m = re.exec(text)) !== null) {
@@ -335,17 +335,33 @@
       box.appendChild(el("pre", { className: "req-content-pre" }, text));
       return;
     }
-    const blocks = parseRoleBlocks(text);
+    let blocks = parseRoleBlocks(text);
     if (!blocks.length) {
-      box.appendChild(el("pre", { className: "req-content-pre" }, text));
-      return;
+      if (containerId === "req-insp-response-view") {
+        blocks = [{ role: "response", body: text }];
+      } else {
+        box.appendChild(el("pre", { className: "req-content-pre" }, text));
+        return;
+      }
     }
     const list = el("div", { className: "req-msg-list" });
     blocks.forEach((b) => {
-      list.appendChild(el("div", { className: "req-msg-block req-role-" + b.role }, [
-        el("div", { className: "req-msg-role" }, b.role),
-        el("pre", { className: "req-msg-body" }, b.body || "(empty)"),
-      ]));
+      const body = b.body || "(empty)";
+      const label = b.role === "response" ? "OUTPUT" : b.role.replace("_", " ").toUpperCase();
+      if (b.role === "reasoning") {
+        list.appendChild(el("details", { className: "req-msg-block req-role-reasoning req-msg-details", open: true }, [
+          el("summary", { className: "req-msg-role" }, [
+            el("span", {}, "REASONING"),
+            el("span", { className: "req-msg-summary-meta" }, fmtBytes(body.length) + " · toggle"),
+          ]),
+          el("pre", { className: "req-msg-body" }, body),
+        ]));
+      } else {
+        list.appendChild(el("div", { className: "req-msg-block req-role-" + b.role }, [
+          el("div", { className: "req-msg-role" }, label + " · " + fmtBytes(body.length)),
+          el("pre", { className: "req-msg-body" }, body),
+        ]));
+      }
     });
     box.appendChild(list);
   }
@@ -402,7 +418,7 @@
       chips.forEach(([k, v]) => {
         meta.appendChild(el("div", { className: "req-meta-chip" }, [
           el("span", { className: "req-meta-k" }, k),
-          el("span", { className: "req-meta-v" }, String(v)),
+          el("span", { className: "req-meta-v", title: String(v) }, String(v)),
         ]));
       });
     }

@@ -1,3 +1,20 @@
+@font-face {
+  font-family: "Inter Khmer Looped";
+  src: url("/fonts/InterKhmerLooped-Variable.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+1780-17FF, U+19E0-19FF, U+25CC;
+}
+@font-face {
+  font-family: "Inter Khmer Looped";
+  src: url("/fonts/InterKhmerLooped-Italic-Variable.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: swap;
+  unicode-range: U+1780-17FF, U+19E0-19FF, U+25CC;
+}
+
 @import "tailwindcss";
 @import "fumadocs-ui/css/neutral.css";
 @import "fumadocs-ui/css/preset.css";
@@ -76,9 +93,9 @@
   --color-graphite: var(--graphite);
   --color-rules: var(--rules);
 
-  --font-sans: var(--font-instrument-sans), -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-serif: var(--font-instrument-serif), Georgia, "Times New Roman", serif;
-  --font-mono: var(--font-ibm-plex-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: var(--font-instrument-sans), "Inter Khmer Looped", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: var(--font-instrument-serif), "Inter Khmer Looped", Georgia, "Times New Roman", serif;
+  --font-mono: var(--font-ibm-plex-mono), "Inter Khmer Looped", ui-monospace, SFMono-Regular, Menlo, monospace;
 
   --radius-none: 0px;
   --radius-sm: 0px;

@@ -1,3 +1,20 @@
+@font-face {
+  font-family: "Inter Khmer Looped";
+  src: url("/fonts/InterKhmerLooped-Variable.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+1780-17FF, U+19E0-19FF, U+25CC;
+}
+@font-face {
+  font-family: "Inter Khmer Looped";
+  src: url("/fonts/InterKhmerLooped-Italic-Variable.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: swap;
+  unicode-range: U+1780-17FF, U+19E0-19FF, U+25CC;
+}
+
 /* Zako Account Portal — Living Notebook Design System (Full-Width Fluid Shell) */
 
 :root {
@@ -14,9 +31,9 @@
   --danger: #B8292F;
   --danger-ink: #FFFFFF;
 
-  --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-serif: "Instrument Serif", Georgia, serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: "Instrument Sans", "Inter Khmer Looped", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: "Instrument Serif", "Inter Khmer Looped", Georgia, serif;
+  --font-mono: "IBM Plex Mono", "Inter Khmer Looped", ui-monospace, SFMono-Regular, Menlo, monospace;
 
   --sidebar-w: 236px;
   --topbar-h: 56px;
@@ -802,9 +819,9 @@ body { font-size: 14px; line-height: 1.5; }
   --warn: #9A5B06;
   --danger: #B8292F;
   --danger-ink: #F7F7F2;
-  --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-serif: "Instrument Serif", Georgia, "Times New Roman", serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: "Instrument Sans", "Inter Khmer Looped", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: "Instrument Serif", "Inter Khmer Looped", Georgia, "Times New Roman", serif;
+  --font-mono: "IBM Plex Mono", "Inter Khmer Looped", ui-monospace, SFMono-Regular, Menlo, monospace;
   --text-xs: 0.875rem;
   --text-sm: 1rem;
   --text-base: 1.0625rem;

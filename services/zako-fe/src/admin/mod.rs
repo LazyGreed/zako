@@ -362,6 +362,8 @@ pub fn lookup_ui_asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/account/account_ui.js" => ("account_ui.js", "application/javascript; charset=utf-8"),
         "/console.css" => ("console.css", "text/css; charset=utf-8"),
         "/theme_init.js" => ("theme_init.js", "application/javascript; charset=utf-8"),
+        "/fonts/InterKhmerLooped-Variable.ttf" => ("fonts/InterKhmerLooped-Variable.ttf", "font/ttf"),
+        "/fonts/InterKhmerLooped-Italic-Variable.ttf" => ("fonts/InterKhmerLooped-Italic-Variable.ttf", "font/ttf"),
         "/docs" | "/docs/" => ("docs/index.html", "text/html; charset=utf-8"),
         "/docs/user" => ("docs/user.html", "text/html; charset=utf-8"),
         "/docs/admin" => ("docs/admin.html", "text/html; charset=utf-8"),

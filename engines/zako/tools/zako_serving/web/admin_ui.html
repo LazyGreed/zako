@@ -1098,49 +1098,7 @@
           </div>
 
           <!-- SLIDE-OVER REQUEST INSPECTOR DRAWER -->
-          <div id="request-drawer-overlay" class="req-drawer-overlay" hidden>
-            <aside id="request-inspector" class="req-drawer" role="dialog" aria-modal="true" aria-labelledby="req-insp-title">
-              <div class="req-drawer-head">
-                <div class="req-drawer-title-wrap">
-                  <div class="req-drawer-kicker">
-                    <span id="req-insp-status-slot"></span>
-                    <code id="req-insp-id" class="req-mono-sub"></code>
-                  </div>
-                  <h3 id="req-insp-title" class="req-drawer-title">Request inspector</h3>
-                </div>
-                <div class="req-drawer-actions">
-                  <button id="req-insp-prev" class="btn-outline btn-sm" type="button" title="Previous request (↑)">↑</button>
-                  <button id="req-insp-next" class="btn-outline btn-sm" type="button" title="Next request (↓)">↓</button>
-                  <button id="req-insp-mode" class="btn-outline btn-sm" type="button">Raw</button>
-                  <button id="req-insp-close" class="btn-outline btn-sm" type="button" aria-label="Close inspector">Close</button>
-                </div>
-              </div>
-              <div id="req-insp-meta" class="req-meta-grid"></div>
-              <div class="req-drawer-body">
-                <div class="req-pane">
-                  <div class="req-pane-head">
-                    <div class="req-pane-title-group">
-                      <span class="req-pane-label">Request</span>
-                      <span id="req-insp-req-size" class="req-count-meta"></span>
-                    </div>
-                    <button id="req-insp-copy-req" class="btn-outline btn-sm" type="button">Copy</button>
-                  </div>
-                  <div id="req-insp-request-view" class="req-pane-content"></div>
-                </div>
-                <div class="req-pane">
-                  <div class="req-pane-head">
-                    <div class="req-pane-title-group">
-                      <span class="req-pane-label">Response / Reasoning</span>
-                      <span id="req-insp-res-size" class="req-count-meta"></span>
-                    </div>
-                    <button id="req-insp-copy-res" class="btn-outline btn-sm" type="button">Copy</button>
-                  </div>
-                  <div id="req-insp-response-view" class="req-pane-content"></div>
-                </div>
-              </div>
-            </aside>
-          </div>
-        </section>
+</section>
 
         <section id="sec-leaderboard" class="panel view-panel" data-view="leaderboard" aria-labelledby="leaderboard-heading" hidden>
           <div class="workspace-heading">
@@ -1510,6 +1468,49 @@
   </div>
 
   <!-- CONFIRM DIALOG -->
+  <div id="request-drawer-overlay" class="req-drawer-overlay" hidden>
+            <aside id="request-inspector" class="req-drawer" role="dialog" aria-modal="true" aria-labelledby="req-insp-title">
+              <div class="req-drawer-head">
+                <div class="req-drawer-title-wrap">
+                  <div class="req-drawer-kicker">
+                    <span id="req-insp-status-slot"></span>
+                    <code id="req-insp-id" class="req-mono-sub"></code>
+                  </div>
+                  <h3 id="req-insp-title" class="req-drawer-title">Request inspector</h3>
+                </div>
+                <div class="req-drawer-actions">
+                  <button id="req-insp-prev" class="btn-outline btn-sm" type="button" title="Previous request (↑)">↑</button>
+                  <button id="req-insp-next" class="btn-outline btn-sm" type="button" title="Next request (↓)">↓</button>
+                  <button id="req-insp-mode" class="btn-outline btn-sm" type="button">Raw</button>
+                  <button id="req-insp-close" class="btn-outline btn-sm" type="button" aria-label="Close inspector">Close</button>
+                </div>
+              </div>
+              <div id="req-insp-meta" class="req-meta-grid"></div>
+              <div class="req-drawer-body">
+                <div class="req-pane">
+                  <div class="req-pane-head">
+                    <div class="req-pane-title-group">
+                      <span class="req-pane-label">Request</span>
+                      <span id="req-insp-req-size" class="req-count-meta"></span>
+                    </div>
+                    <button id="req-insp-copy-req" class="btn-outline btn-sm" type="button">Copy</button>
+                  </div>
+                  <div id="req-insp-request-view" class="req-pane-content"></div>
+                </div>
+                <div class="req-pane">
+                  <div class="req-pane-head">
+                    <div class="req-pane-title-group">
+                      <span class="req-pane-label">Response / Reasoning</span>
+                      <span id="req-insp-res-size" class="req-count-meta"></span>
+                    </div>
+                    <button id="req-insp-copy-res" class="btn-outline btn-sm" type="button">Copy</button>
+                  </div>
+                  <div id="req-insp-response-view" class="req-pane-content"></div>
+                </div>
+              </div>
+            </aside>
+          </div>
+
   <div id="confirm-overlay" class="modal-overlay" hidden>
     <div id="confirm-dialog" class="modal-dialog modal-sm" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
       <div class="modal-head">

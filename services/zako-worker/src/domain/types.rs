@@ -102,6 +102,12 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub stream: bool,
     #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub prompt_cache_key: Option<String>,
+    #[serde(default)]
     pub stream_options: Option<StreamOptions>,
     #[serde(default)]
     pub stop: Option<serde_json::Value>,

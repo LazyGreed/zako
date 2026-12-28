@@ -1683,12 +1683,13 @@ fn log_request_completion(
 
 async fn chat_completions(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
     let request_started = Instant::now();
     let req_model = req.model.clone();
     let is_stream = req.stream;
-    match handle_chat_completions(state, req, request_started).await {
+    match handle_chat_completions(state, headers, req, request_started).await {
         Ok(resp) => resp,
         Err(e) => {
             let status = e.http_status();
@@ -1833,6 +1834,7 @@ impl Drop for InferenceLease {
 
 async fn handle_chat_completions(
     state: AppState,
+    headers: HeaderMap,
     req: ChatCompletionRequest,
     request_started: Instant,
 ) -> WorkerResult<Response> {
@@ -2267,21 +2269,63 @@ async fn handle_chat_completions(
     }
     // RampMeter session-aware KV admission gate (arXiv:2612.38927):
     // returning agentic turns bypass; brand-new sessions yield briefly under high KV demand.
-    let rm_session_key = crate::domain::RampMeter::session_key(None, &add_req.prompt_ids);
+    let rm_explicit_tag: Option<String> = headers
+        .get("x-session-id")
+        .or_else(|| headers.get("x-conversation-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| req.prompt_cache_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+        .or_else(|| req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+        .or_else(|| req.user.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string));
+    let rm_first_user_salt: Option<String> = req.messages.iter().find_map(|m| {
+        if m.role.eq_ignore_ascii_case("user") {
+            let txt = m.content.as_str().map(str::trim).unwrap_or("");
+            if !txt.is_empty() {
+                return Some(txt.chars().take(256).collect());
+            }
+        }
+        None
+    });
+    let rm_session_key = crate::domain::RampMeter::session_key_with_salt(
+        rm_explicit_tag.as_deref(),
+        &add_req.prompt_ids,
+        rm_first_user_salt.as_deref(),
+    );
     let rm_kv_cap = (entry.max_slots.max(1) as u64).saturating_mul(entry.max_seq.max(1) as u64);
-    for _ in 0..15 {
-        match state.ramp_meter.evaluate_at(
+    let mut rm_is_returning = false;
+    let mut rm_admitted = false;
+    for attempt in 0..15 {
+        match state.ramp_meter.evaluate_at_with_policy(
             &canonical,
             rm_session_key,
             prompt_tokens as u64,
             rm_kv_cap,
             Instant::now(),
+            attempt == 0,
         ) {
             crate::domain::AdmitDecision::DeferNewSession { .. } => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            _ => break,
+            crate::domain::AdmitDecision::AllowReturning => {
+                rm_is_returning = true;
+                rm_admitted = true;
+                break;
+            }
+            crate::domain::AdmitDecision::AllowNew => {
+                rm_admitted = true;
+                break;
+            }
         }
+    }
+    if !rm_admitted {
+        state.ramp_meter.register_admitted(
+            &canonical,
+            rm_session_key,
+            prompt_tokens as u64,
+            Instant::now(),
+        );
     }
     let t_ipc = Instant::now();
     lease.arm_cancel_tracking();
@@ -2811,6 +2855,15 @@ async fn handle_chat_completions(
                 state_cl.failed_requests.fetch_add(1, Ordering::Relaxed);
             } else if saw_terminal {
                 state_cl.completed_requests.fetch_add(1, Ordering::Relaxed);
+                if let Some(st) = done_stats {
+                    state_cl.ramp_meter.record_turn_completion(
+                        &canonical_cl,
+                        rm_session_key,
+                        (prompt_tokens as u64).saturating_add(comp_count as u64),
+                        st.cached_tokens as u64,
+                        rm_is_returning,
+                    );
+                }
             }
             lease.release().await;
         });
@@ -2887,6 +2940,15 @@ async fn handle_chat_completions(
         .total_completion_tokens
         .fetch_add(completion_tokens as u64, Ordering::Relaxed);
     state.completed_requests.fetch_add(1, Ordering::Relaxed);
+    if engine_done {
+        state.ramp_meter.record_turn_completion(
+            &canonical,
+            rm_session_key,
+            (prompt_tokens as u64).saturating_add(completion_tokens as u64),
+            cached_tokens as u64,
+            rm_is_returning,
+        );
+    }
     lease.release().await;
 
     let resp = ChatCompletionResponse {

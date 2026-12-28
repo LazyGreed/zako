@@ -326,9 +326,12 @@ public:
         Nvfp4Linear lin;
         lin.N = N;
         lin.K = K;
-        lin.w_packed = static_cast<uint8_t*>(upload_tensor(f, prefix + ".weight"));
+        // Support both ModelOpt (.weight / .weight_scale_2) and compressed-tensors (.weight_packed / .weight_global_scale)
+        const std::string w_name = f.find(prefix + ".weight").data ? (prefix + ".weight") : (prefix + ".weight_packed");
+        const std::string s2_name = f.find(prefix + ".weight_scale_2").data ? (prefix + ".weight_scale_2") : (prefix + ".weight_global_scale");
+        lin.w_packed = static_cast<uint8_t*>(upload_tensor(f, w_name));
         lin.w_scale  = static_cast<uint8_t*>(upload_tensor(f, prefix + ".weight_scale"));
-        lin.scale2   = read_f32_scalar(f, prefix + ".weight_scale_2");
+        lin.scale2   = read_f32_scalar(f, s2_name);
         return lin;
     }
 

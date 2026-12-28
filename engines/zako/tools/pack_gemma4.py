@@ -973,6 +973,25 @@ def verify_packed_file(
     }
 
 
+
+def resolve_nvfp4_tensor(reader, prefix: str, kind: str) -> str:
+    """Resolve NVFP4 tensor across compressed-tensors and ModelOpt naming conventions."""
+    aliases = {
+        "packed": ("weight_packed", "weight"),
+        "scale": ("weight_scale",),
+        "wgs": ("weight_global_scale", "weight_scale_2"),
+        "igs": ("input_global_scale", "input_scale"),
+    }
+    for suf in aliases[kind]:
+        cand = f"{prefix}.{suf}"
+        if cand in reader.tensors:
+            return cand
+    raise KeyError(
+        f"Missing NVFP4 {kind} tensor for {prefix} (tried {aliases[kind]}); "
+        "check for merged-layer shared scales (e.g. gate_up_proj / qkv_proj)."
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         description="Pack Gemma-4 NVFP4 (MoE 26B-A4B or dense e.g. 12B) + Assistant safetensors into 64B-aligned binaries."

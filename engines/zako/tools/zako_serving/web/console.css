@@ -1,3 +1,20 @@
+@font-face {
+  font-family: "Inter Khmer Looped";
+  src: url("/fonts/InterKhmerLooped-Variable.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+1780-17FF, U+19E0-19FF, U+25CC;
+}
+@font-face {
+  font-family: "Inter Khmer Looped";
+  src: url("/fonts/InterKhmerLooped-Italic-Variable.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: swap;
+  unicode-range: U+1780-17FF, U+19E0-19FF, U+25CC;
+}
+
 /* Zako control-plane design system. Shared by administrator and account pages.
    Legacy styles retain component mechanics; these tokens define the visual hierarchy. */
 :root {
@@ -13,8 +30,8 @@
   --control-hover: #e9eae5;
   --sidebar-w: 232px;
   --topbar-h: 64px;
-  --font-sans: "Instrument Sans", Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: "Instrument Sans", "Inter Khmer Looped", Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", "Inter Khmer Looped", ui-monospace, SFMono-Regular, Menlo, monospace;
   color-scheme: light;
 }
 :root[data-theme="dark"] {
@@ -555,9 +572,9 @@ input[type="checkbox"]:not(.switch-input):not(.toggle-switch):disabled {
   --warn: #9A5B06;
   --danger: #B8292F;
   --danger-ink: #F7F7F2;
-  --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-serif: "Instrument Serif", Georgia, "Times New Roman", serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: "Instrument Sans", "Inter Khmer Looped", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: "Instrument Serif", "Inter Khmer Looped", Georgia, "Times New Roman", serif;
+  --font-mono: "IBM Plex Mono", "Inter Khmer Looped", ui-monospace, SFMono-Regular, Menlo, monospace;
   --text-xs: 0.875rem;
   --text-sm: 1rem;
   --text-base: 1.0625rem;
