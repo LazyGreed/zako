@@ -1182,12 +1182,10 @@ pub fn resolve_sampling_for_mode(
     };
     let temperature = req.temperature.unwrap_or(def_temp);
     let eff_def_pres = if temperature <= 0.0 { 0.0f32 } else { def_pres };
-    let default_max = if preset == "glimmer" { 32768 } else { 4096 };
     let max_new = req
         .max_completion_tokens
         .or(req.max_tokens)
-        .or(entry.max_tokens)
-        .unwrap_or(default_max)
+        .unwrap_or_else(|| entry.default_max_tokens())
         .max(1);
     ResolvedSampling {
         max_new,
@@ -4339,5 +4337,30 @@ mod finish_reason_tests {
         let rerank_json: serde_json::Value = serde_json::from_slice(&rerank_bytes).unwrap();
         assert_eq!(rerank_json["results"].as_array().unwrap().len(), 2);
         assert_eq!(rerank_json["results"][0]["index"], 1);
+    }
+
+    #[test]
+    fn resolve_sampling_uses_entry_default_max_tokens_when_omitted() {
+        let entry: crate::domain::config::ModelPoolEntry = serde_json::from_value(serde_json::json!({
+            "model_id": "gemma-4-26b-a4b-it",
+            "model_dir": "/tmp/gemma4",
+            "max_seq": 65536
+        }))
+        .unwrap();
+        let req: super::ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "gemma-4-26b-a4b-it",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let sp = super::resolve_sampling(&entry, &req);
+        assert_eq!(sp.max_new, 32768);
+
+        let req_explicit: super::ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "gemma-4-26b-a4b-it",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 2048
+        }))
+        .unwrap();
+        assert_eq!(super::resolve_sampling(&entry, &req_explicit).max_new, 2048);
     }
 }
