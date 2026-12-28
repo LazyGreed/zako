@@ -149,7 +149,9 @@ public:
     int max_slots = 1;
     int chunk_cap = 512;
     enum class KvMode { BF16 = 0, FP8 = 1, NVFP4_MIXED = 2 };
-    KvMode kv_mode = KvMode::BF16;
+    KvMode kv_mode   = KvMode::BF16;
+    bool   keep_l0_k = false;
+    bool layer_keep_bf16(int l) const { return keep_l0_k && kv_mode == KvMode::FP8 && l == 0; }
 
     cudaStream_t   stream = nullptr;
     cublasHandle_t cublas = nullptr;
@@ -349,7 +351,7 @@ public:
         for (int l = 0; l < cfg.num_layers; ++l) {
             bool sliding = cfg.is_sliding_layer(l);
             int cap = sliding ? cfg.sliding_window : global_cap;
-            if (kv_mode == KvMode::FP8) {
+            if (kv_mode == KvMode::FP8 && !layer_keep_bf16(l)) {
                 bytes += static_cast<size_t>(cap) * KVdim * 2 * sizeof(uint8_t)
                        + static_cast<size_t>(cap) * cfg.num_kv_heads * 2 * sizeof(float);
             } else if (kv_mode == KvMode::NVFP4_MIXED) {
@@ -440,9 +442,20 @@ public:
         if (kv_mode == KvMode::FP8) {
             std::vector<uint8_t*> nk(cfg.num_layers, nullptr), nv(cfg.num_layers, nullptr);
             std::vector<float*>   nks(cfg.num_layers, nullptr), nvs(cfg.num_layers, nullptr);
+            std::vector<__nv_bfloat16*> nkb(cfg.num_layers, nullptr), nvb(cfg.num_layers, nullptr);
             std::vector<void*>    old_ptrs;
             for (int l = 0; l < cfg.num_layers; ++l) {
                 bool sliding = cfg.is_sliding_layer(l);
+                if (layer_keep_bf16(l)) {
+                    if (old_cap > 0 && sliding) {
+                        nkb[l] = slot_k_caches[slot][l]; nvb[l] = slot_v_caches[slot][l];
+                    } else {
+                        int cap = sliding ? cfg.sliding_window : target;
+                        nkb[l] = slot_kv_alloc<__nv_bfloat16>(static_cast<size_t>(cap) * KVdim);
+                        nvb[l] = slot_kv_alloc<__nv_bfloat16>(static_cast<size_t>(cap) * KVdim);
+                    }
+                    continue;
+                }
                 if (old_cap > 0 && sliding) {
                     nk[l] = slot_k_caches_fp8[slot][l]; nv[l] = slot_v_caches_fp8[slot][l];
                     nks[l] = slot_k_scales_fp8[slot][l]; nvs[l] = slot_v_scales_fp8[slot][l];
@@ -472,6 +485,7 @@ public:
             }
             slot_k_caches_fp8[slot] = std::move(nk); slot_v_caches_fp8[slot] = std::move(nv);
             slot_k_scales_fp8[slot] = std::move(nks); slot_v_scales_fp8[slot] = std::move(nvs);
+            slot_k_caches[slot] = std::move(nkb); slot_v_caches[slot] = std::move(nvb);
         } else if (kv_mode == KvMode::NVFP4_MIXED) {
             std::vector<__nv_bfloat16*> nk(cfg.num_layers, nullptr), nv(cfg.num_layers, nullptr);
             std::vector<uint8_t*> nkf4(cfg.num_layers, nullptr), nvf4(cfg.num_layers, nullptr);
@@ -656,6 +670,12 @@ public:
             h_batch_v_fp8_ptrs.resize(batch_ptr_n, nullptr);
             h_batch_ks_fp8_ptrs.resize(batch_ptr_n, nullptr);
             h_batch_vs_fp8_ptrs.resize(batch_ptr_n, nullptr);
+            if (keep_l0_k) {
+                d_batch_k_ptrs_all = gpu_alloc<__nv_bfloat16*>(batch_ptr_n);
+                d_batch_v_ptrs_all = gpu_alloc<__nv_bfloat16*>(batch_ptr_n);
+                h_batch_k_ptrs.resize(batch_ptr_n, nullptr);
+                h_batch_v_ptrs.resize(batch_ptr_n, nullptr);
+            }
         } else if (kv_mode == KvMode::NVFP4_MIXED) {
             d_batch_k_ptrs_all      = gpu_alloc<__nv_bfloat16*>(batch_ptr_n);
             d_batch_v_ptrs_all      = gpu_alloc<__nv_bfloat16*>(batch_ptr_n);
@@ -896,7 +916,7 @@ public:
                 linear_nvfp4(d_normed, lw.gate_proj, d_agate, B, true);
             }
 
-            if (kv_mode == KvMode::FP8) {
+            if (kv_mode == KvMode::FP8 && !layer_keep_bf16(l)) {
                 launch_glimmer_qk_norm_rope_kv_write_fp8(
                     d_q, d_k, d_v, sk8[l], sv8[l], sks[l], svs[l],
                     B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
@@ -1030,12 +1050,23 @@ public:
         if (kv_mode == KvMode::FP8) {
             for (int l = 0; l < cfg.num_layers; ++l) {
                 size_t base = static_cast<size_t>(l) * stride;
+                if (layer_keep_bf16(l)) {
+                    for (int b = 0; b < B; ++b) {
+                        h_batch_k_ptrs[base + b] = slot_k_caches[slots[b]][l];
+                        h_batch_v_ptrs[base + b] = slot_v_caches[slots[b]][l];
+                    }
+                    continue;
+                }
                 for (int b = 0; b < B; ++b) {
                     h_batch_k_fp8_ptrs[base + b]  = slot_k_caches_fp8[slots[b]][l];
                     h_batch_v_fp8_ptrs[base + b]  = slot_v_caches_fp8[slots[b]][l];
                     h_batch_ks_fp8_ptrs[base + b] = slot_k_scales_fp8[slots[b]][l];
                     h_batch_vs_fp8_ptrs[base + b] = slot_v_scales_fp8[slots[b]][l];
                 }
+            }
+            if (keep_l0_k) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_k_ptrs_all, h_batch_k_ptrs.data(), n_ptrs * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_v_ptrs_all, h_batch_v_ptrs.data(), n_ptrs * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
             }
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                 d_batch_k_fp8_ptrs_all, h_batch_k_fp8_ptrs.data(),
@@ -1134,7 +1165,7 @@ public:
                 linear_nvfp4(d_normed, lw.gate_proj, d_agate, B, true);
             }
 
-            if (kv_mode == KvMode::FP8) {
+            if (kv_mode == KvMode::FP8 && !layer_keep_bf16(l)) {
                 size_t loff = static_cast<size_t>(l) * stride;
                 uint8_t* const* k_ptrs  = d_batch_k_fp8_ptrs_all  + loff;
                 uint8_t* const* v_ptrs  = d_batch_v_fp8_ptrs_all  + loff;
@@ -1273,12 +1304,23 @@ public:
         if (kv_mode == KvMode::FP8) {
             for (int l = 0; l < cfg.num_layers; ++l) {
                 size_t base = static_cast<size_t>(l) * stride;
+                if (layer_keep_bf16(l)) {
+                    for (int b = 0; b < B; ++b) {
+                        h_batch_k_ptrs[base + b] = slot_k_caches[slots[b]][l];
+                        h_batch_v_ptrs[base + b] = slot_v_caches[slots[b]][l];
+                    }
+                    continue;
+                }
                 for (int b = 0; b < B; ++b) {
                     h_batch_k_fp8_ptrs[base + b]  = slot_k_caches_fp8[slots[b]][l];
                     h_batch_v_fp8_ptrs[base + b]  = slot_v_caches_fp8[slots[b]][l];
                     h_batch_ks_fp8_ptrs[base + b] = slot_k_scales_fp8[slots[b]][l];
                     h_batch_vs_fp8_ptrs[base + b] = slot_v_scales_fp8[slots[b]][l];
                 }
+            }
+            if (keep_l0_k) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_k_ptrs_all, h_batch_k_ptrs.data(), n_ptrs * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_v_ptrs_all, h_batch_v_ptrs.data(), n_ptrs * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
             }
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_k_fp8_ptrs_all, h_batch_k_fp8_ptrs.data(), n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_batch_v_fp8_ptrs_all, h_batch_v_fp8_ptrs.data(), n_ptrs * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
@@ -1343,7 +1385,7 @@ public:
                 linear_nvfp4(d_normed, lw.gate_proj, d_agate, B, true);
             }
 
-            if (kv_mode == KvMode::FP8) {
+            if (kv_mode == KvMode::FP8 && !layer_keep_bf16(l)) {
                 size_t loff = static_cast<size_t>(l) * stride;
                 launch_glimmer_batched_qk_norm_rope_kv_write_fp8(
                     d_q, d_k, d_v, d_batch_k_fp8_ptrs_all + loff, d_batch_v_fp8_ptrs_all + loff,
@@ -3152,6 +3194,7 @@ int main(int argc, char** argv) {
     int max_slots = 1;
     double kv_budget_gib = 0.0;
     glimmer::GlimmerEngine::KvMode kv_mode = glimmer::GlimmerEngine::KvMode::BF16;
+    bool keep_l0_k = false;
     glimmer::SamplingParams sp;
 
     for (int i = 1; i < argc; ++i) {
@@ -3186,6 +3229,8 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--kv-budget-gib") {
             kv_budget_gib = std::stod(next_val());
+        } else if (a == "--keep-l0-k") {
+            keep_l0_k = true;
         } else if (a == "--mode" || a == "--dflash") {
             std::string ignored = next_val();
             std::fprintf(stderr, "[glimmer] warning: ignoring unsupported flag %s=%s\n", a.c_str(), ignored.c_str());
@@ -3201,6 +3246,7 @@ int main(int argc, char** argv) {
 
     glimmer::GlimmerEngine eng;
     eng.kv_budget_gib = kv_budget_gib;
+    eng.keep_l0_k     = keep_l0_k && (kv_mode != glimmer::GlimmerEngine::KvMode::BF16);
     eng.load_model(model_path, assistant_path, max_seq, max_slots, vision_path, kv_mode);
 
     if (!serve_uds.empty()) {

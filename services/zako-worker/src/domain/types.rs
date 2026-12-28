@@ -534,6 +534,8 @@ pub struct ModelInfo {
     pub reasoning_efforts: Vec<String>,
     pub kv: String,
     pub kv_mode: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_l0_k: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

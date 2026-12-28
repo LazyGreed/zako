@@ -154,7 +154,8 @@ inline void Qwen4IQEngine::commit_verify_state_body(int n_acc, const int* pos_pt
             paged_on ? d_qsa_k_page_ptrs_all : nullptr,
             paged_on ? d_qsa_v_page_ptrs_all : nullptr,
             paged_on ? d_qsa_ks_page_ptrs_all : nullptr,
-            paged_on ? d_qsa_vs_page_ptrs_all : nullptr);
+            paged_on ? d_qsa_vs_page_ptrs_all : nullptr,
+            keep_l0_k);
     }
     if (has_dflash) dflash2_commit_ctx(n_acc, pos_ptr, base_pos_imm, 0, d_acc_nodes);
 }

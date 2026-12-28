@@ -82,20 +82,47 @@ inline void Qwen4IQEngine::bind_slot(int slot) {
     cur_bound_lane = lane;
 }
 
+inline int Qwen4IQEngine::effective_kv_mode(int q, bool is_k) const {
+    return (keep_l0_k && q == 0 && is_k) ? 0 : kv_mode;
+}
+
+inline size_t Qwen4IQEngine::kv_token_bytes_for(int q, bool is_k) const {
+    const int m = effective_kv_mode(q, is_k);
+    if (m == 0) return 2ULL * 256ULL * sizeof(__nv_bfloat16);
+    if (m == 1) return 2ULL * 256ULL * sizeof(int8_t);
+    if (m == 4) return 2ULL * 132ULL;
+    if (m == 5) return 2ULL * 100ULL;
+    return 2ULL * 128ULL * sizeof(uint8_t);
+}
+
+inline size_t Qwen4IQEngine::kv_scale_elems_for(int q, bool is_k) const {
+    const int m = effective_kv_mode(q, is_k);
+    return (m >= 1 && m <= 3) ? (2ULL * 8ULL) : 0ULL;
+}
+
+inline size_t Qwen4IQEngine::kv_data_bytes_per_page_for(int q, bool is_k) const {
+    return (size_t)KV_PAGE_TOKENS * kv_token_bytes_for(q, is_k);
+}
+
+inline size_t Qwen4IQEngine::kv_scale_bytes_per_page_for(int q, bool is_k) const {
+    return (size_t)KV_PAGE_TOKENS * kv_scale_elems_for(q, is_k) * sizeof(half);
+}
+
 inline size_t Qwen4IQEngine::kv_data_bytes_per_page() const {
-    if (kv_mode == 0) return (size_t)KV_PAGE_TOKENS * 2 * 256 * sizeof(__nv_bfloat16);
-    if (kv_mode == 1) return (size_t)KV_PAGE_TOKENS * 2 * 256 * sizeof(int8_t);
-    if (kv_mode == 4) return (size_t)KV_PAGE_TOKENS * 2 * 132;
-    if (kv_mode == 5) return (size_t)KV_PAGE_TOKENS * 2 * 100;
-    return (size_t)KV_PAGE_TOKENS * 2 * 128 * sizeof(uint8_t);
+    return kv_data_bytes_per_page_for(/*q=*/1, /*is_k=*/false);
 }
 
 inline size_t Qwen4IQEngine::kv_scale_bytes_per_page() const {
-    return (kv_mode == 0 || kv_mode == 4 || kv_mode == 5) ? 0ULL : ((size_t)KV_PAGE_TOKENS * 2 * 8 * sizeof(half));
+    return kv_scale_bytes_per_page_for(/*q=*/1, /*is_k=*/false);
 }
 
 inline size_t Qwen4IQEngine::kv_bytes_per_page_all_layers() const {
-    return (size_t)NUM_QSA_LAYERS * 2ULL * (kv_data_bytes_per_page() + kv_scale_bytes_per_page());
+    size_t total = 0;
+    for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+        total += kv_data_bytes_per_page_for(q, true) + kv_data_bytes_per_page_for(q, false);
+        total += kv_scale_bytes_per_page_for(q, true) + kv_scale_bytes_per_page_for(q, false);
+    }
+    return total;
 }
 
 inline void Qwen4IQEngine::sync_slot_kv_page_table(int slot) {
@@ -108,14 +135,18 @@ inline void Qwen4IQEngine::sync_slot_kv_page_table(int slot) {
 
 inline void Qwen4IQEngine::copy_kv_phys_page(int32_t dst_phys, int32_t src_phys) {
     if (dst_phys < 0 || src_phys < 0 || dst_phys >= kMaxPhysPages || src_phys >= kMaxPhysPages) return;
-    const size_t data_b = kv_data_bytes_per_page();
-    const size_t scale_b = kv_scale_bytes_per_page();
     for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
-        CUDA_CHECK(cudaMemcpyAsync(h_k_page_ptrs[q][dst_phys], h_k_page_ptrs[q][src_phys], data_b, cudaMemcpyDefault, stream));
-        CUDA_CHECK(cudaMemcpyAsync(h_v_page_ptrs[q][dst_phys], h_v_page_ptrs[q][src_phys], data_b, cudaMemcpyDefault, stream));
-        if (scale_b > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(h_ks_page_ptrs[q][dst_phys], h_ks_page_ptrs[q][src_phys], scale_b, cudaMemcpyDefault, stream));
-            CUDA_CHECK(cudaMemcpyAsync(h_vs_page_ptrs[q][dst_phys], h_vs_page_ptrs[q][src_phys], scale_b, cudaMemcpyDefault, stream));
+        const size_t k_db = kv_data_bytes_per_page_for(q, true);
+        const size_t v_db = kv_data_bytes_per_page_for(q, false);
+        const size_t k_sb = kv_scale_bytes_per_page_for(q, true);
+        const size_t v_sb = kv_scale_bytes_per_page_for(q, false);
+        CUDA_CHECK(cudaMemcpyAsync(h_k_page_ptrs[q][dst_phys], h_k_page_ptrs[q][src_phys], k_db, cudaMemcpyDefault, stream));
+        CUDA_CHECK(cudaMemcpyAsync(h_v_page_ptrs[q][dst_phys], h_v_page_ptrs[q][src_phys], v_db, cudaMemcpyDefault, stream));
+        if (k_sb > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(h_ks_page_ptrs[q][dst_phys], h_ks_page_ptrs[q][src_phys], k_sb, cudaMemcpyDefault, stream));
+        }
+        if (v_sb > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(h_vs_page_ptrs[q][dst_phys], h_vs_page_ptrs[q][src_phys], v_sb, cudaMemcpyDefault, stream));
         }
     }
 }
@@ -141,11 +172,13 @@ inline void Qwen4IQEngine::init_kv_page_pool() {
         CUDA_CHECK(cudaHostAlloc(&h_kv_page_table_mapped, pt_bytes, cudaHostAllocMapped));
         CUDA_CHECK(cudaHostGetDevicePointer(&d_kv_page_table, h_kv_page_table_mapped, 0));
     }
-    const size_t data_b = kv_data_bytes_per_page();
-    const size_t scale_b = kv_scale_bytes_per_page();
     const int base_vram_pages = (kv_vram_pages_allocated > 0) ? kv_vram_pages_allocated : kv_num_pages;
     const int vram_pages = std::min(base_vram_pages, kMaxPhysPages);
     for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+        const size_t k_db = kv_data_bytes_per_page_for(q, true);
+        const size_t v_db = kv_data_bytes_per_page_for(q, false);
+        const size_t k_sb = kv_scale_bytes_per_page_for(q, true);
+        const size_t v_sb = kv_scale_bytes_per_page_for(q, false);
         if (!h_k_page_ptrs[q]) {
             CUDA_CHECK(cudaHostAlloc(&h_k_page_ptrs[q], (size_t)kMaxPhysPages * sizeof(void*), cudaHostAllocMapped));
             CUDA_CHECK(cudaHostGetDevicePointer(&d_k_page_ptrs[q], h_k_page_ptrs[q], 0));
@@ -156,29 +189,25 @@ inline void Qwen4IQEngine::init_kv_page_pool() {
             CUDA_CHECK(cudaHostGetDevicePointer(&d_v_page_ptrs[q], h_v_page_ptrs[q], 0));
             std::memset(h_v_page_ptrs[q], 0, (size_t)kMaxPhysPages * sizeof(void*));
         }
-        if (scale_b > 0) {
-            if (!h_ks_page_ptrs[q]) {
-                CUDA_CHECK(cudaHostAlloc(&h_ks_page_ptrs[q], (size_t)kMaxPhysPages * sizeof(half*), cudaHostAllocMapped));
-                CUDA_CHECK(cudaHostGetDevicePointer(&d_ks_page_ptrs[q], h_ks_page_ptrs[q], 0));
-                std::memset(h_ks_page_ptrs[q], 0, (size_t)kMaxPhysPages * sizeof(half*));
-            }
-            if (!h_vs_page_ptrs[q]) {
-                CUDA_CHECK(cudaHostAlloc(&h_vs_page_ptrs[q], (size_t)kMaxPhysPages * sizeof(half*), cudaHostAllocMapped));
-                CUDA_CHECK(cudaHostGetDevicePointer(&d_vs_page_ptrs[q], h_vs_page_ptrs[q], 0));
-                std::memset(h_vs_page_ptrs[q], 0, (size_t)kMaxPhysPages * sizeof(half*));
-            }
+        if (k_sb > 0 && !h_ks_page_ptrs[q]) {
+            CUDA_CHECK(cudaHostAlloc(&h_ks_page_ptrs[q], (size_t)kMaxPhysPages * sizeof(half*), cudaHostAllocMapped));
+            CUDA_CHECK(cudaHostGetDevicePointer(&d_ks_page_ptrs[q], h_ks_page_ptrs[q], 0));
+            std::memset(h_ks_page_ptrs[q], 0, (size_t)kMaxPhysPages * sizeof(half*));
+        }
+        if (v_sb > 0 && !h_vs_page_ptrs[q]) {
+            CUDA_CHECK(cudaHostAlloc(&h_vs_page_ptrs[q], (size_t)kMaxPhysPages * sizeof(half*), cudaHostAllocMapped));
+            CUDA_CHECK(cudaHostGetDevicePointer(&d_vs_page_ptrs[q], h_vs_page_ptrs[q], 0));
+            std::memset(h_vs_page_ptrs[q], 0, (size_t)kMaxPhysPages * sizeof(half*));
         }
         uint8_t* k_base = static_cast<uint8_t*>(d_k_cache[q]);
         uint8_t* v_base = static_cast<uint8_t*>(d_v_cache[q]);
-        uint8_t* ks_base = (scale_b > 0) ? reinterpret_cast<uint8_t*>(d_k_scales[q]) : nullptr;
-        uint8_t* vs_base = (scale_b > 0) ? reinterpret_cast<uint8_t*>(d_v_scales[q]) : nullptr;
+        uint8_t* ks_base = (k_sb > 0) ? reinterpret_cast<uint8_t*>(d_k_scales[q]) : nullptr;
+        uint8_t* vs_base = (v_sb > 0) ? reinterpret_cast<uint8_t*>(d_v_scales[q]) : nullptr;
         for (int p = 0; p < vram_pages; ++p) {
-            h_k_page_ptrs[q][p] = k_base + (size_t)p * data_b;
-            h_v_page_ptrs[q][p] = v_base + (size_t)p * data_b;
-            if (scale_b > 0) {
-                h_ks_page_ptrs[q][p] = reinterpret_cast<half*>(ks_base + (size_t)p * scale_b);
-                h_vs_page_ptrs[q][p] = reinterpret_cast<half*>(vs_base + (size_t)p * scale_b);
-            }
+            h_k_page_ptrs[q][p] = k_base + (size_t)p * k_db;
+            h_v_page_ptrs[q][p] = v_base + (size_t)p * v_db;
+            if (k_sb > 0) h_ks_page_ptrs[q][p] = reinterpret_cast<half*>(ks_base + (size_t)p * k_sb);
+            if (v_sb > 0) h_vs_page_ptrs[q][p] = reinterpret_cast<half*>(vs_base + (size_t)p * v_sb);
         }
     }
 
@@ -201,10 +230,11 @@ inline void Qwen4IQEngine::init_kv_page_pool() {
         if (first_phys < 0 || num_pages <= 0 || first_phys + num_pages > kMaxPhysPages) {
             return false;
         }
-        const size_t db = kv_data_bytes_per_page();
-        const size_t sb = kv_scale_bytes_per_page();
-        const size_t slab_data_bytes = (size_t)NUM_QSA_LAYERS * 2ULL * (size_t)num_pages * db;
-        const size_t slab_scale_bytes = (size_t)NUM_QSA_LAYERS * 2ULL * (size_t)num_pages * sb;
+        size_t slab_data_bytes = 0, slab_scale_bytes = 0;
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            slab_data_bytes  += (size_t)num_pages * (kv_data_bytes_per_page_for(q, true) + kv_data_bytes_per_page_for(q, false));
+            slab_scale_bytes += (size_t)num_pages * (kv_scale_bytes_per_page_for(q, true) + kv_scale_bytes_per_page_for(q, false));
+        }
 
         void* d_data = nullptr;
         void* d_scales = nullptr;
@@ -263,22 +293,24 @@ inline void Qwen4IQEngine::init_kv_page_pool() {
 
         uint8_t* d_data_u8 = static_cast<uint8_t*>(d_data);
         uint8_t* d_scales_u8 = static_cast<uint8_t*>(d_scales);
-        const size_t layer_data_stride = (size_t)num_pages * db;
-        const size_t layer_scale_stride = (size_t)num_pages * sb;
-
+        size_t data_off = 0, scale_off = 0;
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
-            uint8_t* dk_base = d_data_u8 + (size_t)(2 * q) * layer_data_stride;
-            uint8_t* dv_base = d_data_u8 + (size_t)(2 * q + 1) * layer_data_stride;
-            uint8_t* dks_base = d_scales_u8 ? (d_scales_u8 + (size_t)(2 * q) * layer_scale_stride) : nullptr;
-            uint8_t* dvs_base = d_scales_u8 ? (d_scales_u8 + (size_t)(2 * q + 1) * layer_scale_stride) : nullptr;
+            const size_t k_db = kv_data_bytes_per_page_for(q, true);
+            const size_t v_db = kv_data_bytes_per_page_for(q, false);
+            const size_t k_sb = kv_scale_bytes_per_page_for(q, true);
+            const size_t v_sb = kv_scale_bytes_per_page_for(q, false);
+            uint8_t* dk_base = d_data_u8 + data_off; data_off += (size_t)num_pages * k_db;
+            uint8_t* dv_base = d_data_u8 + data_off; data_off += (size_t)num_pages * v_db;
+            uint8_t* dks_base = (d_scales_u8 && k_sb > 0) ? (d_scales_u8 + scale_off) : nullptr;
+            scale_off += (size_t)num_pages * k_sb;
+            uint8_t* dvs_base = (d_scales_u8 && v_sb > 0) ? (d_scales_u8 + scale_off) : nullptr;
+            scale_off += (size_t)num_pages * v_sb;
             for (int32_t i = 0; i < num_pages; ++i) {
                 const int32_t p = first_phys + i;
-                h_k_page_ptrs[q][p] = dk_base + (size_t)i * db;
-                h_v_page_ptrs[q][p] = dv_base + (size_t)i * db;
-                if (sb > 0) {
-                    h_ks_page_ptrs[q][p] = reinterpret_cast<half*>(dks_base + (size_t)i * sb);
-                    h_vs_page_ptrs[q][p] = reinterpret_cast<half*>(dvs_base + (size_t)i * sb);
-                }
+                h_k_page_ptrs[q][p] = dk_base + (size_t)i * k_db;
+                h_v_page_ptrs[q][p] = dv_base + (size_t)i * v_db;
+                if (k_sb > 0) h_ks_page_ptrs[q][p] = reinterpret_cast<half*>(dks_base + (size_t)i * k_sb);
+                if (v_sb > 0) h_vs_page_ptrs[q][p] = reinterpret_cast<half*>(dvs_base + (size_t)i * v_sb);
             }
         }
         return true;
@@ -305,17 +337,16 @@ inline void Qwen4IQEngine::init_kv_page_pool() {
             } else {
                 cudaDeviceSynchronize();
             }
-            const size_t sb = kv_scale_bytes_per_page();
             for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+                const size_t k_sb = kv_scale_bytes_per_page_for(q, true);
+                const size_t v_sb = kv_scale_bytes_per_page_for(q, false);
                 for (int32_t i = 0; i < num_pages; ++i) {
                     const int32_t p = first_phys + i;
                     if (p >= 0 && p < kMaxPhysPages) {
                         h_k_page_ptrs[q][p] = nullptr;
                         h_v_page_ptrs[q][p] = nullptr;
-                        if (sb > 0) {
-                            h_ks_page_ptrs[q][p] = nullptr;
-                            h_vs_page_ptrs[q][p] = nullptr;
-                        }
+                        if (k_sb > 0) h_ks_page_ptrs[q][p] = nullptr;
+                        if (v_sb > 0) h_vs_page_ptrs[q][p] = nullptr;
                     }
                 }
             }
@@ -1057,7 +1088,8 @@ inline cudaGraphExec_t Qwen4IQEngine::ensure_batch_verify_commit_graph(int B_slo
             paged_on ? d_qsa_k_page_ptrs_all : nullptr,
             paged_on ? d_qsa_v_page_ptrs_all : nullptr,
             paged_on ? d_qsa_ks_page_ptrs_all : nullptr,
-            paged_on ? d_qsa_vs_page_ptrs_all : nullptr);
+            paged_on ? d_qsa_vs_page_ptrs_all : nullptr,
+            keep_l0_k);
     }
     CUDA_CHECK(cudaStreamEndCapture(stream, &gr));
     in_graph_capture = false;
@@ -1497,7 +1529,8 @@ inline void Qwen4IQEngine::commit_verify_state_batch(
                 paged_on ? d_qsa_k_page_ptrs_all : nullptr,
                 paged_on ? d_qsa_v_page_ptrs_all : nullptr,
                 paged_on ? d_qsa_ks_page_ptrs_all : nullptr,
-                paged_on ? d_qsa_vs_page_ptrs_all : nullptr);
+                paged_on ? d_qsa_vs_page_ptrs_all : nullptr,
+                keep_l0_k);
         }
     }
     if (use_gdn_state_bf16 && d_gdn_state_bf16_ptrs) {
@@ -1962,10 +1995,9 @@ inline size_t Qwen4IQEngine::prefix_snapshot_bytes(int pos, int df_len, bool inc
     const bool paged = !serial && d_kv_page_table != nullptr;
     b += prefix_gdn_state_shape_bytes(prefix_gdn_exact_fp32(serial, paged));
     b += 30ULL * 3ULL * GDN_QKV_DIM * sizeof(float);
-    size_t kv_b = (size_t)pos * kv_token_bytes_per_layer();
-    b += (size_t)NUM_QSA_LAYERS * 2ULL * kv_b;
-    if (kv_mode >= 1 && kv_mode <= 3) {
-        b += (size_t)NUM_QSA_LAYERS * 2ULL * (size_t)pos * 2ULL * 8ULL * sizeof(uint16_t);
+    for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+        b += (size_t)pos * (kv_token_bytes_for(q, true) + kv_token_bytes_for(q, false));
+        b += (size_t)pos * (kv_scale_elems_for(q, true) + kv_scale_elems_for(q, false)) * sizeof(uint16_t);
     }
     if (include_idx) {
         b += (size_t)NUM_QSA_LAYERS * 3ULL * 128ULL * sizeof(uint16_t);
@@ -2212,18 +2244,27 @@ inline void Qwen4IQEngine::save_prefix_cache_slot(
         );
     }
 
-    const size_t tok_bytes = kv_token_bytes_per_layer();
-    const size_t kv_b = (size_t)P * tok_bytes;
-    c.k_cache.resize((size_t)NUM_QSA_LAYERS * kv_b);
-    c.v_cache.resize((size_t)NUM_QSA_LAYERS * kv_b);
-    const size_t sc_elems = (kv_mode >= 1 && kv_mode <= 3) ? ((size_t)P * 2ULL * 8ULL) : 0ULL;
-    c.k_scales.resize((size_t)NUM_QSA_LAYERS * sc_elems);
-    c.v_scales.resize((size_t)NUM_QSA_LAYERS * sc_elems);
+    size_t total_k_bytes = 0, total_v_bytes = 0, total_ks_elems = 0, total_vs_elems = 0;
+    for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+        total_k_bytes  += (size_t)P * kv_token_bytes_for(q, true);
+        total_v_bytes  += (size_t)P * kv_token_bytes_for(q, false);
+        total_ks_elems += (size_t)P * kv_scale_elems_for(q, true);
+        total_vs_elems += (size_t)P * kv_scale_elems_for(q, false);
+    }
+    c.k_cache.resize(total_k_bytes);
+    c.v_cache.resize(total_v_bytes);
+    c.k_scales.resize(total_ks_elems);
+    c.v_scales.resize(total_vs_elems);
 
     if (use_paged) {
         const int32_t* pt_row = kv_pool.slot_page_table_row(slot);
         const int n_pages = kv_pages_needed_for(P);
+        size_t k_off = 0, v_off = 0, ks_off = 0, vs_off = 0;
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            const size_t k_tb = kv_token_bytes_for(q, true);
+            const size_t v_tb = kv_token_bytes_for(q, false);
+            const size_t ks_te = kv_scale_elems_for(q, true);
+            const size_t vs_te = kv_scale_elems_for(q, false);
             for (int pg = 0; pg < n_pages; ++pg) {
                 const int32_t phys = pt_row ? pt_row[pg] : -1;
                 if (phys < 0 || phys >= kMaxPhysPages) {
@@ -2234,22 +2275,22 @@ inline void Qwen4IQEngine::save_prefix_cache_slot(
                     return;
                 }
                 const int tok_in_pg = std::min(KV_PAGE_TOKENS, P - pg * KV_PAGE_TOKENS);
-                const size_t byte_off = (size_t)pg * KV_PAGE_TOKENS * tok_bytes;
-                const size_t copy_bytes = (size_t)tok_in_pg * tok_bytes;
-                CUDA_CHECK(cudaMemcpyAsync(c.k_cache.data() + q * kv_b + byte_off, h_k_page_ptrs[q][phys], copy_bytes, cudaMemcpyDefault, stream));
-                CUDA_CHECK(cudaMemcpyAsync(c.v_cache.data() + q * kv_b + byte_off, h_v_page_ptrs[q][phys], copy_bytes, cudaMemcpyDefault, stream));
-                if (sc_elems > 0) {
-                    const size_t sc_off = (size_t)pg * KV_PAGE_TOKENS * 16ULL;
-                    const size_t sc_cnt = (size_t)tok_in_pg * 16ULL;
-                    CUDA_CHECK(cudaMemcpyAsync(c.k_scales.data() + q * sc_elems + sc_off, h_ks_page_ptrs[q][phys], sc_cnt * 2, cudaMemcpyDefault, stream));
-                    CUDA_CHECK(cudaMemcpyAsync(c.v_scales.data() + q * sc_elems + sc_off, h_vs_page_ptrs[q][phys], sc_cnt * 2, cudaMemcpyDefault, stream));
+                CUDA_CHECK(cudaMemcpyAsync(c.k_cache.data() + k_off + (size_t)pg * KV_PAGE_TOKENS * k_tb, h_k_page_ptrs[q][phys], (size_t)tok_in_pg * k_tb, cudaMemcpyDefault, stream));
+                CUDA_CHECK(cudaMemcpyAsync(c.v_cache.data() + v_off + (size_t)pg * KV_PAGE_TOKENS * v_tb, h_v_page_ptrs[q][phys], (size_t)tok_in_pg * v_tb, cudaMemcpyDefault, stream));
+                if (ks_te > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(c.k_scales.data() + ks_off + (size_t)pg * KV_PAGE_TOKENS * ks_te, h_ks_page_ptrs[q][phys], (size_t)tok_in_pg * ks_te * 2, cudaMemcpyDefault, stream));
+                }
+                if (vs_te > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(c.v_scales.data() + vs_off + (size_t)pg * KV_PAGE_TOKENS * vs_te, h_vs_page_ptrs[q][phys], (size_t)tok_in_pg * vs_te * 2, cudaMemcpyDefault, stream));
                 }
             }
+            k_off  += (size_t)P * k_tb;
+            v_off  += (size_t)P * v_tb;
+            ks_off += (size_t)P * ks_te;
+            vs_off += (size_t)P * vs_te;
         }
         qsa_index_snapshot_clear(&c.idx);
     } else {
-        const size_t kv_base_bytes = (size_t)cur_kv_base * tok_bytes;
-        const size_t sc_base_elems = (size_t)cur_kv_base * 16ULL;
         const size_t n_grp = include_idx ? (size_t)((P + 3) / 4) : 0ULL;
         QsaIndexRef idx_refs[NUM_QSA_LAYERS];
         bool idx_refs_ok = include_idx;
@@ -2277,15 +2318,26 @@ inline void Qwen4IQEngine::save_prefix_cache_slot(
             qsa_index_snapshot_clear(&c.idx);
             c.idx_generation = 0;
         }
+        size_t k_off = 0, v_off = 0, ks_off = 0, vs_off = 0;
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
-            const uint8_t* k_src = static_cast<const uint8_t*>(d_k_cache[q]) + kv_base_bytes;
-            const uint8_t* v_src = static_cast<const uint8_t*>(d_v_cache[q]) + kv_base_bytes;
-            CUDA_CHECK(cudaMemcpyAsync(c.k_cache.data() + q * kv_b, k_src, kv_b, cudaMemcpyDefault, stream));
-            CUDA_CHECK(cudaMemcpyAsync(c.v_cache.data() + q * kv_b, v_src, kv_b, cudaMemcpyDefault, stream));
-            if (sc_elems > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(c.k_scales.data() + q * sc_elems, d_k_scales[q] + sc_base_elems, sc_elems * 2, cudaMemcpyDefault, stream));
-                CUDA_CHECK(cudaMemcpyAsync(c.v_scales.data() + q * sc_elems, d_v_scales[q] + sc_base_elems, sc_elems * 2, cudaMemcpyDefault, stream));
+            const size_t k_tb = kv_token_bytes_for(q, true);
+            const size_t v_tb = kv_token_bytes_for(q, false);
+            const size_t ks_te = kv_scale_elems_for(q, true);
+            const size_t vs_te = kv_scale_elems_for(q, false);
+            const uint8_t* k_src = static_cast<const uint8_t*>(d_k_cache[q]) + (size_t)cur_kv_base * k_tb;
+            const uint8_t* v_src = static_cast<const uint8_t*>(d_v_cache[q]) + (size_t)cur_kv_base * v_tb;
+            CUDA_CHECK(cudaMemcpyAsync(c.k_cache.data() + k_off, k_src, (size_t)P * k_tb, cudaMemcpyDefault, stream));
+            CUDA_CHECK(cudaMemcpyAsync(c.v_cache.data() + v_off, v_src, (size_t)P * v_tb, cudaMemcpyDefault, stream));
+            if (ks_te > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(c.k_scales.data() + ks_off, d_k_scales[q] + (size_t)cur_kv_base * ks_te, (size_t)P * ks_te * 2, cudaMemcpyDefault, stream));
             }
+            if (vs_te > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(c.v_scales.data() + vs_off, d_v_scales[q] + (size_t)cur_kv_base * vs_te, (size_t)P * vs_te * 2, cudaMemcpyDefault, stream));
+            }
+            k_off  += (size_t)P * k_tb;
+            v_off  += (size_t)P * v_tb;
+            ks_off += (size_t)P * ks_te;
+            vs_off += (size_t)P * vs_te;
             if (idx_refs_ok) {
                 CUDA_CHECK(cudaMemcpyAsync(c.idx.idx_tail.data() + q * 3ULL * 128ULL, idx_refs[q].tail, 3ULL * 128ULL * 2, cudaMemcpyDeviceToHost, stream));
                 if (n_grp > 0) {
@@ -2342,9 +2394,13 @@ inline bool Qwen4IQEngine::restore_prefix_cache_slot(PrefixLayout layout, int sl
     const int P = c.pos;
     const bool serial = layout == PrefixLayout::SerialContiguous;
     const bool use_paged = !serial && d_kv_page_table != nullptr;
-    const size_t tok_bytes = kv_token_bytes_per_layer();
-    const size_t kv_b = (size_t)P * tok_bytes;
-    const size_t sc_elems = (kv_mode >= 1 && kv_mode <= 3) ? ((size_t)P * 2ULL * 8ULL) : 0ULL;
+    size_t total_k_bytes = 0, total_v_bytes = 0, total_ks_elems = 0, total_vs_elems = 0;
+    for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+        total_k_bytes  += (size_t)P * kv_token_bytes_for(q, true);
+        total_v_bytes  += (size_t)P * kv_token_bytes_for(q, false);
+        total_ks_elems += (size_t)P * kv_scale_elems_for(q, true);
+        total_vs_elems += (size_t)P * kv_scale_elems_for(q, false);
+    }
     if (P < 64 || P > max_seq || P != (int)c.tokens.size()) return false;
     if (serial && (slot != 0 || !serial_prefix_ready())) return false;
     constexpr size_t gdn_rows_l = 32ULL * 128ULL;
@@ -2392,8 +2448,8 @@ inline bool Qwen4IQEngine::restore_prefix_cache_slot(PrefixLayout layout, int sl
                c.gdn_state_sc.size() != 30ULL * gdn_rows_l) {
         return false;
     }
-    if (c.k_cache.size() != NUM_QSA_LAYERS * kv_b || c.v_cache.size() != NUM_QSA_LAYERS * kv_b ||
-        c.k_scales.size() != NUM_QSA_LAYERS * sc_elems || c.v_scales.size() != NUM_QSA_LAYERS * sc_elems) return false;
+    if (c.k_cache.size() != total_k_bytes || c.v_cache.size() != total_v_bytes ||
+        c.k_scales.size() != total_ks_elems || c.v_scales.size() != total_vs_elems) return false;
     if (serial) {
         if (c.ple_conv.size() != 9ULL * HC_DIM) return false;
         if (c.has_next_tok && (c.last_mixed.size() != HIDDEN_SIZE || c.last_q8_2048.size() != HIDDEN_SIZE / 32)) return false;
@@ -2448,7 +2504,12 @@ inline bool Qwen4IQEngine::restore_prefix_cache_slot(PrefixLayout layout, int sl
     if (use_paged) {
         const int32_t* pt_row = kv_pool.slot_page_table_row(slot);
         const int n_pages = kv_pages_needed_for(P);
+        size_t k_off = 0, v_off = 0, ks_off = 0, vs_off = 0;
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            const size_t k_tb = kv_token_bytes_for(q, true);
+            const size_t v_tb = kv_token_bytes_for(q, false);
+            const size_t ks_te = kv_scale_elems_for(q, true);
+            const size_t vs_te = kv_scale_elems_for(q, false);
             for (int pg = 0; pg < n_pages; ++pg) {
                 const int32_t phys = pt_row ? pt_row[pg] : -1;
                 if (phys < 0 || phys >= kMaxPhysPages) {
@@ -2457,31 +2518,42 @@ inline bool Qwen4IQEngine::restore_prefix_cache_slot(PrefixLayout layout, int sl
                     return false;
                 }
                 const int tok_in_pg = std::min(KV_PAGE_TOKENS, P - pg * KV_PAGE_TOKENS);
-                const size_t byte_off = (size_t)pg * KV_PAGE_TOKENS * tok_bytes;
-                const size_t copy_bytes = (size_t)tok_in_pg * tok_bytes;
-                CUDA_CHECK(cudaMemcpyAsync(h_k_page_ptrs[q][phys], c.k_cache.data() + q * kv_b + byte_off, copy_bytes, cudaMemcpyDefault, stream));
-                CUDA_CHECK(cudaMemcpyAsync(h_v_page_ptrs[q][phys], c.v_cache.data() + q * kv_b + byte_off, copy_bytes, cudaMemcpyDefault, stream));
-                if (sc_elems > 0) {
-                    const size_t sc_off = (size_t)pg * KV_PAGE_TOKENS * 16ULL;
-                    const size_t sc_cnt = (size_t)tok_in_pg * 16ULL;
-                    CUDA_CHECK(cudaMemcpyAsync(h_ks_page_ptrs[q][phys], c.k_scales.data() + q * sc_elems + sc_off, sc_cnt * 2, cudaMemcpyDefault, stream));
-                    CUDA_CHECK(cudaMemcpyAsync(h_vs_page_ptrs[q][phys], c.v_scales.data() + q * sc_elems + sc_off, sc_cnt * 2, cudaMemcpyDefault, stream));
+                CUDA_CHECK(cudaMemcpyAsync(h_k_page_ptrs[q][phys], c.k_cache.data() + k_off + (size_t)pg * KV_PAGE_TOKENS * k_tb, (size_t)tok_in_pg * k_tb, cudaMemcpyDefault, stream));
+                CUDA_CHECK(cudaMemcpyAsync(h_v_page_ptrs[q][phys], c.v_cache.data() + v_off + (size_t)pg * KV_PAGE_TOKENS * v_tb, (size_t)tok_in_pg * v_tb, cudaMemcpyDefault, stream));
+                if (ks_te > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(h_ks_page_ptrs[q][phys], c.k_scales.data() + ks_off + (size_t)pg * KV_PAGE_TOKENS * ks_te, (size_t)tok_in_pg * ks_te * 2, cudaMemcpyDefault, stream));
+                }
+                if (vs_te > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(h_vs_page_ptrs[q][phys], c.v_scales.data() + vs_off + (size_t)pg * KV_PAGE_TOKENS * vs_te, (size_t)tok_in_pg * vs_te * 2, cudaMemcpyDefault, stream));
                 }
             }
+            k_off  += (size_t)P * k_tb;
+            v_off  += (size_t)P * v_tb;
+            ks_off += (size_t)P * ks_te;
+            vs_off += (size_t)P * vs_te;
         }
     } else {
-        const size_t kv_base_bytes = (size_t)cur_kv_base * tok_bytes;
-        const size_t sc_base_elems = (size_t)cur_kv_base * 16ULL;
         const size_t n_grp = (size_t)((P + 3) / 4);
+        size_t k_off = 0, v_off = 0, ks_off = 0, vs_off = 0;
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
-            uint8_t* k_dst = static_cast<uint8_t*>(d_k_cache[q]) + kv_base_bytes;
-            uint8_t* v_dst = static_cast<uint8_t*>(d_v_cache[q]) + kv_base_bytes;
-            CUDA_CHECK(cudaMemcpyAsync(k_dst, c.k_cache.data() + q * kv_b, kv_b, cudaMemcpyDefault, stream));
-            CUDA_CHECK(cudaMemcpyAsync(v_dst, c.v_cache.data() + q * kv_b, kv_b, cudaMemcpyDefault, stream));
-            if (sc_elems > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(d_k_scales[q] + sc_base_elems, c.k_scales.data() + q * sc_elems, sc_elems * 2, cudaMemcpyDefault, stream));
-                CUDA_CHECK(cudaMemcpyAsync(d_v_scales[q] + sc_base_elems, c.v_scales.data() + q * sc_elems, sc_elems * 2, cudaMemcpyDefault, stream));
+            const size_t k_tb = kv_token_bytes_for(q, true);
+            const size_t v_tb = kv_token_bytes_for(q, false);
+            const size_t ks_te = kv_scale_elems_for(q, true);
+            const size_t vs_te = kv_scale_elems_for(q, false);
+            uint8_t* k_dst = static_cast<uint8_t*>(d_k_cache[q]) + (size_t)cur_kv_base * k_tb;
+            uint8_t* v_dst = static_cast<uint8_t*>(d_v_cache[q]) + (size_t)cur_kv_base * v_tb;
+            CUDA_CHECK(cudaMemcpyAsync(k_dst, c.k_cache.data() + k_off, (size_t)P * k_tb, cudaMemcpyDefault, stream));
+            CUDA_CHECK(cudaMemcpyAsync(v_dst, c.v_cache.data() + v_off, (size_t)P * v_tb, cudaMemcpyDefault, stream));
+            if (ks_te > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(d_k_scales[q] + (size_t)cur_kv_base * ks_te, c.k_scales.data() + ks_off, (size_t)P * ks_te * 2, cudaMemcpyDefault, stream));
             }
+            if (vs_te > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(d_v_scales[q] + (size_t)cur_kv_base * vs_te, c.v_scales.data() + vs_off, (size_t)P * vs_te * 2, cudaMemcpyDefault, stream));
+            }
+            k_off  += (size_t)P * k_tb;
+            v_off  += (size_t)P * v_tb;
+            ks_off += (size_t)P * ks_te;
+            vs_off += (size_t)P * vs_te;
             if (restore_idx) {
                 CUDA_CHECK(cudaMemcpyAsync(idx_refs[q].tail, c.idx.idx_tail.data() + q * 3ULL * 128ULL, 3ULL * 128ULL * 2, cudaMemcpyHostToDevice, stream));
                 if (n_grp > 0) {

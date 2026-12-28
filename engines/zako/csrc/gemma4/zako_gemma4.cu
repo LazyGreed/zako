@@ -35,6 +35,7 @@ static void print_usage(const char* prog) {
         "  --vision <path>      Optional .g4vis multimodal vision encoder checkpoint\n"
         "  --tokenizer <path>   Optional tokenizer.json path for GPU JSON grammar\n"
         "  --kv <fp8|bf16|turbo4|turbo3> KV cache precision (default: fp8)\n"
+        "  --keep-l0-k          Keep layer 0 KV in BF16 when quantized (KeepL0, no-op in bf16)\n"
         "  --max-seq <int>      Maximum sequence length (default: 8192)\n"
         "  --mode <str>         Decode mode: nospec|spec|auto (default: auto)\n"
         "  --gamma <int>        Speculative draft length (default: 4)\n"
@@ -72,6 +73,7 @@ int main(int argc, char** argv) {
     gemma4::Gemma4Engine::SamplingParams default_sp{};
     bool        serve_stdin  = false;
     bool        serve_batch  = false;
+    bool        keep_l0_k    = false;
     std::string ipc_uds_path;
 
     for (int i = 1; i < argc; ++i) {
@@ -131,6 +133,8 @@ int main(int argc, char** argv) {
             prompt_csv = argv[++i];
         } else if (a == "--max-new" && i + 1 < argc) {
             max_new = std::atoi(argv[++i]);
+        } else if (a == "--keep-l0-k") {
+            keep_l0_k = true;
         } else if (a == "--help" || a == "-h") {
             gemma4::print_usage(argv[0]);
             return 0;
@@ -168,6 +172,7 @@ int main(int argc, char** argv) {
     max_parked_slots = std::max(0, std::min(max_parked_slots, zako_kv::ParkedSlotScheduler::kMaxParkedSlots));
 
     gemma4::Gemma4Engine engine;
+    engine.keep_l0_k = keep_l0_k && (kv_fmt != gemma4::KvFormat::BF16);
     if (!tokenizer_arg.empty()) {
         engine.tokenizer_path = tokenizer_arg;
     }

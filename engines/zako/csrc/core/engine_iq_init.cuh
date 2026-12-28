@@ -707,14 +707,14 @@ inline void Qwen4IQEngine::init(
             kv_mode = 2; // INT4 KV on <=6 GiB Ampere GPU (~0.68 GiB @ 131K)
         }
     }
+    if (kv_mode == 0) keep_l0_k = false;
     {
-        size_t kv_row_b = (kv_mode == 0) ? (2ULL * 256ULL * sizeof(__nv_bfloat16))
-                        : (kv_mode == 1) ? (2ULL * 256ULL * sizeof(int8_t))
-                        : (kv_mode == 4) ? (2ULL * 132ULL)
-                        : (kv_mode == 5) ? (2ULL * 100ULL)
-                                         : (2ULL * 128ULL * sizeof(uint8_t));
-        size_t sc_row_b = (kv_mode == 0 || kv_mode == 4 || kv_mode == 5) ? 0ULL : (2ULL * 8ULL * sizeof(half));
-        size_t total_kv_b = (size_t)NUM_QSA_LAYERS * 2ULL * (size_t)max_seq * (kv_row_b + sc_row_b);
+        size_t per_tok_all_b = 0;
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            per_tok_all_b += kv_token_bytes_for(q, true) + kv_token_bytes_for(q, false)
+                           + (kv_scale_elems_for(q, true) + kv_scale_elems_for(q, false)) * sizeof(half);
+        }
+        size_t total_kv_b = (size_t)max_seq * per_tok_all_b;
         kv_in_uva = (!hw_profile.unified_memory) && (eff_total_b < (10ULL << 30)) && (total_kv_b >= (512ULL << 20));
         if (!hw_profile.unified_memory) {
             if (const char* e = std::getenv("ZAKO_KV_UVA")) kv_in_uva = (atoi(e) != 0);
@@ -1525,37 +1525,21 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
         kv_vram_pages_allocated = std::min(kv_num_pages, warm_pages);
         kv_alloc_tokens = (size_t)kv_vram_pages_allocated * (size_t)KV_PAGE_TOKENS;
     }
-    for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
-        if (kv_mode == 0) {
-            size_t kb = kv_alloc_tokens * 2 * 256 * sizeof(__nv_bfloat16);
-            alloc_kv_buf(&d_k_cache[q], kb);
-            alloc_kv_buf(&d_v_cache[q], kb);
-        } else if (kv_mode == 1) {
-            size_t kb = kv_alloc_tokens * 2 * 256 * sizeof(int8_t);
-            size_t sb = kv_alloc_tokens * 2 * 8 * sizeof(half);
-            alloc_kv_buf(&d_k_cache[q], kb);
-            alloc_kv_buf(&d_v_cache[q], kb);
-            void *ks = nullptr, *vs = nullptr;
-            alloc_kv_buf(&ks, sb); alloc_kv_buf(&vs, sb);
-            d_k_scales[q] = reinterpret_cast<half*>(ks);
-            d_v_scales[q] = reinterpret_cast<half*>(vs);
-        } else if (kv_mode == 4 || kv_mode == 5) {
-            const size_t hd_b = (kv_mode == 4) ? 132ULL : 100ULL;
-            size_t kb = kv_alloc_tokens * 2 * hd_b;
-            alloc_kv_buf(&d_k_cache[q], kb);
-            alloc_kv_buf(&d_v_cache[q], kb);
-            d_k_scales[q] = nullptr;
-            d_v_scales[q] = nullptr;
+    auto alloc_one_kv = [&](void** cache_ptr, half** scale_ptr, int q, bool is_k) {
+        size_t db = kv_alloc_tokens * kv_token_bytes_for(q, is_k);
+        alloc_kv_buf(cache_ptr, db);
+        size_t sc_e = kv_scale_elems_for(q, is_k);
+        if (sc_e == 0) {
+            *scale_ptr = nullptr;
         } else {
-            size_t kb = kv_alloc_tokens * 2 * 128 * sizeof(uint8_t);
-            size_t sb = kv_alloc_tokens * 2 * 8 * sizeof(half);
-            alloc_kv_buf(&d_k_cache[q], kb);
-            alloc_kv_buf(&d_v_cache[q], kb);
-            void *ks = nullptr, *vs = nullptr;
-            alloc_kv_buf(&ks, sb); alloc_kv_buf(&vs, sb);
-            d_k_scales[q] = reinterpret_cast<half*>(ks);
-            d_v_scales[q] = reinterpret_cast<half*>(vs);
+            void* s = nullptr;
+            alloc_kv_buf(&s, kv_alloc_tokens * sc_e * sizeof(half));
+            *scale_ptr = reinterpret_cast<half*>(s);
         }
+    };
+    for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+        alloc_one_kv(&d_k_cache[q], &d_k_scales[q], q, true);
+        alloc_one_kv(&d_v_cache[q], &d_v_scales[q], q, false);
         QsaSlotView idx_slot;
         if (!idx_slot_view(q, 0, &idx_slot)) {
             fprintf(stderr, "[QSA] rejected indexer slot 0 of layer %d\n", q);

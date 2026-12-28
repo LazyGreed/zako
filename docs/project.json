@@ -15,7 +15,7 @@
   ],
   "features": [
     "**Native C++/CUDA backends** (`zako-core`, `zako-lamq14`, `zako-gemma4`, `zako-glimmer`) with zero PyTorch or Python runtime overhead on the hot path, stream-explicit reset hygiene, and `zako-glimmer` dynamic grow-on-demand KV (`--kv-budget-gib`), Tensor Core FlashAttention + Split-KV FlashDecoding (16:1 GQA BF16 SWA & NVFP4 Global), DFlash2 Tensor Core FlashAttention (GQA-4 BF16 MMA + Split-KV) & ring-window prefill skipping, and premature-EOS guards.",
-    "**Paged INT8/FP8/INT4 KV cache + GD-Size radix prefix cache** \u2014 up to `19.26\u00d7` Turn-2 prefill speedup and `128K` context @ `B=32` (`32/32 PASS`) on unified-memory Blackwell.",
+    "**Paged INT8/FP8/INT4/Turbo KV cache + KeepL0 (`--keep-l0-k`) + GD-Size radix prefix cache** \u2014 up to `19.26\u00d7` Turn-2 prefill speedup and `128K` context @ `B=32` (`32/32 PASS`) on unified-memory Blackwell.",
     "**Hybrid VRAM/RAM expert streaming (`zako-lamq14`)** \u2014 runs 35B MoE (`qwen4-35b-a3b`) inside `<= 10 GiB` VRAM on consumer GPUs (RTX 5070 Ti / RTX 3050 6 GB) with `0` cross-slot stutters.",
     "**DFlash2 + adaptive speculative decoding** with sync-free pinned host staging and CUDA Graph batch decode caches (`B <= 16`\u2013`32`).",
     "**Rust serving plane (`zako-fe` + `zako-worker` + `zako-mem`)** \u2014 OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, `/v1/rerank`, SSE streaming, tool calls, `response_format` grammar constraints, `X-Zako-Session-Id` warm-prefix routing, opt-in `X-Zako-Memory-Id` bounded gateway memory, RBAC, and built-in `/chat`, `/account`, `/admin`, `/docs` web apps."

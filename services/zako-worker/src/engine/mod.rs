@@ -1305,6 +1305,9 @@ pub fn build_engine_args_in(
 
     args.push("--kv".to_string());
     args.push(entry.kv.as_str().to_string());
+    if entry.keep_l0_k && !is_lamq14 && !matches!(entry.kv, crate::domain::config::KvMode::Bf16 | crate::domain::config::KvMode::Fp16) {
+        args.push("--keep-l0-k".to_string());
+    }
 
     if !native {
         if let Some(mode) = &entry.mode {

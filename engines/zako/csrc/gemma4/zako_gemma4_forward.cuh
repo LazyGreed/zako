@@ -283,7 +283,7 @@ inline bool Gemma4Engine::gemm_nvfp4_bf16in_dispatch(const __nv_bfloat16* X_bf16
 inline void Gemma4Engine::flash_attention_prefill_cublas(
     const DeviceLayer& dl, const LayerKVCache& kv,
     int B, int n_q_heads, int pos_offset,
-    const int32_t* bidir_max_pos)
+    const int32_t* bidir_max_pos, KvFormat l_fmt)
 {
     const int HD  = dl.head_dim;
     const int gqa = n_q_heads / dl.n_kv_heads;
@@ -309,10 +309,10 @@ inline void Gemma4Engine::flash_attention_prefill_cublas(
         for (int k0 = k_start; k0 <= k_end; k0 += kFaKBlk) {
             int kb = std::min(kFaKBlk, k_end - k0 + 1);
 
-            if (is_turbo_kv(kv_format)) {
+            if (is_turbo_kv(l_fmt)) {
                 const int g_grid = (dl.n_kv_heads * kb + 7) / 8;
                 if (HD == 256) {
-                    if (kv_format == KvFormat::TURBO4) {
+                    if (l_fmt == KvFormat::TURBO4) {
                         fa_gather_kv_bf16_turbo_kernel<256, 4><<<g_grid, 256, 0, stream>>>(
                             kv.k_cache, kv.v_cache, d_fa_k_bf16, d_fa_v_bf16,
                             k0, kb, dl.n_kv_heads, kv.cache_cap, kv.is_sliding,
@@ -324,7 +324,7 @@ inline void Gemma4Engine::flash_attention_prefill_cublas(
                             kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                     }
                 } else {
-                    if (kv_format == KvFormat::TURBO4) {
+                    if (l_fmt == KvFormat::TURBO4) {
                         fa_gather_kv_bf16_turbo_kernel<512, 4><<<g_grid, 256, 0, stream>>>(
                             kv.k_cache, kv.v_cache, d_fa_k_bf16, d_fa_v_bf16,
                             k0, kb, dl.n_kv_heads, kv.cache_cap, kv.is_sliding,
@@ -336,7 +336,7 @@ inline void Gemma4Engine::flash_attention_prefill_cublas(
                             kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                     }
                 }
-            } else if (use_fp8_kv) {
+            } else if (l_fmt == KvFormat::FP8) {
                 fa_gather_kv_bf16_kernel<true><<<dl.n_kv_heads * kb, 256, 0, stream>>>(
                     kv.k_cache, kv.v_cache, d_fa_k_bf16, d_fa_v_bf16,
                     k0, kb, dl.n_kv_heads, HD, kv.cache_cap, kv.is_sliding,
@@ -447,6 +447,8 @@ inline void Gemma4Engine::forward_device(
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         const DeviceLayer& dl = layers[l];
         const LayerKVCache& kv = kv_caches[l];
+        const KvFormat l_fmt = layer_kv_format(l);
+        const bool l_fp8 = (l_fmt == KvFormat::FP8);
         const int n_q_heads = dl.q_proj.N / dl.head_dim;
 
         // 1) Input RMSNorm
@@ -477,10 +479,10 @@ inline void Gemma4Engine::forward_device(
 
         // 4) Write K, V to cache (TurboQuant 3/4-bit, calibrated FP8 E4M3, or BF16)
         {
-            if (is_turbo_kv(kv_format)) {
+            if (is_turbo_kv(l_fmt)) {
                 const int w_grid = (B * dl.n_kv_heads + 7) / 8;
                 if (dl.head_dim == 256) {
-                    if (kv_format == KvFormat::TURBO4) {
+                    if (l_fmt == KvFormat::TURBO4) {
                         write_kv_cache_turbo_kernel<256, 4><<<w_grid, 256, 0, stream>>>(
                             d_k, d_v, kv.k_cache, kv.v_cache,
                             B, dl.n_kv_heads, pos_offset, kv.cache_cap, kv.is_sliding, pos_ptr,
@@ -492,7 +494,7 @@ inline void Gemma4Engine::forward_device(
                             kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                     }
                 } else {
-                    if (kv_format == KvFormat::TURBO4) {
+                    if (l_fmt == KvFormat::TURBO4) {
                         write_kv_cache_turbo_kernel<512, 4><<<w_grid, 256, 0, stream>>>(
                             d_k, d_v, kv.k_cache, kv.v_cache,
                             B, dl.n_kv_heads, pos_offset, kv.cache_cap, kv.is_sliding, pos_ptr,
@@ -507,7 +509,7 @@ inline void Gemma4Engine::forward_device(
             } else {
                 int64_t total_kv = static_cast<int64_t>(B) * dl.n_kv_heads * dl.head_dim;
                 int blocks = static_cast<int>((total_kv + 255) / 256);
-                if (use_fp8_kv) {
+                if (l_fp8) {
                     float inv_ks = (dl.k_scale > 0.0f) ? (1.0f / dl.k_scale) : 1.0f;
                     float inv_vs = (dl.v_scale > 0.0f) ? (1.0f / dl.v_scale) : 1.0f;
                     write_kv_cache_fp8_kernel<<<blocks, 256, 0, stream>>>(
@@ -532,7 +534,7 @@ inline void Gemma4Engine::forward_device(
 
         // 5) Attention (sliding W=1024 or global K==V, attn_scale = 1.0f for Gemma 4)
         if (do_prof) CUDA_CHECK(cudaEventRecord(aux.profiler.ev_attn_start[static_cast<size_t>(l)], stream));
-        if (is_turbo_kv(kv_format) && (dl.head_dim == 256 || dl.head_dim == 512)) {
+        if (is_turbo_kv(l_fmt) && (dl.head_dim == 256 || dl.head_dim == 512)) {
             const int total_bh = B * n_q_heads;
             const int rot_grid = (total_bh + 7) / 8;
             // Rotate Q once: Q' = R Q = H D Q
@@ -544,13 +546,13 @@ inline void Gemma4Engine::forward_device(
 
             if ((B >= 16 || use_bidir_vision) && pos_ptr == nullptr) {
                 // Prefill in rotated domain using cuBLAS BF16 Tensor Cores (O' = attn(Q', K', V'))
-                flash_attention_prefill_cublas(dl, kv, B, n_q_heads, pos_offset, active_bidir);
+                flash_attention_prefill_cublas(dl, kv, B, n_q_heads, pos_offset, active_bidir, l_fmt);
             } else {
                 // Decode (B=1) and Verify (B=2..15) via SplitK in rotated domain
                 constexpr int kSplitK = 16;
                 dim3 g_p1(total_bh, kSplitK);
                 if (dl.head_dim == 256) {
-                    if (kv_format == KvFormat::TURBO4) {
+                    if (l_fmt == KvFormat::TURBO4) {
                         gemma4_attn_splitk_phase1_turbo_kernel<256, 4, kSplitK><<<g_p1, 256, 0, stream>>>(
                             d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
                             B, n_q_heads, dl.n_kv_heads,
@@ -568,7 +570,7 @@ inline void Gemma4Engine::forward_device(
                     gemma4_attn_splitk_phase2_kernel<256, kSplitK><<<total_bh, 256, 0, stream>>>(
                         d_attn_split_m, d_attn_split_l, d_attn_split_out, d_attn_out, total_bh);
                 } else {
-                    if (kv_format == KvFormat::TURBO4) {
+                    if (l_fmt == KvFormat::TURBO4) {
                         gemma4_attn_splitk_phase1_turbo_kernel<512, 4, kSplitK><<<g_p1, 256, 0, stream>>>(
                             d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
                             B, n_q_heads, dl.n_kv_heads,
@@ -602,16 +604,16 @@ inline void Gemma4Engine::forward_device(
                 flash_decode_scratch,
                 B, n_q_heads, dl.n_kv_heads, dl.head_dim,
                 pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
-                use_fp8_kv,
+                l_fp8,
                 1.0f, dl.k_scale, dl.v_scale,
                 pos_ptr, stream, 0, -1,
                 kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs));
         } else if ((B >= 16 || use_bidir_vision) && pos_ptr == nullptr && (dl.head_dim == 256 || dl.head_dim == 512)) {
-            flash_attention_prefill_cublas(dl, kv, B, n_q_heads, pos_offset, active_bidir);
+            flash_attention_prefill_cublas(dl, kv, B, n_q_heads, pos_offset, active_bidir, l_fmt);
         } else if (B >= 16 && (dl.head_dim == 256 || dl.head_dim == 512)) {
             if (dl.head_dim == 256) {
                 int g_tiles = ((B + 7) / 8) * n_q_heads;
-                if (use_fp8_kv) {
+                if (l_fp8) {
                     gemma4_attention_prefill_tiled_kernel<256, true, 8><<<g_tiles, 256, 0, stream>>>(
                         d_q, kv.k_cache, kv.v_cache, d_attn_out,
                         B, n_q_heads, dl.n_kv_heads,
@@ -628,7 +630,7 @@ inline void Gemma4Engine::forward_device(
                 }
             } else {
                 int g_tiles = ((B + 3) / 4) * n_q_heads;
-                if (use_fp8_kv) {
+                if (l_fp8) {
                     gemma4_attention_prefill_tiled_kernel<512, true, 4><<<g_tiles, 256, 0, stream>>>(
                         d_q, kv.k_cache, kv.v_cache, d_attn_out,
                         B, n_q_heads, dl.n_kv_heads,
@@ -649,7 +651,7 @@ inline void Gemma4Engine::forward_device(
             int total_bh = B * n_q_heads;
             dim3 g_p1(total_bh, kSplitK);
             if (dl.head_dim == 256) {
-                if (use_fp8_kv) {
+                if (l_fp8) {
                     gemma4_attn_splitk_phase1_kernel<256, true, kSplitK><<<g_p1, 256, 0, stream>>>(
                         d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
                         B, n_q_heads, dl.n_kv_heads,
@@ -667,7 +669,7 @@ inline void Gemma4Engine::forward_device(
                 gemma4_attn_splitk_phase2_kernel<256, kSplitK><<<total_bh, 256, 0, stream>>>(
                     d_attn_split_m, d_attn_split_l, d_attn_split_out, d_attn_out, total_bh);
             } else {
-                if (use_fp8_kv) {
+                if (l_fp8) {
                     gemma4_attn_splitk_phase1_kernel<512, true, kSplitK><<<g_p1, 256, 0, stream>>>(
                         d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
                         B, n_q_heads, dl.n_kv_heads,
@@ -687,7 +689,7 @@ inline void Gemma4Engine::forward_device(
             }
         } else {
             size_t smem_bytes = (2 * dl.head_dim + 32) * sizeof(float);
-            if (use_fp8_kv) {
+            if (l_fp8) {
                 gemma4_attention_kernel<true><<<B * n_q_heads, 256, smem_bytes, stream>>>(
                     d_q, kv.k_cache, kv.v_cache, d_attn_out,
                     B, n_q_heads, dl.n_kv_heads, dl.head_dim,
@@ -1410,6 +1412,8 @@ inline void launch_decode_batch_slots_kernels(
         // Layer metadata (cache_cap, is_sliding, d_k_page_ptrs, d_v_page_ptrs) is slot-invariant.
         const LayerKVCache& kv0 = eng.slot_kv_caches[0][static_cast<size_t>(l)];
         const int n_q_heads = dl.q_proj.N / dl.head_dim;
+        const KvFormat l_fmt = eng.layer_kv_format(l);
+        const bool l_fp8 = (l_fmt == KvFormat::FP8);
         const size_t l_off  = static_cast<size_t>(l) * static_cast<size_t>(B);
         void* const* d_k_slots          = ind.d_batch_k_sliding + l_off;
         void* const* d_v_slots          = ind.d_batch_v_sliding + l_off;
@@ -1419,7 +1423,7 @@ inline void launch_decode_batch_slots_kernels(
         launch_rmsnorm(eng.d_h, dl.input_layernorm, eng.d_h_norm, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
 
         // 2) Q, K, V projections (1x weight read across all B slots via gemm_f8_batch_kernel<8>)
-        const bool fuse_fp8_kv = (!is_turbo_kv(eng.kv_format) && eng.use_fp8_kv && dl.head_dim <= 512);
+        const bool fuse_fp8_kv = (!is_turbo_kv(l_fmt) && l_fp8 && dl.head_dim <= 512);
         eng.gemm_f8_dispatch(eng.d_h_norm, dl.q_proj, eng.d_q, B, false);
         eng.gemm_f8_dispatch(eng.d_h_norm, dl.k_proj, eng.d_k, B, true);
         if (dl.v_proj.weight != nullptr) {
@@ -1453,10 +1457,10 @@ inline void launch_decode_batch_slots_kernels(
             head_rmsnorm_rope_batched_kernel<<<B * dl.n_kv_heads, 256, 0, eng.stream>>>(
                 eng.d_v, nullptr, ind.d_batch_pos, B, dl.n_kv_heads, dl.head_dim, 0,
                 dl.rope_theta, eng.cfg.rms_norm_eps);
-            if (is_turbo_kv(eng.kv_format)) {
+            if (is_turbo_kv(l_fmt)) {
                 const int w_grid = (B * dl.n_kv_heads + 7) / 8;
                 if (dl.head_dim == 256) {
-                    if (eng.kv_format == KvFormat::TURBO4) {
+                    if (l_fmt == KvFormat::TURBO4) {
                         write_kv_cache_turbo_batched_kernel<256, 4><<<w_grid, 256, 0, eng.stream>>>(
                             eng.d_k, eng.d_v, d_k_slots, d_v_slots, ind.d_batch_pos,
                             B, dl.n_kv_heads, kv0.cache_cap, kv0.is_sliding,
@@ -1468,7 +1472,7 @@ inline void launch_decode_batch_slots_kernels(
                             d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
                     }
                 } else {
-                    if (eng.kv_format == KvFormat::TURBO4) {
+                    if (l_fmt == KvFormat::TURBO4) {
                         write_kv_cache_turbo_batched_kernel<512, 4><<<w_grid, 256, 0, eng.stream>>>(
                             eng.d_k, eng.d_v, d_k_slots, d_v_slots, ind.d_batch_pos,
                             B, dl.n_kv_heads, kv0.cache_cap, kv0.is_sliding,
@@ -1483,7 +1487,7 @@ inline void launch_decode_batch_slots_kernels(
             } else {
                 int64_t total_kv = static_cast<int64_t>(B) * dl.n_kv_heads * dl.head_dim;
                 int blocks = static_cast<int>((total_kv + 255) / 256);
-                if (eng.use_fp8_kv) {
+                if (l_fp8) {
                     float inv_ks = (dl.k_scale > 0.0f) ? (1.0f / dl.k_scale) : 1.0f;
                     float inv_vs = (dl.v_scale > 0.0f) ? (1.0f / dl.v_scale) : 1.0f;
                     write_kv_cache_fp8_batched_kernel<<<blocks, 256, 0, eng.stream>>>(
@@ -1504,11 +1508,11 @@ inline void launch_decode_batch_slots_kernels(
             constexpr int kSplitK = 16;
             const int total_bh = B * n_q_heads;
             dim3 g_p1(total_bh, kSplitK);
-            if (is_turbo_kv(eng.kv_format)) {
+            if (is_turbo_kv(l_fmt)) {
                 const int rot_grid = (total_bh + 7) / 8;
                 if (dl.head_dim == 256) {
                     turbo_fwht_heads_kernel<256, false><<<rot_grid, 256, 0, eng.stream>>>(eng.d_q, total_bh);
-                    if (eng.kv_format == KvFormat::TURBO4) {
+                    if (l_fmt == KvFormat::TURBO4) {
                         gemma4_attn_splitk_phase1_batched_turbo_kernel<256, 4, kSplitK><<<g_p1, 256, 0, eng.stream>>>(
                             eng.d_q, d_k_slots, d_v_slots, ind.d_batch_pos,
                             split_m, split_l, split_out,
@@ -1528,7 +1532,7 @@ inline void launch_decode_batch_slots_kernels(
                     turbo_fwht_heads_kernel<256, true><<<rot_grid, 256, 0, eng.stream>>>(eng.d_attn_out, total_bh);
                 } else {
                     turbo_fwht_heads_kernel<512, false><<<rot_grid, 256, 0, eng.stream>>>(eng.d_q, total_bh);
-                    if (eng.kv_format == KvFormat::TURBO4) {
+                    if (l_fmt == KvFormat::TURBO4) {
                         gemma4_attn_splitk_phase1_batched_turbo_kernel<512, 4, kSplitK><<<g_p1, 256, 0, eng.stream>>>(
                             eng.d_q, d_k_slots, d_v_slots, ind.d_batch_pos,
                             split_m, split_l, split_out,
@@ -1548,7 +1552,7 @@ inline void launch_decode_batch_slots_kernels(
                     turbo_fwht_heads_kernel<512, true><<<rot_grid, 256, 0, eng.stream>>>(eng.d_attn_out, total_bh);
                 }
             } else if (dl.head_dim == 256) {
-                if (eng.use_fp8_kv) {
+                if (l_fp8) {
                     gemma4_attn_splitk_phase1_batched_kernel<256, true, kSplitK><<<g_p1, 256, 0, eng.stream>>>(
                         eng.d_q, d_k_slots, d_v_slots, ind.d_batch_pos,
                         split_m, split_l, split_out,
@@ -1568,7 +1572,7 @@ inline void launch_decode_batch_slots_kernels(
                 gemma4_attn_splitk_phase2_batched_kernel<256, kSplitK><<<total_bh, 256, 0, eng.stream>>>(
                     split_m, split_l, split_out, eng.d_attn_out, total_bh);
             } else {
-                if (eng.use_fp8_kv) {
+                if (l_fp8) {
                     gemma4_attn_splitk_phase1_batched_kernel<512, true, kSplitK><<<g_p1, 256, 0, eng.stream>>>(
                         eng.d_q, d_k_slots, d_v_slots, ind.d_batch_pos,
                         split_m, split_l, split_out,
@@ -1808,7 +1812,7 @@ inline void warmup_batch_decode_graphs(Gemma4Engine& eng, int max_batch_slots) {
         float* graph_logits = ind.logits_ptr(eng, B);
         detail::BatchDecodeGraphKey key{};
         key.B             = B;
-        key.kv_mode       = (static_cast<int>(eng.kv_format) << 1) | (eng.use_fp8_kv ? 1 : 0);
+        key.kv_mode       = (static_cast<int>(eng.kv_format) << 1) | (eng.use_fp8_kv ? 1 : 0) | (eng.keep_l0_k ? 0x10 : 0);
         key.use_q4_lmhead = eng.use_q4_lmhead ? 1 : 0;
         key.num_layers    = L;
         key.num_experts   = eng.cfg.num_experts;
@@ -1877,7 +1881,7 @@ inline void forward_decode_batch_slots(
     if (use_graph) {
         detail::BatchDecodeGraphKey key{};
         key.B             = B;
-        key.kv_mode       = (static_cast<int>(eng.kv_format) << 1) | (eng.use_fp8_kv ? 1 : 0);
+        key.kv_mode       = (static_cast<int>(eng.kv_format) << 1) | (eng.use_fp8_kv ? 1 : 0) | (eng.keep_l0_k ? 0x10 : 0);
         key.use_q4_lmhead = eng.use_q4_lmhead ? 1 : 0;
         key.num_layers    = L;
         key.num_experts   = eng.cfg.num_experts;

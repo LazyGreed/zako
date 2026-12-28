@@ -321,6 +321,7 @@ fn make_entry(
         max_seq: 16384,
         max_slots,
         kv: KvMode::Turbo4,
+        keep_l0_k: false,
         mode: Some("hybrid".to_string()),
         lazy_load: true,
         resident,

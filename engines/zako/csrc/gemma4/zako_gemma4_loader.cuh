@@ -739,7 +739,7 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
         kv.d_page_table  = nullptr;
         kv.d_k_page_ptrs = nullptr;
         kv.d_v_page_ptrs = nullptr;
-        const size_t tok_tensor_bytes = TurboQuantConfig::token_tensor_bytes(kv_format, dl.n_kv_heads, dl.head_dim);
+        const size_t tok_tensor_bytes = TurboQuantConfig::token_tensor_bytes(layer_kv_format(l), dl.n_kv_heads, dl.head_dim);
         if (!kv.is_sliding && use_paged_global_kv) {
             kv.cache_cap = max_seq;
             const size_t page_bytes = static_cast<size_t>(kGemma4KvPageTokens) * tok_tensor_bytes;

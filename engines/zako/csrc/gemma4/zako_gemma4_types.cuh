@@ -475,6 +475,14 @@ public:
     // Dynamic Paged KV (512 tok/page) for global layers (shared Tier-0 VRAM + lazy Tier-1 mapped host RAM)
     static constexpr int                   kMaxGlobalPhysPages = 16384;
     bool                                   use_paged_global_kv = false;
+    bool                                   keep_l0_k           = false;
+
+    KvFormat layer_kv_format(int layer_idx) const {
+        if (keep_l0_k && layer_idx == 0 && kv_format != KvFormat::BF16) {
+            return KvFormat::BF16;
+        }
+        return kv_format;
+    }
     int                                    global_vram_pages   = 0;
     int                                    global_max_logical_pages = 0;
     std::vector<int>                       global_layer_indices;
@@ -689,7 +697,8 @@ public:
     void flash_attention_prefill_cublas(
         const DeviceLayer& dl, const LayerKVCache& kv,
         int B, int n_q_heads, int pos_offset,
-        const int32_t* bidir_max_pos = nullptr);
+        const int32_t* bidir_max_pos = nullptr,
+        KvFormat l_fmt = KvFormat::FP8);
 
     void forward_device(int B, int pos_offset, const int32_t* pos_ptr,
                         bool compute_logits, bool all_logits = false,

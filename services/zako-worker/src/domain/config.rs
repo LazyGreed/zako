@@ -166,6 +166,9 @@ pub struct ModelPoolEntry {
     pub max_slots: u32,
     #[serde(default)]
     pub kv: KvMode,
+    /// KeepL0 (arXiv:2612.38796): keep Layer 0 post-RoPE keys in BF16 while other tensors stay quantized.
+    #[serde(default)]
+    pub keep_l0_k: bool,
     #[serde(default)]
     pub mode: Option<String>,
     #[serde(default = "default_lazy_load")]
@@ -513,6 +516,7 @@ impl ModelPoolEntry {
                 kv_fixed_per_slot_gib: swa_bf16_per_slot_gib,
                 kv_pool_gib: self.kv_pool_gib,
                 kv_pool_utilization: self.kv_pool_utilization,
+                keep_l0_k: self.keep_l0_k,
             }
         } else if self.is_gemma4() {
             // Gemma 4 26B-A4B 5:1 hybrid: 5 global layers (2 KV heads, dim 512) scale with max_seq;
@@ -533,6 +537,7 @@ impl ModelPoolEntry {
                 kv_fixed_per_slot_gib: swa_per_slot_gib,
                 kv_pool_gib: self.kv_pool_gib,
                 kv_pool_utilization: self.kv_pool_utilization,
+                keep_l0_k: self.keep_l0_k,
             }
         } else {
             qwen4_preset_config(self.max_seq, self.kv)
@@ -564,6 +569,7 @@ impl ModelPoolEntry {
         } else {
             cfg.max_slots = self.max_slots.max(1);
         }
+        cfg.keep_l0_k = self.keep_l0_k;
         cfg
     }
 
@@ -633,6 +639,8 @@ pub struct ModelResourceConfig {
     pub kv_pool_gib: Option<f64>,
     /// Optional fractional KV pool utilization in (0.0, 1.0].
     pub kv_pool_utilization: Option<f64>,
+    /// KeepL0 (arXiv:2612.38796): widen Layer 0 Keys to BF16.
+    pub keep_l0_k: bool,
 }
 
 /// Output of `calculate_model_resources` matching Python `model_configs.py`.
@@ -672,6 +680,7 @@ pub fn gemma4_hybrid_config(
         kv_fixed_per_slot_gib: 0.0,
         kv_pool_gib: None,
         kv_pool_utilization: None,
+        keep_l0_k: false,
     }
 }
 
@@ -691,6 +700,7 @@ pub fn qwen4_preset_config(max_ctx: u32, kv_mode: KvMode) -> ModelResourceConfig
         kv_fixed_per_slot_gib: 0.0,
         kv_pool_gib: None,
         kv_pool_utilization: None,
+        keep_l0_k: false,
     }
 }
 
@@ -704,12 +714,18 @@ pub fn calculate_model_resources(
     host_vram_gib: Option<f64>,
 ) -> ModelResources {
     let bytes_per_elem = cfg.kv_mode.bytes_per_element();
-    // 2 tensors per layer per token (Key + Value)
-    let kv_bytes_per_token = 2.0
+    // 2 tensors per layer per token (Key + Value); KeepL0 widens only Layer 0 Keys to BF16 (2 B/elem).
+    let base_kv_bytes_per_token = 2.0
         * (cfg.num_layers as f64)
         * (cfg.num_kv_heads as f64)
         * (cfg.head_dim as f64)
         * bytes_per_elem;
+    let l0_k_delta = if cfg.keep_l0_k && cfg.num_layers > 0 && bytes_per_elem < 2.0 {
+        (cfg.num_kv_heads as f64) * (cfg.head_dim as f64) * (2.0 - bytes_per_elem)
+    } else {
+        0.0
+    };
+    let kv_bytes_per_token = base_kv_bytes_per_token + l0_k_delta;
     let kv_per_slot_gib =
         (kv_bytes_per_token * (cfg.max_ctx as f64)) / GIB + cfg.kv_fixed_per_slot_gib;
     let kv_total_gib = match cfg.kv_pool_gib {
@@ -1048,5 +1064,30 @@ mod tests {
         .expect("parse gemma4 26b bf16 entry");
         let bf16_cfg = bf16_entry.resource_config(Some(1));
         assert!((bf16_cfg.kv_fixed_per_slot_gib - 0.29296875).abs() < 1e-6);
+    }
+
+    #[test]
+    fn keepl0_resource_delta_matches_arxiv_2612_38796() {
+        let mut base = qwen4_preset_config(32768, KvMode::Fp8);
+        base.num_layers = 28;
+        base.num_kv_heads = 4;
+        base.head_dim = 128;
+        let res_fp8 = calculate_model_resources(&base, None);
+        assert_eq!(res_fp8.kv_bytes_per_token, 28_672.0);
+
+        let mut l0 = base.clone();
+        l0.keep_l0_k = true;
+        let res_l0 = calculate_model_resources(&l0, None);
+        // Eq. (8): +H_KV * d * (2 - 1) = +512 B/tok over FP8 (29,184 B/tok)
+        assert_eq!(res_l0.kv_bytes_per_token, 29_184.0);
+
+        // No-op for BF16
+        let mut bf16 = base.clone();
+        bf16.kv_mode = KvMode::Bf16;
+        bf16.keep_l0_k = true;
+        assert_eq!(
+            calculate_model_resources(&bf16, None).kv_bytes_per_token,
+            57_344.0
+        );
     }
 }

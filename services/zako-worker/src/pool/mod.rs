@@ -204,6 +204,7 @@ impl PoolSlot {
             reasoning_efforts: self.entry.reasoning_efforts(),
             kv: kv_str.clone(),
             kv_mode: kv_str,
+            keep_l0_k: self.entry.keep_l0_k && !matches!(self.entry.kv, crate::domain::config::KvMode::Bf16 | crate::domain::config::KvMode::Fp16),
             family: Some(self.entry.effective_family()),
             track: self.entry.track.clone(),
             weight_format: self.entry.weight_format.clone(),

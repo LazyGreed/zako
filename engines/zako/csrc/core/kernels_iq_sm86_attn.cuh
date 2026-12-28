@@ -555,8 +555,10 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     const int* __restrict__ d_batch_rope_pos = nullptr,
     const int3* __restrict__ d_mrope_pos = nullptr,
     int mrope_delta = 0,
-    const int* __restrict__ d_batch_mrope_delta = nullptr
+    const int* __restrict__ d_batch_mrope_delta = nullptr,
+    int k_kv_mode = -1
 ) {
+    const int km = (k_kv_mode >= 0) ? k_kv_mode : kv_mode;
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
     int d = threadIdx.x;
@@ -604,7 +606,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             rope_cos_sin_64(qwen4_mrope_pos_for_pair(d_mrope_pos, b, pair, rope_pos), pair, cs, sn);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
-        if (kv_mode == 4 || kv_mode == 5) {
+        if (km == 4 || km == 5) {
             __syncthreads();
             s_buf[d] = x;
             __syncthreads();
@@ -646,15 +648,15 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         void* k_dst = use_page_ptrs ? d_k_page_ptrs[phys_pg] : k_cache;
         half* ks_dst = (use_page_ptrs && d_ks_page_ptrs != nullptr) ? d_ks_page_ptrs[phys_pg] : k_scales;
         size_t base_k = (size_t)kv_pos * 2 + kh;
-        if (kv_mode == 0) {
+        if (km == 0) {
             reinterpret_cast<__nv_bfloat16*>(k_dst)[base_k * 256 + d] = __float2bfloat16(x);
-        } else if (kv_mode == 1) {
+        } else if (km == 1) {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 127.0f);
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
             reinterpret_cast<int8_t*>(k_dst)[base_k * 256 + d] = (int8_t)q;
             if ((d & 31) == 0) ks_dst[base_k * 8 + (d >> 5)] = __float2half(sc);
-        } else if (kv_mode == 2) {
+        } else if (km == 2) {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 7.0f);
             int q = (amax > 0.0f) ? max(-7, min(7, __float2int_rn(x * (7.0f / amax)))) : 0;
@@ -664,7 +666,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
                 reinterpret_cast<uint8_t*>(k_dst)[base_k * 128 + (d >> 1)] = packed;
             }
             if ((d & 31) == 0) ks_dst[base_k * 8 + (d >> 5)] = __float2half(sc);
-        } else if (kv_mode == 4 || kv_mode == 5) {
+        } else if (km == 4 || km == 5) {
             __syncthreads();
             s_buf[d] = x;
             __syncthreads();
@@ -672,9 +674,9 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
                 float reg[8];
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) reg[i] = s_buf[d * 8 + i];
-                uint8_t* dst = reinterpret_cast<uint8_t*>(k_dst) + base_k * ((kv_mode == 4) ? 132ULL : 100ULL);
-                if (kv_mode == 4) gemma4::turbo_detail::quantize_and_store_head<256, 4>(reg, dst, d);
-                else              gemma4::turbo_detail::quantize_and_store_head<256, 3>(reg, dst, d);
+                uint8_t* dst = reinterpret_cast<uint8_t*>(k_dst) + base_k * ((km == 4) ? 132ULL : 100ULL);
+                if (km == 4) gemma4::turbo_detail::quantize_and_store_head<256, 4>(reg, dst, d);
+                else         gemma4::turbo_detail::quantize_and_store_head<256, 3>(reg, dst, d);
             }
         } else {
             float amax = warp_reduce_max(fabsf(x));
@@ -979,7 +981,7 @@ __global__ void __launch_bounds__(32) k_ple_prev_commit_iq(
 // 1 block = 1 KV head serving ALL 8 Q heads (8x LESS KV bandwidth, 16x FEWER barriers, 128-bit vectorized loads!)
 // Cuts 10x QSA prefill from 128.5 ms -> ~10 ms and 64K-1M decode from 1.74 ms -> ~0.25 ms!
 // Grid: (B, 2 /*KV heads*/, n_splits), Block: (256 = 8 warps = 8 Q heads; lane owns 8 dims = 1 uint4!)
-template<int KV_MODE>
+template<int K_MODE, int V_MODE = K_MODE>
 __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
     const __nv_bfloat16* __restrict__ Q,       // [B, 16, 256]
     const void* __restrict__ K_cache,
@@ -1091,8 +1093,10 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
                 if (d_k_page_ptrs != nullptr) {
                     k_src = d_k_page_ptrs[phys_pg];
                     v_src = d_v_page_ptrs[phys_pg];
-                    if constexpr (KV_MODE != 0) {
+                    if constexpr (K_MODE >= 1 && K_MODE <= 3) {
                         ks_src = d_ks_page_ptrs[phys_pg];
+                    }
+                    if constexpr (V_MODE >= 1 && V_MODE <= 3) {
                         vs_src = d_vs_page_ptrs[phys_pg];
                     }
                     phys_pos = in_pg;
@@ -1104,59 +1108,74 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
             }
             size_t kv_base = (size_t)phys_pos * 2 + kh;
             float kf[8], vf[8];
-            if constexpr (KV_MODE == 0) {
+            const bool tl = (K_tail != nullptr && is_tl);
+            if constexpr (K_MODE == 0) {
                 uint4 ku = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(k_src) + kv_base * 256)[lane];
-                uint4 vu = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(v_src) + kv_base * 256)[lane];
                 const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&ku);
-                const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vu);
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    float2 fk = __bfloat1622float2(kp[j]), fv = __bfloat1622float2(vp[j]);
+                    float2 fk = __bfloat1622float2(kp[j]);
                     kf[2*j] = fk.x; kf[2*j+1] = fk.y;
-                    vf[2*j] = fv.x; vf[2*j+1] = fv.y;
                 }
-            } else if constexpr (KV_MODE == 1) {
+            } else if constexpr (K_MODE == 1) {
                 float ksc = __half2float(ks_src[kv_base * 8 + blk32]);
-                float vsc = __half2float(vs_src[kv_base * 8 + blk32]);
                 uint2 ku = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(k_src) + kv_base * 256)[lane];
-                uint2 vu = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(v_src) + kv_base * 256)[lane];
                 const int8_t* kp = reinterpret_cast<const int8_t*>(&ku);
-                const int8_t* vp = reinterpret_cast<const int8_t*>(&vu);
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    kf[j] = (float)kp[j] * ksc;
-                    vf[j] = (float)vp[j] * vsc;
-                }
-            } else if constexpr (KV_MODE == 4 || KV_MODE == 5) {
-                const bool tl = (K_tail != nullptr && is_tl);
+                for (int j = 0; j < 8; ++j) kf[j] = (float)kp[j] * ksc;
+            } else if constexpr (K_MODE == 4 || K_MODE == 5) {
                 const uint8_t* Kc_p = reinterpret_cast<const uint8_t*>(tl ? K_tail : k_src);
-                const uint8_t* Vc_p = reinterpret_cast<const uint8_t*>(tl ? V_tail : v_src);
-                constexpr size_t HB = (KV_MODE == 4) ? 132ULL : 100ULL;
-                constexpr int BITS = (KV_MODE == 4) ? 4 : 3;
+                constexpr size_t HB = (K_MODE == 4) ? 132ULL : 100ULL;
+                constexpr int BITS = (K_MODE == 4) ? 4 : 3;
                 turbo_dequant8_lane<BITS>(Kc_p + kv_base * HB, lane, kf);
-                turbo_dequant8_lane<BITS>(Vc_p + kv_base * HB, lane, vf);
             } else {
-                const bool tl = (K_tail != nullptr && is_tl);
                 const half* Ksc_p = tl ? Ks_tail : ks_src;
-                const half* Vsc_p = tl ? Vs_tail : vs_src;
                 const uint8_t* Kc_p = reinterpret_cast<const uint8_t*>(tl ? K_tail : k_src);
-                const uint8_t* Vc_p = reinterpret_cast<const uint8_t*>(tl ? V_tail : v_src);
                 float ksc = __half2float(Ksc_p[kv_base * 8 + blk32]);
-                float vsc = __half2float(Vsc_p[kv_base * 8 + blk32]);
                 uint32_t kw = reinterpret_cast<const uint32_t*>(Kc_p + kv_base * 128)[lane];
-                uint32_t vw = reinterpret_cast<const uint32_t*>(Vc_p + kv_base * 128)[lane];
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     uint8_t kb = (uint8_t)((kw >> (j * 8)) & 0xFFu);
-                    uint8_t vb = (uint8_t)((vw >> (j * 8)) & 0xFFu);
-                    if constexpr (KV_MODE == 3) {
+                    if constexpr (K_MODE == 3) {
                         kf[2*j+0] = e2m1_to_f32(kb & 0xFu) * ksc;
                         kf[2*j+1] = e2m1_to_f32(kb >> 4)   * ksc;
-                        vf[2*j+0] = e2m1_to_f32(vb & 0xFu) * vsc;
-                        vf[2*j+1] = e2m1_to_f32(vb >> 4)   * vsc;
                     } else {
                         kf[2*j+0] = (float)((int)(kb & 0xF) - 8) * ksc;
                         kf[2*j+1] = (float)((int)(kb >> 4)  - 8) * ksc;
+                    }
+                }
+            }
+            if constexpr (V_MODE == 0) {
+                uint4 vu = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(v_src) + kv_base * 256)[lane];
+                const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vu);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 fv = __bfloat1622float2(vp[j]);
+                    vf[2*j] = fv.x; vf[2*j+1] = fv.y;
+                }
+            } else if constexpr (V_MODE == 1) {
+                float vsc = __half2float(vs_src[kv_base * 8 + blk32]);
+                uint2 vu = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(v_src) + kv_base * 256)[lane];
+                const int8_t* vp = reinterpret_cast<const int8_t*>(&vu);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) vf[j] = (float)vp[j] * vsc;
+            } else if constexpr (V_MODE == 4 || V_MODE == 5) {
+                const uint8_t* Vc_p = reinterpret_cast<const uint8_t*>(tl ? V_tail : v_src);
+                constexpr size_t HB = (V_MODE == 4) ? 132ULL : 100ULL;
+                constexpr int BITS = (V_MODE == 4) ? 4 : 3;
+                turbo_dequant8_lane<BITS>(Vc_p + kv_base * HB, lane, vf);
+            } else {
+                const half* Vsc_p = tl ? Vs_tail : vs_src;
+                const uint8_t* Vc_p = reinterpret_cast<const uint8_t*>(tl ? V_tail : v_src);
+                float vsc = __half2float(Vsc_p[kv_base * 8 + blk32]);
+                uint32_t vw = reinterpret_cast<const uint32_t*>(Vc_p + kv_base * 128)[lane];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint8_t vb = (uint8_t)((vw >> (j * 8)) & 0xFFu);
+                    if constexpr (V_MODE == 3) {
+                        vf[2*j+0] = e2m1_to_f32(vb & 0xFu) * vsc;
+                        vf[2*j+1] = e2m1_to_f32(vb >> 4)   * vsc;
+                    } else {
                         vf[2*j+0] = (float)((int)(vb & 0xF) - 8) * vsc;
                         vf[2*j+1] = (float)((int)(vb >> 4)  - 8) * vsc;
                     }
@@ -1211,7 +1230,7 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
 // Supports BF16 (0), INT8 (1), INT4 (2), and FP4 E2M1 (3) KV caches (paged or contiguous).
 // Static SMEM = sK[8][256] (8 KB) + sV[8][256] (8 KB) + s_pos[8] (32 B) = 16,416 B (16.03 KB).
 // Grid: (B_slots * ceil(vt / QT), 2 /*KV heads*/, n_splits), Block: (256 = 8 warps = 8 Q heads)
-template<int KV_MODE, int QT = 4>
+template<int K_MODE, int QT = 4, int V_MODE = K_MODE>
 __global__ void __launch_bounds__(256, 2) k_qsa_splitkv_gqa8_qt_iq(
     const __nv_bfloat16* __restrict__ Q,       // [B_slots * vt, 16, 256]
     const void* __restrict__ K_cache,
@@ -1341,8 +1360,10 @@ __global__ void __launch_bounds__(256, 2) k_qsa_splitkv_gqa8_qt_iq(
                 if (d_k_page_ptrs != nullptr) {
                     k_src = d_k_page_ptrs[phys_pg];
                     v_src = d_v_page_ptrs[phys_pg];
-                    if constexpr (KV_MODE != 0) {
+                    if constexpr (K_MODE >= 1 && K_MODE <= 3) {
                         ks_src = d_ks_page_ptrs[phys_pg];
+                    }
+                    if constexpr (V_MODE >= 1 && V_MODE <= 3) {
                         vs_src = d_vs_page_ptrs[phys_pg];
                     }
                     phys_pos = in_pg;
@@ -1354,48 +1375,61 @@ __global__ void __launch_bounds__(256, 2) k_qsa_splitkv_gqa8_qt_iq(
             }
             size_t kv_base = (size_t)phys_pos * 2 + kh;
             float kf[8], vf[8];
-            if constexpr (KV_MODE == 0) {
+            if constexpr (K_MODE == 0) {
                 uint4 ku = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(k_src) + kv_base * 256)[lane];
-                uint4 vu = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(v_src) + kv_base * 256)[lane];
                 const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&ku);
-                const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vu);
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    float2 fk = __bfloat1622float2(kp[j]), fv = __bfloat1622float2(vp[j]);
+                    float2 fk = __bfloat1622float2(kp[j]);
                     kf[2*j] = fk.x; kf[2*j+1] = fk.y;
-                    vf[2*j] = fv.x; vf[2*j+1] = fv.y;
                 }
-            } else if constexpr (KV_MODE == 1) {
+            } else if constexpr (K_MODE == 1) {
                 float ksc = __half2float(ks_src[kv_base * 8 + blk32]);
-                float vsc = __half2float(vs_src[kv_base * 8 + blk32]);
                 uint2 ku = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(k_src) + kv_base * 256)[lane];
-                uint2 vu = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(v_src) + kv_base * 256)[lane];
                 const int8_t* kp = reinterpret_cast<const int8_t*>(&ku);
-                const int8_t* vp = reinterpret_cast<const int8_t*>(&vu);
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    kf[j] = (float)kp[j] * ksc;
-                    vf[j] = (float)vp[j] * vsc;
-                }
+                for (int j = 0; j < 8; ++j) kf[j] = (float)kp[j] * ksc;
             } else {
                 const uint8_t* Kc_p = reinterpret_cast<const uint8_t*>(k_src);
-                const uint8_t* Vc_p = reinterpret_cast<const uint8_t*>(v_src);
                 float ksc = __half2float(ks_src[kv_base * 8 + blk32]);
-                float vsc = __half2float(vs_src[kv_base * 8 + blk32]);
                 uint32_t kw = reinterpret_cast<const uint32_t*>(Kc_p + kv_base * 128)[lane];
-                uint32_t vw = reinterpret_cast<const uint32_t*>(Vc_p + kv_base * 128)[lane];
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     uint8_t kb = (uint8_t)((kw >> (j * 8)) & 0xFFu);
-                    uint8_t vb = (uint8_t)((vw >> (j * 8)) & 0xFFu);
-                    if constexpr (KV_MODE == 3) {
+                    if constexpr (K_MODE == 3) {
                         kf[2*j+0] = e2m1_to_f32(kb & 0xFu) * ksc;
                         kf[2*j+1] = e2m1_to_f32(kb >> 4)   * ksc;
-                        vf[2*j+0] = e2m1_to_f32(vb & 0xFu) * vsc;
-                        vf[2*j+1] = e2m1_to_f32(vb >> 4)   * vsc;
                     } else {
                         kf[2*j+0] = (float)((int)(kb & 0xF) - 8) * ksc;
                         kf[2*j+1] = (float)((int)(kb >> 4)  - 8) * ksc;
+                    }
+                }
+            }
+            if constexpr (V_MODE == 0) {
+                uint4 vu = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(v_src) + kv_base * 256)[lane];
+                const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vu);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 fv = __bfloat1622float2(vp[j]);
+                    vf[2*j] = fv.x; vf[2*j+1] = fv.y;
+                }
+            } else if constexpr (V_MODE == 1) {
+                float vsc = __half2float(vs_src[kv_base * 8 + blk32]);
+                uint2 vu = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(v_src) + kv_base * 256)[lane];
+                const int8_t* vp = reinterpret_cast<const int8_t*>(&vu);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) vf[j] = (float)vp[j] * vsc;
+            } else {
+                const uint8_t* Vc_p = reinterpret_cast<const uint8_t*>(v_src);
+                float vsc = __half2float(vs_src[kv_base * 8 + blk32]);
+                uint32_t vw = reinterpret_cast<const uint32_t*>(Vc_p + kv_base * 128)[lane];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint8_t vb = (uint8_t)((vw >> (j * 8)) & 0xFFu);
+                    if constexpr (V_MODE == 3) {
+                        vf[2*j+0] = e2m1_to_f32(vb & 0xFu) * vsc;
+                        vf[2*j+1] = e2m1_to_f32(vb >> 4)   * vsc;
+                    } else {
                         vf[2*j+0] = (float)((int)(vb & 0xF) - 8) * vsc;
                         vf[2*j+1] = (float)((int)(vb >> 4)  - 8) * vsc;
                     }
@@ -1656,7 +1690,8 @@ __global__ void __launch_bounds__(128) k_qsa_kv_tree_compact_batch_iq(
     void* const* const* __restrict__ d_k_page_ptrs_all = nullptr,  // [NUM_QSA_LAYERS] -> [max_pages] (nullable)
     void* const* const* __restrict__ d_v_page_ptrs_all = nullptr,  // [NUM_QSA_LAYERS] -> [max_pages] (nullable)
     half* const* const* __restrict__ d_ks_page_ptrs_all = nullptr, // [NUM_QSA_LAYERS] -> [max_pages] (nullable)
-    half* const* const* __restrict__ d_vs_page_ptrs_all = nullptr  // [NUM_QSA_LAYERS] -> [max_pages] (nullable)
+    half* const* const* __restrict__ d_vs_page_ptrs_all = nullptr, // [NUM_QSA_LAYERS] -> [max_pages] (nullable)
+    bool keep_l0_k = false
 ) {
     int b   = blockIdx.x;
     int q   = blockIdx.y; // 0..NUM_QSA_LAYERS-1
@@ -1692,7 +1727,10 @@ __global__ void __launch_bounds__(128) k_qsa_kv_tree_compact_batch_iq(
     //   kv_mode == 0 (BF16):      2 * 256 * 2B = 1024B = 64 uint4
     //   kv_mode == 1 (INT8):      2 * 256 * 1B =  512B = 32 uint4 (+ 2*8 half = 32B = 2 uint4 scales)
     //   kv_mode == 2/3 (INT4/FP4):2 * 128 * 1B =  256B = 16 uint4 (+ 2*8 half = 32B = 2 uint4 scales)
-    int n_u4 = (kv_mode == 0) ? 64 : ((kv_mode == 1) ? 32 : 16);
+    const int k_mode = (keep_l0_k && q == 0) ? 0 : kv_mode;
+    const int v_mode = kv_mode;
+    int kn_u4 = (k_mode == 0) ? 64 : ((k_mode == 1) ? 32 : 16);
+    int vn_u4 = (v_mode == 0) ? 64 : ((v_mode == 1) ? 32 : 16);
 
     for (int m = 1; m < na; ++m) {
         int src = acc_ptr[m];
@@ -1721,10 +1759,12 @@ __global__ void __launch_bounds__(128) k_qsa_kv_tree_compact_batch_iq(
                 src_v = v_pg_ptrs[spg];
                 dst_k = k_pg_ptrs[dpg];
                 dst_v = v_pg_ptrs[dpg];
-                if (kv_mode != 0 && ks_pg_ptrs != nullptr && vs_pg_ptrs != nullptr) {
+                if (k_mode >= 1 && k_mode <= 3 && ks_pg_ptrs != nullptr) {
                     src_ks = ks_pg_ptrs[spg];
-                    src_vs = vs_pg_ptrs[spg];
                     dst_ks = ks_pg_ptrs[dpg];
+                }
+                if (v_mode >= 1 && v_mode <= 3 && vs_pg_ptrs != nullptr) {
+                    src_vs = vs_pg_ptrs[spg];
                     dst_vs = vs_pg_ptrs[dpg];
                 }
                 src_phys = sin;
@@ -1738,31 +1778,35 @@ __global__ void __launch_bounds__(128) k_qsa_kv_tree_compact_batch_iq(
             dst_phys = slot_kv_off + dst_log;
         }
 
-        if (kv_mode == 4 || kv_mode == 5) {
-            int n_u32 = (kv_mode == 4) ? 66 : 50;
-            if (tid < n_u32) {
-                reinterpret_cast<uint32_t*>(dst_k)[(size_t)dst_phys * n_u32 + tid] =
-                    reinterpret_cast<const uint32_t*>(src_k)[(size_t)src_phys * n_u32 + tid];
-                reinterpret_cast<uint32_t*>(dst_v)[(size_t)dst_phys * n_u32 + tid] =
-                    reinterpret_cast<const uint32_t*>(src_v)[(size_t)src_phys * n_u32 + tid];
+        if (k_mode == 4 || k_mode == 5) {
+            int kn_u32 = (k_mode == 4) ? 66 : 50;
+            if (tid < kn_u32) {
+                reinterpret_cast<uint32_t*>(dst_k)[(size_t)dst_phys * kn_u32 + tid] =
+                    reinterpret_cast<const uint32_t*>(src_k)[(size_t)src_phys * kn_u32 + tid];
             }
-        } else if (tid < n_u4) {
-            reinterpret_cast<uint4*>(dst_k)[(size_t)dst_phys * n_u4 + tid] =
-                reinterpret_cast<const uint4*>(src_k)[(size_t)src_phys * n_u4 + tid];
-        } else if (tid >= 64 && tid < 64 + n_u4) {
-            int j = tid - 64;
-            reinterpret_cast<uint4*>(dst_v)[(size_t)dst_phys * n_u4 + j] =
-                reinterpret_cast<const uint4*>(src_v)[(size_t)src_phys * n_u4 + j];
+        } else if (tid < kn_u4) {
+            reinterpret_cast<uint4*>(dst_k)[(size_t)dst_phys * kn_u4 + tid] =
+                reinterpret_cast<const uint4*>(src_k)[(size_t)src_phys * kn_u4 + tid];
         }
-        if (kv_mode >= 1 && kv_mode <= 3 && src_ks != nullptr && dst_ks != nullptr && src_vs != nullptr && dst_vs != nullptr) {
-            if (tid < 2) {
-                reinterpret_cast<uint4*>(dst_ks)[(size_t)dst_phys * 2 + tid] =
-                    reinterpret_cast<const uint4*>(src_ks)[(size_t)src_phys * 2 + tid];
-            } else if (tid < 4) {
-                int j = tid - 2;
-                reinterpret_cast<uint4*>(dst_vs)[(size_t)dst_phys * 2 + j] =
-                    reinterpret_cast<const uint4*>(src_vs)[(size_t)src_phys * 2 + j];
+        if (v_mode == 4 || v_mode == 5) {
+            int vn_u32 = (v_mode == 4) ? 66 : 50;
+            if (tid < vn_u32) {
+                reinterpret_cast<uint32_t*>(dst_v)[(size_t)dst_phys * vn_u32 + tid] =
+                    reinterpret_cast<const uint32_t*>(src_v)[(size_t)src_phys * vn_u32 + tid];
             }
+        } else if (tid >= 64 && tid < 64 + vn_u4) {
+            int j = tid - 64;
+            reinterpret_cast<uint4*>(dst_v)[(size_t)dst_phys * vn_u4 + j] =
+                reinterpret_cast<const uint4*>(src_v)[(size_t)src_phys * vn_u4 + j];
+        }
+        if (k_mode >= 1 && k_mode <= 3 && src_ks != nullptr && dst_ks != nullptr && tid < 2) {
+            reinterpret_cast<uint4*>(dst_ks)[(size_t)dst_phys * 2 + tid] =
+                reinterpret_cast<const uint4*>(src_ks)[(size_t)src_phys * 2 + tid];
+        }
+        if (v_mode >= 1 && v_mode <= 3 && src_vs != nullptr && dst_vs != nullptr && tid >= 2 && tid < 4) {
+            int j = tid - 2;
+            reinterpret_cast<uint4*>(dst_vs)[(size_t)dst_phys * 2 + j] =
+                reinterpret_cast<const uint4*>(src_vs)[(size_t)src_phys * 2 + j];
         }
         __syncthreads();
     }

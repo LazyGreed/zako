@@ -454,6 +454,7 @@ struct Qwen4IQEngine {
     int max_groups = 65536;
     bool kv_in_uva = false;
     int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4, 3=FP4(E2M1)
+    bool keep_l0_k = false; // KeepL0 (arXiv:2612.38796): store q==0 K in BF16
     int pf_chunk = 256;
     int max_verify_T = 8;
     int df_verify_T = 4;
@@ -1497,8 +1498,11 @@ struct Qwen4IQEngine {
     // --- engine_iq_kv_cache.cuh: State reset, slot binding, KV page pool, batched slot prefill/decode, and bounded prefix cache ---
     void reset_state();
     void bind_slot(int slot);
+    int effective_kv_mode(int q, bool is_k) const;
     size_t kv_data_bytes_per_page() const;
+    size_t kv_data_bytes_per_page_for(int q, bool is_k) const;
     size_t kv_scale_bytes_per_page() const;
+    size_t kv_scale_bytes_per_page_for(int q, bool is_k) const;
     size_t kv_bytes_per_page_all_layers() const;
     void sync_slot_kv_page_table(int slot);
     void copy_kv_phys_page(int32_t dst_phys, int32_t src_phys);
@@ -1571,6 +1575,8 @@ struct Qwen4IQEngine {
         uint64_t* const* h_tree_rngs = nullptr
     );
     size_t kv_token_bytes_per_layer() const;
+    size_t kv_token_bytes_for(int q, bool is_k) const;
+    size_t kv_scale_elems_for(int q, bool is_k) const;
     size_t prefix_snapshot_bytes(int pos, int df_len, bool include_idx, PrefixLayout layout) const;
     bool serial_prefix_ready() const;
     static size_t prefix_cache_max_bytes();

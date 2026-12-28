@@ -291,6 +291,7 @@ int main(int argc, char** argv) {
     float cvec_scale = 1.0f;
     bool profile_step = false;
     bool no_wy = false;
+    bool keep_l0_k = false;
     bool ignore_eos = false;
     bool serve_stdin = false;
     bool serve_batch = false;
@@ -374,6 +375,7 @@ int main(int argc, char** argv) {
             else if (km == "turbo3") kv_mode = 5;
             else                   kv_mode = -1;
         }
+        else if (a == "--keep-l0-k")       keep_l0_k    = true;
     }
 
     if (ipc_batch) {
@@ -465,6 +467,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    eng.keep_l0_k = keep_l0_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
     bw_contract::ExpertResidencyManager residency_mgr;
     {
