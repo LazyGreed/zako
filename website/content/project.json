@@ -7,7 +7,7 @@
   "port": 8990,
   "worker_port": 8989,
   "repo": "https://github.com/LazyGreed/zako",
-  "website": "https://github.com/LazyGreed/zako",
+  "website": "https://zako.kosal.dev",
   "requirements": [
     "Linux (x86_64 or aarch64), NVIDIA GPU, CUDA Toolkit (`nvcc`, `cuBLAS`; Blackwell requires `sm_120a` / `sm_121a`).",
     "`g++` (C++17), GNU Make, Rust (`rustc`, `cargo`), Git, and `uv` (Python 3.11\u20133.14).",

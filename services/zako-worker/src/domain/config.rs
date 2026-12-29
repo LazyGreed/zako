@@ -189,6 +189,9 @@ pub struct ModelPoolEntry {
     pub vram_target_mib: Option<f64>,
     #[serde(default)]
     pub dflash: Option<PathBuf>,
+    /// Optional explicit speculative verify/draft width (`--df-verify-t` for zako-core/zako-lamq14, `--gamma` for zako-gemma4).
+    #[serde(default)]
+    pub draft_len: Option<u32>,
     #[serde(default)]
     pub lora: Option<PathBuf>,
     #[serde(default)]

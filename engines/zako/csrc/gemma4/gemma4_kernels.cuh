@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include "gemma4_turboquant.cuh"
+#include "../core/kernels_iq_nvfp4_moe.cuh"
 
 namespace gemma4 {
 
@@ -3549,6 +3550,277 @@ __global__ void moe_nvfp4_grouped_down_tc_kernel(
     }
 #endif
 }
+
+// Native Blackwell SM120/SM121 FP4 Tensor Core (`mma.sync.kind::mxf4nvf4`, K=64) grouped MoE.
+// Opt-in via `ZAKO_GEMMA4_MOE_TC=3` (requires K % 64 == 0 and exp_inter % 64 == 0).
+// Expert weights are already packed E2M1 [N, K/2] + linear UE4M3 scales [N, K/16];
+// activations are quantized on the fly per 16-elem block into 288 B shared memory.
+__global__ void moe_nvfp4_grouped_gate_up_geglu_mxf4_kernel(
+    const float*          __restrict__ X,
+    const int32_t*        __restrict__ exp_counts,
+    const int32_t*        __restrict__ exp_offsets,
+    const int32_t*        __restrict__ exp_slots,
+    const uint8_t* const* __restrict__ exp_gate_p,
+    const uint8_t* const* __restrict__ exp_gate_s,
+    const float*          __restrict__ exp_gate_igs,
+    const uint8_t* const* __restrict__ exp_up_p,
+    const uint8_t* const* __restrict__ exp_up_s,
+    const float*          __restrict__ exp_up_igs,
+    float*                __restrict__ act_out,
+    int top_k,
+    int exp_inter,
+    int K
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    const int e = blockIdx.y;
+    const int cnt = exp_counts[e];
+    if (cnt == 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int gth = lane & 3;
+
+    const int m_base = (blockIdx.x * 4 + warp_id) * 16;
+    const int m0 = m_base + gid;
+    const int m1 = m0 + 8;
+    const bool v0 = (m0 < exp_inter);
+    const bool v1 = (m1 < exp_inter);
+
+    const int off = exp_offsets[e];
+    const uint8_t* __restrict__ gp = exp_gate_p[e];
+    const uint8_t* __restrict__ gs = exp_gate_s[e];
+    const float g_igs = exp_gate_igs[e];
+    const uint8_t* __restrict__ up = exp_up_p[e];
+    const uint8_t* __restrict__ us = exp_up_s[e];
+    const float u_igs = exp_up_igs[e];
+
+    const int half_K = K >> 1;
+    const int n_blocks16 = K >> 4;
+    const int n_k64 = K >> 6;
+
+    __shared__ uint32_t s_x[8][8];
+    __shared__ uint8_t  s_sfx[8][4];
+
+    for (int t0 = 0; t0 < cnt; t0 += 8) {
+        const int t_len = min(8, cnt - t0);
+        int slots[8];
+        int toks[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int sl = (i < t_len) ? exp_slots[off + t0 + i] : 0;
+            slots[i] = sl;
+            toks[i] = sl / top_k;
+        }
+
+        float cg0 = 0.0f, cg1 = 0.0f, cg2 = 0.0f, cg3 = 0.0f;
+        float cu0 = 0.0f, cu1 = 0.0f, cu2 = 0.0f, cu3 = 0.0f;
+
+        for (int k64 = 0; k64 < n_k64; ++k64) {
+            if (tid < 32) {
+                const int ti = tid >> 2;
+                const int b4 = tid & 3;
+                if (ti < t_len) {
+                    const float* xptr = X + static_cast<int64_t>(toks[ti]) * K + (k64 * 64 + b4 * 16);
+                    float vf[16];
+                    #pragma unroll
+                    for (int j = 0; j < 16; ++j) vf[j] = xptr[j];
+                    uint32_t lo, hi;
+                    uint8_t sf;
+                    q4iq::quant16_f32_to_nvfp4(vf, lo, hi, sf);
+                    s_x[ti][b4 * 2 + 0] = lo;
+                    s_x[ti][b4 * 2 + 1] = hi;
+                    s_sfx[ti][b4] = sf;
+                } else {
+                    s_x[ti][b4 * 2 + 0] = 0u;
+                    s_x[ti][b4 * 2 + 1] = 0u;
+                    s_sfx[ti][b4] = 0u;
+                }
+            }
+            __syncthreads();
+
+            const int w_u32_off = k64 * 8;
+            const uint32_t* gp0 = reinterpret_cast<const uint32_t*>(gp + static_cast<int64_t>(v0 ? m0 : 0) * half_K) + w_u32_off;
+            const uint32_t* gp1 = reinterpret_cast<const uint32_t*>(gp + static_cast<int64_t>(v1 ? m1 : 0) * half_K) + w_u32_off;
+            const uint32_t* up0 = reinterpret_cast<const uint32_t*>(up + static_cast<int64_t>(v0 ? m0 : 0) * half_K) + w_u32_off;
+            const uint32_t* up1 = reinterpret_cast<const uint32_t*>(up + static_cast<int64_t>(v1 ? m1 : 0) * half_K) + w_u32_off;
+
+            const uint32_t ag0 = v0 ? gp0[gth] : 0u;
+            const uint32_t ag1 = v1 ? gp1[gth] : 0u;
+            const uint32_t ag2 = v0 ? gp0[gth + 4] : 0u;
+            const uint32_t ag3 = v1 ? gp1[gth + 4] : 0u;
+
+            const uint32_t au0 = v0 ? up0[gth] : 0u;
+            const uint32_t au1 = v1 ? up1[gth] : 0u;
+            const uint32_t au2 = v0 ? up0[gth + 4] : 0u;
+            const uint32_t au3 = v1 ? up1[gth + 4] : 0u;
+
+            uint32_t sfg = 0u, sfu = 0u;
+            if (gth == 0 && v0) {
+                const uint8_t* p_gs = gs + static_cast<int64_t>(m0) * n_blocks16 + k64 * 4;
+                const uint8_t* p_us = us + static_cast<int64_t>(m0) * n_blocks16 + k64 * 4;
+                sfg = ((uint32_t)(p_gs[0] & 0x7Fu)) | (((uint32_t)(p_gs[1] & 0x7Fu)) << 8)
+                    | (((uint32_t)(p_gs[2] & 0x7Fu)) << 16) | (((uint32_t)(p_gs[3] & 0x7Fu)) << 24);
+                sfu = ((uint32_t)(p_us[0] & 0x7Fu)) | (((uint32_t)(p_us[1] & 0x7Fu)) << 8)
+                    | (((uint32_t)(p_us[2] & 0x7Fu)) << 16) | (((uint32_t)(p_us[3] & 0x7Fu)) << 24);
+            } else if (gth == 1 && v1) {
+                const uint8_t* p_gs = gs + static_cast<int64_t>(m1) * n_blocks16 + k64 * 4;
+                const uint8_t* p_us = us + static_cast<int64_t>(m1) * n_blocks16 + k64 * 4;
+                sfg = ((uint32_t)(p_gs[0] & 0x7Fu)) | (((uint32_t)(p_gs[1] & 0x7Fu)) << 8)
+                    | (((uint32_t)(p_gs[2] & 0x7Fu)) << 16) | (((uint32_t)(p_gs[3] & 0x7Fu)) << 24);
+                sfu = ((uint32_t)(p_us[0] & 0x7Fu)) | (((uint32_t)(p_us[1] & 0x7Fu)) << 8)
+                    | (((uint32_t)(p_us[2] & 0x7Fu)) << 16) | (((uint32_t)(p_us[3] & 0x7Fu)) << 24);
+            }
+
+            const bool bt = (gid < t_len);
+            const uint32_t b0 = bt ? s_x[gid][gth] : 0u;
+            const uint32_t b1 = bt ? s_x[gid][gth + 4] : 0u;
+            const uint32_t sfb = (bt && gth == 0)
+                ? ((uint32_t)s_sfx[gid][0] | ((uint32_t)s_sfx[gid][1] << 8)
+                   | ((uint32_t)s_sfx[gid][2] << 16) | ((uint32_t)s_sfx[gid][3] << 24))
+                : 0u;
+
+            q4iq::mma_m16n8k64_nvfp4_ue4m3(cg0, cg1, cg2, cg3, ag0, ag1, ag2, ag3, b0, b1, sfg, sfb, cg0, cg1, cg2, cg3);
+            q4iq::mma_m16n8k64_nvfp4_ue4m3(cu0, cu1, cu2, cu3, au0, au1, au2, au3, b0, b1, sfu, sfb, cu0, cu1, cu2, cu3);
+            __syncthreads();
+        }
+
+        const int col0 = 2 * gth;
+        const int col1 = col0 + 1;
+        if (v0) {
+            if (col0 < t_len) act_out[static_cast<int64_t>(slots[col0]) * exp_inter + m0] = gelu_pytorch_tanh(cg0 * g_igs) * (cu0 * u_igs);
+            if (col1 < t_len) act_out[static_cast<int64_t>(slots[col1]) * exp_inter + m0] = gelu_pytorch_tanh(cg1 * g_igs) * (cu1 * u_igs);
+        }
+        if (v1) {
+            if (col0 < t_len) act_out[static_cast<int64_t>(slots[col0]) * exp_inter + m1] = gelu_pytorch_tanh(cg2 * g_igs) * (cu2 * u_igs);
+            if (col1 < t_len) act_out[static_cast<int64_t>(slots[col1]) * exp_inter + m1] = gelu_pytorch_tanh(cg3 * g_igs) * (cu3 * u_igs);
+        }
+    }
+#endif
+}
+
+__global__ void moe_nvfp4_grouped_down_mxf4_kernel(
+    const float*          __restrict__ act_in,
+    const float*          __restrict__ topk_weights,
+    const int32_t*        __restrict__ exp_counts,
+    const int32_t*        __restrict__ exp_offsets,
+    const int32_t*        __restrict__ exp_slots,
+    const uint8_t* const* __restrict__ exp_down_p,
+    const uint8_t* const* __restrict__ exp_down_s,
+    const float*          __restrict__ exp_down_igs,
+    float*                __restrict__ down_out,
+    int D,
+    int exp_inter
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    const int e = blockIdx.y;
+    const int cnt = exp_counts[e];
+    if (cnt == 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int gth = lane & 3;
+
+    const int d_base = (blockIdx.x * 4 + warp_id) * 16;
+    const int d0 = d_base + gid;
+    const int d1 = d0 + 8;
+    const bool v0 = (d0 < D);
+    const bool v1 = (d1 < D);
+
+    const int off = exp_offsets[e];
+    const uint8_t* __restrict__ dp = exp_down_p[e];
+    const uint8_t* __restrict__ ds = exp_down_s[e];
+    const float d_igs = exp_down_igs[e];
+
+    const int half_inter = exp_inter >> 1;
+    const int n_blocks16 = exp_inter >> 4;
+    const int n_k64 = exp_inter >> 6;
+
+    __shared__ uint32_t s_a[8][8];
+    __shared__ uint8_t  s_sfa[8][4];
+
+    for (int t0 = 0; t0 < cnt; t0 += 8) {
+        const int t_len = min(8, cnt - t0);
+        int slots[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            slots[i] = (i < t_len) ? exp_slots[off + t0 + i] : 0;
+        }
+
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+        for (int k64 = 0; k64 < n_k64; ++k64) {
+            if (tid < 32) {
+                const int ti = tid >> 2;
+                const int b4 = tid & 3;
+                if (ti < t_len) {
+                    const float* aptr = act_in + static_cast<int64_t>(slots[ti]) * exp_inter + (k64 * 64 + b4 * 16);
+                    float vf[16];
+                    #pragma unroll
+                    for (int j = 0; j < 16; ++j) vf[j] = aptr[j];
+                    uint32_t lo, hi;
+                    uint8_t sf;
+                    q4iq::quant16_f32_to_nvfp4(vf, lo, hi, sf);
+                    s_a[ti][b4 * 2 + 0] = lo;
+                    s_a[ti][b4 * 2 + 1] = hi;
+                    s_sfa[ti][b4] = sf;
+                } else {
+                    s_a[ti][b4 * 2 + 0] = 0u;
+                    s_a[ti][b4 * 2 + 1] = 0u;
+                    s_sfa[ti][b4] = 0u;
+                }
+            }
+            __syncthreads();
+
+            const int w_u32_off = k64 * 8;
+            const uint32_t* dp0 = reinterpret_cast<const uint32_t*>(dp + static_cast<int64_t>(v0 ? d0 : 0) * half_inter) + w_u32_off;
+            const uint32_t* dp1 = reinterpret_cast<const uint32_t*>(dp + static_cast<int64_t>(v1 ? d1 : 0) * half_inter) + w_u32_off;
+
+            const uint32_t a0 = v0 ? dp0[gth] : 0u;
+            const uint32_t a1 = v1 ? dp1[gth] : 0u;
+            const uint32_t a2 = v0 ? dp0[gth + 4] : 0u;
+            const uint32_t a3 = v1 ? dp1[gth + 4] : 0u;
+
+            uint32_t sfd = 0u;
+            if (gth == 0 && v0) {
+                const uint8_t* p_ds = ds + static_cast<int64_t>(d0) * n_blocks16 + k64 * 4;
+                sfd = ((uint32_t)(p_ds[0] & 0x7Fu)) | (((uint32_t)(p_ds[1] & 0x7Fu)) << 8)
+                    | (((uint32_t)(p_ds[2] & 0x7Fu)) << 16) | (((uint32_t)(p_ds[3] & 0x7Fu)) << 24);
+            } else if (gth == 1 && v1) {
+                const uint8_t* p_ds = ds + static_cast<int64_t>(d1) * n_blocks16 + k64 * 4;
+                sfd = ((uint32_t)(p_ds[0] & 0x7Fu)) | (((uint32_t)(p_ds[1] & 0x7Fu)) << 8)
+                    | (((uint32_t)(p_ds[2] & 0x7Fu)) << 16) | (((uint32_t)(p_ds[3] & 0x7Fu)) << 24);
+            }
+
+            const bool bt = (gid < t_len);
+            const uint32_t b0 = bt ? s_a[gid][gth] : 0u;
+            const uint32_t b1 = bt ? s_a[gid][gth + 4] : 0u;
+            const uint32_t sfb = (bt && gth == 0)
+                ? ((uint32_t)s_sfa[gid][0] | ((uint32_t)s_sfa[gid][1] << 8)
+                   | ((uint32_t)s_sfa[gid][2] << 16) | ((uint32_t)s_sfa[gid][3] << 24))
+                : 0u;
+
+            q4iq::mma_m16n8k64_nvfp4_ue4m3(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1, sfd, sfb, acc0, acc1, acc2, acc3);
+            __syncthreads();
+        }
+
+        const int col0 = 2 * gth;
+        const int col1 = col0 + 1;
+        if (v0) {
+            if (col0 < t_len) { int sl = slots[col0]; down_out[static_cast<int64_t>(sl) * D + d0] = acc0 * d_igs * topk_weights[sl]; }
+            if (col1 < t_len) { int sl = slots[col1]; down_out[static_cast<int64_t>(sl) * D + d0] = acc1 * d_igs * topk_weights[sl]; }
+        }
+        if (v1) {
+            if (col0 < t_len) { int sl = slots[col0]; down_out[static_cast<int64_t>(sl) * D + d1] = acc2 * d_igs * topk_weights[sl]; }
+            if (col1 < t_len) { int sl = slots[col1]; down_out[static_cast<int64_t>(sl) * D + d1] = acc3 * d_igs * topk_weights[sl]; }
+        }
+    }
+#endif
+}
+
 
 __global__ void moe_reduce_topk_kernel(
     const float* __restrict__ down_out, // [B * top_k, D]

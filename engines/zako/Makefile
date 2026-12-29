@@ -94,11 +94,11 @@ GLIMMER_DEPS := csrc/glimmer/zako_glimmer.cu csrc/include/parallel_slab_loader.h
                 csrc/gemma4/gemma4_format.hpp csrc/gemma4/gemma4_kernels.cuh \
                 csrc/include/zako_ipc_uds.hpp csrc/include/zako_think_guard.hpp
 
-zako-gemma4: $(GEMMA4_DEPS)
-	$(NVCC) -O3 -std=$(CXXSTD) -arch=$(ARCH) --use_fast_math -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/gemma4/zako_gemma4.cu -lcublas -lcublasLt -lpthread
+zako-gemma4: $(GEMMA4_DEPS) csrc/core/kernels_iq_nvfp4_moe.cuh
+	$(NVCC) -O3 -std=$(CXXSTD) -gencode arch=$(subst sm_,compute_,$(ARCH)),code=$(ARCH) --use_fast_math -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/gemma4/zako_gemma4.cu -lcublas -lcublasLt -lpthread
 
-zako-glimmer: $(GLIMMER_DEPS)
-	$(NVCC) -O3 -std=$(CXXSTD) -arch=$(ARCH) --use_fast_math -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/glimmer/zako_glimmer.cu -lcublas -lcublasLt -lpthread
+zako-glimmer: $(GLIMMER_DEPS) csrc/core/kernels_iq_nvfp4_moe.cuh
+	$(NVCC) -O3 -std=$(CXXSTD) -gencode arch=$(subst sm_,compute_,$(ARCH)),code=$(ARCH) --use_fast_math -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/glimmer/zako_glimmer.cu -lcublas -lcublasLt -lpthread
 
 gemma4: zako-gemma4
 glimmer: zako-glimmer

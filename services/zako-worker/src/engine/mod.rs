@@ -1325,6 +1325,22 @@ pub fn build_engine_args_in(
         }
     }
 
+    if let Some(draft_len) = entry.draft_len {
+        if draft_len > 0 {
+            let bin_name = engine_bin
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if is_lamq14 || bin_name.contains("zako-core") {
+                args.push("--df-verify-t".to_string());
+                args.push(draft_len.to_string());
+            } else if bin_name.contains("zako-gemma4") {
+                args.push("--gamma".to_string());
+                args.push(draft_len.to_string());
+            }
+        }
+    }
+
     for extra in &entry.extra_args {
         args.push(extra.clone());
     }

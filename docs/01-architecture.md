@@ -16,7 +16,7 @@ Zako separates inference into two layers: **native C++/CUDA engine binaries** (z
 
 - **Grouped NVFP4 MoE (`zako-gemma4`)**:
   - Decode (`B < 32`): CTA-shared SMEM `cp.async` kernel (`56–72 regs`, `0 spills`, `16 KiB` SMEM) — preserves 256B coalesced K-reads and zero N-padding when average tokens/expert `cnt ~ 1..2`.
-  - Prefill / large batch (`B >= 32`): BF16 Tensor Core `mma.sync.aligned.m16n8k16` grouped kernel (`40/53 regs`, `0 spills`, `4 KiB` SMEM, cosine parity `>= 0.9999978`), controllable via `ZAKO_GEMMA4_MOE_TC=0|1|2`.
+  - Prefill / large batch (`B >= 32`): BF16 Tensor Core `mma.sync.aligned.m16n8k16` grouped kernel (`40/53 regs`, `0 spills`, `4 KiB` SMEM, cosine parity `>= 0.9999978`), controllable via `ZAKO_GEMMA4_MOE_TC=0|1|2|3` (`3` opts into native Blackwell FP4 Tensor Core `mma.sync.kind::mxf4nvf4`, `K=64`, on `sm_120a`/`sm_121a`).
 - **Fused KV Write (`kv_norm_rope_write_fp8_batched_kernel`)**: Fuses QK-norm, RoPE, and FP8 E4M3 paged KV scatter in one pass (`32 regs`, `0 spills`).
 - **Batch Decode Graph Cache (`BatchDecodeGraphCache`)**: Captures up to `B <= 16` (`kMaxEntries=32`, LRU) and pre-warms configured batch sizes before `READY` (`ZAKO_GEMMA4_WARMUP_BATCHES`, `9–52 ms`).
 - **LAMQ14 Hybrid Streaming (`zako-lamq14`)**: Vectorized 16-element/thread `block16_rht_in_sm120_kernel` (`33 regs`, `0 spills`), SM120 PDL QSA `score_groups -> topk512`, dynamic `qsa_choose_splits`, and per-slot PLE n-gram history (eliminates cross-slot stutter at `B > 1`).

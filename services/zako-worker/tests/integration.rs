@@ -332,6 +332,7 @@ fn make_entry(
         reasoning_effort: None,
         vram_target_mib: None,
         dflash: None,
+        draft_len: None,
         lora: None,
         lora_scale: None,
         extra_args: Vec::new(),

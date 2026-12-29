@@ -11,14 +11,20 @@ inline bool gemma4_batch_invariant_enabled() {
 // Empirically tuned on GB10 sm_121a: at B=16 decode (cnt ~ 1..2/expert), scalar cp.async
 // (154.5 tok/s) beats m16n8k16 TC (139.6 tok/s) due to 256B coalesced K-reads and zero N-padding.
 // Route TC to B >= 32 (prefill/large-batch where cnt fills N=8); ZAKO_GEMMA4_MOE_TC=2 forces B>=8, =0 disables.
-inline bool gemma4_moe_tc_enabled_for_batch(int B) {
+inline int gemma4_moe_tc_mode() {
     static const int mode = []() {
         const char* e = std::getenv("ZAKO_GEMMA4_MOE_TC");
         if (!e) return 1;
         if (std::string(e) == "0") return 0;
         if (std::string(e) == "2") return 2;
+        if (std::string(e) == "3") return 3;
         return 1;
     }();
+    return mode;
+}
+
+inline bool gemma4_moe_tc_enabled_for_batch(int B) {
+    const int mode = gemma4_moe_tc_mode();
     if (mode == 0) return false;
     if (mode == 2) return B >= 8;
     return B >= 32;
@@ -807,16 +813,28 @@ inline void Gemma4Engine::forward_device(
                 if (gemma4_moe_tc_enabled_for_batch(B) && (cfg.moe_intermediate_size % 16 == 0) && (D % 16 == 0)) {
                     constexpr int kTcWarps = 4;
                     dim3 g_gu((cfg.moe_intermediate_size + kTcWarps * 16 - 1) / (kTcWarps * 16), cfg.num_experts);
-                    moe_nvfp4_grouped_gate_up_geglu_tc_kernel<<<g_gu, kTcWarps * 32, 0, stream>>>(
-                        d_h_norm, d_exp_counts, d_exp_offsets, d_exp_slots,
-                        dl.d_exp_gate_p, dl.d_exp_gate_s, dl.d_exp_gate_igs,
-                        dl.d_exp_up_p, dl.d_exp_up_s, dl.d_exp_up_igs,
-                        d_exp_act, cfg.top_k_experts, cfg.moe_intermediate_size, D);
                     dim3 g_dn((D + kTcWarps * 16 - 1) / (kTcWarps * 16), cfg.num_experts);
-                    moe_nvfp4_grouped_down_tc_kernel<<<g_dn, kTcWarps * 32, 0, stream>>>(
-                        d_exp_act, d_topk_weights, d_exp_counts, d_exp_offsets, d_exp_slots,
-                        dl.d_exp_down_p, dl.d_exp_down_s, dl.d_exp_down_igs,
-                        d_exp_down_out, D, cfg.moe_intermediate_size);
+                    if (gemma4_moe_tc_mode() == 3 && (D % 64 == 0) && (cfg.moe_intermediate_size % 64 == 0)) {
+                        moe_nvfp4_grouped_gate_up_geglu_mxf4_kernel<<<g_gu, kTcWarps * 32, 0, stream>>>(
+                            d_h_norm, d_exp_counts, d_exp_offsets, d_exp_slots,
+                            dl.d_exp_gate_p, dl.d_exp_gate_s, dl.d_exp_gate_igs,
+                            dl.d_exp_up_p, dl.d_exp_up_s, dl.d_exp_up_igs,
+                            d_exp_act, cfg.top_k_experts, cfg.moe_intermediate_size, D);
+                        moe_nvfp4_grouped_down_mxf4_kernel<<<g_dn, kTcWarps * 32, 0, stream>>>(
+                            d_exp_act, d_topk_weights, d_exp_counts, d_exp_offsets, d_exp_slots,
+                            dl.d_exp_down_p, dl.d_exp_down_s, dl.d_exp_down_igs,
+                            d_exp_down_out, D, cfg.moe_intermediate_size);
+                    } else {
+                        moe_nvfp4_grouped_gate_up_geglu_tc_kernel<<<g_gu, kTcWarps * 32, 0, stream>>>(
+                            d_h_norm, d_exp_counts, d_exp_offsets, d_exp_slots,
+                            dl.d_exp_gate_p, dl.d_exp_gate_s, dl.d_exp_gate_igs,
+                            dl.d_exp_up_p, dl.d_exp_up_s, dl.d_exp_up_igs,
+                            d_exp_act, cfg.top_k_experts, cfg.moe_intermediate_size, D);
+                        moe_nvfp4_grouped_down_tc_kernel<<<g_dn, kTcWarps * 32, 0, stream>>>(
+                            d_exp_act, d_topk_weights, d_exp_counts, d_exp_offsets, d_exp_slots,
+                            dl.d_exp_down_p, dl.d_exp_down_s, dl.d_exp_down_igs,
+                            d_exp_down_out, D, cfg.moe_intermediate_size);
+                    }
                 } else {
                     dim3 g_gu((cfg.moe_intermediate_size + kWarpsPerBlock - 1) / kWarpsPerBlock, cfg.num_experts);
                     moe_nvfp4_grouped_gate_up_geglu_kernel<<<g_gu, kWarpsPerBlock * 32, 0, stream>>>(

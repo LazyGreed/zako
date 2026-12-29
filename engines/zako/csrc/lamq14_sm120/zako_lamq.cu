@@ -365,6 +365,7 @@ public:
     static constexpr int MAX_COMMIT_GRAPH = 16;
     bool spec_enabled = false;
     DFlash2SM120 dflash;
+    int df_verify_t_override = 0; // 0 = adaptive cost model; {4,8,12,16} = fixed verify width
     int gdn_idx_of[40];
     int* d_moe_exp_ids = nullptr;
     int* d_moe_exp_off = nullptr;
@@ -490,6 +491,7 @@ int main(int argc, char** argv) {
     std::string lora_path;
     float lora_scale = 1.0f;
     std::string spec_mode = "nospec";
+    int df_verify_t_cli = 0;
     std::string dump_dflash_train_path = "";
     std::string dump_embed_head_dir = "";
     std::string routing_profile_path;
@@ -562,6 +564,15 @@ int main(int argc, char** argv) {
         else if (a == "--dump-dflash-train" && i + 1 < argc) dump_dflash_train_path = argv[++i];
         else if (a == "--dump-embed-head" && i + 1 < argc) dump_embed_head_dir = argv[++i];
         else if (a == "--spec-mode" && i + 1 < argc) spec_mode = argv[++i];
+        else if (a == "--df-verify-t" && i + 1 < argc) {
+            int vt = std::stoi(argv[++i]);
+            if (vt == 0 || vt == 4 || vt == 8 || vt == 12 || vt == 16) {
+                df_verify_t_cli = vt;
+            } else {
+                fprintf(stderr, "[FATAL] Unsupported --df-verify-t %d (supported: 0, 4, 8, 12, 16).\n", vt);
+                return 1;
+            }
+        }
         else if (a == "--routing-profile" && i + 1 < argc) routing_profile_path = argv[++i];
         else if (a == "--save-routing-profile" && i + 1 < argc) save_routing_profile_path = argv[++i];
         else if (a == "--dump-cme-trace" && i + 1 < argc) dump_cme_trace_path = argv[++i];
@@ -690,6 +701,7 @@ int main(int argc, char** argv) {
     eng.load(model_dir, max_seq, vram_target_mib, gu_ratio, dflash_path,
              (max_slots == 1) && ((spec_mode != "nospec") || serve_stdin || !ipc_uds_path.empty() || self_test_rollback),
              kv_mode, max_slots, host_kv_cap_mib, keep_l0_k);
+    eng.df_verify_t_override = df_verify_t_cli;
     if (keep_l0_k) {
         fprintf(stderr, "[zako-lamq] KeepL0 enabled: FullAttn layer 0 K in BF16 (512 B/head/tok), V & layers 1..9 in %s\n",
                 kv_mode == 3 ? "fp4" : "q8_0");

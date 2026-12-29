@@ -1,6 +1,6 @@
 {
   "name": "zako-website",
-  "version": "0.2.26",
+  "version": "0.3.4",
   "private": true,
   "scripts": {
     "dev": "next dev --turbopack -p 8989",

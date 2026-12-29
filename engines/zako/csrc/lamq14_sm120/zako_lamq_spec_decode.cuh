@@ -405,10 +405,10 @@
                 }
                 cost_model.lookup_ms_base = hw_lkp_base_ms[si] + ctx_ar_add + kv_uva_add;
             } else if (need_sample) {
-                // Sampled decode uses CUDA-Graph AR (~12-13ms); do not inflate ar_ms prior or low-accept spec will never cut off.
-                cost_model.ar_ms = 12.5f + ctx_ar_add + 0.5f * kv_uva_add;
-                cost_model.df_ms[1] = cost_model.df_ms[1] * 0.88f + ctx_ar_add + kv_uva_add;
-                cost_model.df_ms[0] = std::max(cost_model.df_ms[0] * 0.88f + ctx_ar_add + 0.7f * kv_uva_add, cost_model.df_ms[1] * 0.84f);
+                // Calibrated to measured PCIe-bound lamq14 latency (~15.2ms AR vs ~44.5ms T=8 verify, ~34ms T=4 verify).
+                cost_model.ar_ms = 15.2f + ctx_ar_add + 0.5f * kv_uva_add;
+                cost_model.df_ms[1] = 44.5f + ctx_ar_add + kv_uva_add;
+                cost_model.df_ms[0] = 34.0f + ctx_ar_add + 0.7f * kv_uva_add;
             } else if (uva_excess > 0.05f) {
                 cost_model.ar_ms = cost_model.ar_ms * (1.0f + 0.70f * uva_excess) + ctx_ar_add;
                 cost_model.df_ms[1] = cost_model.df_ms[1] * 0.88f * (1.0f + 1.10f * uva_excess) + ctx_ar_add;
@@ -422,13 +422,13 @@
                 if (cost_model.num_widths >= 4) cost_model.df_ms[3] = cost_model.df_ms[1] * 1.42f;
             }
             if (need_sample) {
-                // Wave 17: calibrated for fused Top-32 verify graph (~24-25ms) so sampled DFlash2 does not prematurely abort to AR.
-                cost_model.ar_hysteresis = 0.96f;
-                cost_model.ar_probe_interval = 6;
+                // Require predicted spec TPS to beat AR TPS by >= 3% so low-accept sampled turns cleanly fall back to AR.
+                cost_model.ar_hysteresis = 1.03f;
+                cost_model.ar_probe_interval = 8;
             } else {
-                // Wave 14A: calibrated for faster T=8 verify + emb/PLE overlap so greedy does not prematurely abort to AR.
-                cost_model.ar_hysteresis = 0.98f;
-                cost_model.ar_probe_interval = 6;
+                // Require >= 2% net win over AR on greedy decode (protects novel_code from verify overhead).
+                cost_model.ar_hysteresis = 1.02f;
+                cost_model.ar_probe_interval = 8;
             }
             float est_miss = (last_post_swap_miss_rate >= 0.0f)
                 ? std::max(0.02f, std::min(0.95f, last_post_swap_miss_rate))
@@ -562,7 +562,8 @@
                 T = 0;
                 used_lookup = false;
                 static int env_df_t = std::getenv("ZAKO_DF_T") ? std::atoi(std::getenv("ZAKO_DF_T")) : 0;
-                if (!need_sample && partial_ngram_L >= 2 && env_df_t == 0) {
+                const int fixed_df_t = (df_verify_t_override > 0) ? df_verify_t_override : env_df_t;
+                if (!need_sample && partial_ngram_L >= 2 && fixed_df_t == 0) {
                     // Wave 15A (Lever 4A): Fused Suffix/N-gram (L tokens) + DFlash2 extension in ONE verify pass!
                     int L = partial_ngram_L;
                     int want_T = (env_chain_t >= 12 && max_T_allowed >= 12 && L >= 4 && rem_new >= 10) ? 12 : 8;
@@ -587,8 +588,8 @@
                     st.dflash_steps++;
                 } else {
                     int want_T = 8;
-                    if (env_df_t == 4 || env_df_t == 8 || env_df_t == 12 || env_df_t == 16) {
-                        want_T = env_df_t;
+                    if (fixed_df_t == 4 || fixed_df_t == 8 || fixed_df_t == 12 || fixed_df_t == 16) {
+                        want_T = fixed_df_t;
                     } else if (need_sample) {
                         want_T = (step_dec.verify_width >= 8 && max_T_allowed >= 8) ? 8 : 4;
                     } else {
