@@ -21,7 +21,7 @@ No weights are bundled. Place local weights and tokenizers under your configured
 - **Qwen 4 (`zako-core` / `zako-lamq14`)**: `BF16` (`kv_mode=0`), `INT8` (`kv_mode=1`, default on UMA), or `INT4` (`kv_mode=2`, default on 6–16 GiB discrete GPUs for 256K context).
 - **Gemma 4 (`zako-gemma4`)**: `FP8 E4M3` / `Turbo4` / `Turbo3` paged global KV + sliding-window ring buffers (with `ZAKO_ZERO_EXTRA_VRAM=1` mapped UVA option for extra slots).
 - **Glimmer 1.5 (`zako-glimmer`)**: `NVFP4_MIXED` (BF16 SWA + NVFP4 Global), `FP8 E4M3`, or `BF16`.
-- **KeepL0 (`keep_l0_k: true` / `--keep-l0-k`)**: Supported across all four native engines (`zako-core`, `zako-gemma4`, `zako-glimmer`, and `zako-lamq14`; no-op when already `BF16` or `NVFP4_MIXED`). Keeps Layer 0 post-RoPE `K[0]` in `BF16` while quantizing `V[0]` and `l >= 1`; `zako-worker` adds the exact Eq. (8) per-token delta (`H_KV * d * (2 - bytes_per_elem)`) to resource accounting.
+- **KeepL0 (`keep_l0_k: true` / `--keep-l0-k`)**: Supported across all four native engines (`zako-core`, `zako-gemma4`, `zako-glimmer`, and `zako-lamq14`; no-op when already `BF16` or `NVFP4_MIXED`). Keeps Layer 0 post-RoPE `K[0]` in `BF16` on `zako-core`/`zako-lamq14` (`1×` Eq. (8) delta: `H_KV * d * (2 - bytes_per_elem)`) and both `K[0]` + `V[0]` in `BF16` on `zako-gemma4`/`zako-glimmer` FP8 (`2×` delta via `keep_l0_v`) in `zako-worker` resource accounting.
 
 ## Model Discovery
 

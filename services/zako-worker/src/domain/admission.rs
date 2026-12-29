@@ -92,6 +92,46 @@ impl RampMeter {
     /// otherwise hashing the leading prompt prefix (up to 512 tokens) plus an optional
     /// per-conversation salt (e.g. first user message) so unrelated sessions sharing a
     /// long system prompt do not collide while multi-turn continuations stay stable.
+    /// Extracts up to 256 trimmed characters of user text from either a plain string
+    /// or an OpenAI multimodal content array (`[{"type":"text","text":"..."}]`).
+    pub fn extract_user_content_salt(content: &serde_json::Value) -> Option<String> {
+        if let Some(txt) = content.as_str() {
+            let trimmed = txt.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.chars().take(256).collect());
+            }
+            return None;
+        }
+        if let Some(parts) = content.as_array() {
+            let mut out = String::new();
+            for part in parts {
+                let is_text = part
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|t| t == "text" || t == "input_text");
+                if !is_text {
+                    continue;
+                }
+                if let Some(t) = part.get("text").and_then(serde_json::Value::as_str) {
+                    let trimmed = t.trim();
+                    if !trimmed.is_empty() {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(trimmed);
+                        if out.chars().count() >= 256 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !out.is_empty() {
+                return Some(out.chars().take(256).collect());
+            }
+        }
+        None
+    }
+
     pub fn session_key_with_salt(
         explicit_tag: Option<&str>,
         prompt_ids: &[u32],
@@ -162,8 +202,10 @@ impl RampMeter {
         let open_demand: u64 = model_sessions.values().map(|s| s.est_kv_tokens).sum();
 
         if let Some(existing) = model_sessions.get_mut(&session_key) {
-            let projected_if_new = open_demand.saturating_add(prompt_tokens);
-            let demand_ratio = projected_if_new as f64 / kv_capacity_tokens as f64;
+            // `open_demand` already includes `existing.est_kv_tokens`; count only net growth.
+            let projected_returning =
+                open_demand.saturating_add(prompt_tokens.saturating_sub(existing.est_kv_tokens));
+            let demand_ratio = projected_returning as f64 / kv_capacity_tokens as f64;
             existing.est_kv_tokens = existing.est_kv_tokens.max(prompt_tokens);
             existing.last_seen = now;
             if demand_ratio > self.high_water {
@@ -302,9 +344,16 @@ mod tests {
             other => panic!("expected DeferNewSession, got {other:?}"),
         }
 
-        // Returning turn of session #1 MUST bypass deferral
+        // Returning turn at exact 85% (8,000 + 500 = 8,500 <= 85%) does NOT count as bypass
         assert_eq!(
             rm.evaluate_at("m1", 1, 4_500, cap, t0 + Duration::from_secs(5)),
+            AdmitDecision::AllowReturning
+        );
+        assert_eq!(rm.snapshot().returning_bypasses_total, 0);
+
+        // Returning turn pushing net demand to 86% (8,500 + 100 = 8,600 > 85%) MUST bypass deferral
+        assert_eq!(
+            rm.evaluate_at("m1", 1, 4_600, cap, t0 + Duration::from_secs(6)),
             AdmitDecision::AllowReturning
         );
         let snap = rm.snapshot();
@@ -378,5 +427,37 @@ mod tests {
         let e1 = RampMeter::session_key_with_salt(Some("sess-42"), &p1, Some("A"));
         let e2 = RampMeter::session_key_with_salt(Some("sess-42"), &p2, Some("B"));
         assert_eq!(e1, e2);
+    }
+
+    #[test]
+    fn returning_session_does_not_double_count_existing_kv_below_high_water() {
+        let rm = RampMeter::new(true, 0.85, Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert_eq!(rm.evaluate_at("m", 1, 5_000, 10_000, t0), AdmitDecision::AllowNew);
+        // Same-size returning turn: net demand is still 5,000 (50% <= 85%), NOT 10,000 (100%)
+        assert_eq!(rm.evaluate_at("m", 1, 5_000, 10_000, t0), AdmitDecision::AllowReturning);
+        assert_eq!(rm.evaluate_at("m", 1, 5_500, 10_000, t0), AdmitDecision::AllowReturning);
+        assert_eq!(rm.snapshot().returning_bypasses_total, 0);
+    }
+
+    #[test]
+    fn multimodal_array_user_content_extracts_distinct_salts() {
+        let a = serde_json::json!([
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+            {"type": "text", "text": "Describe the red square."}
+        ]);
+        let b = serde_json::json!([
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBB"}},
+            {"type": "text", "text": "Count the circles."}
+        ]);
+        let sa = RampMeter::extract_user_content_salt(&a);
+        let sb = RampMeter::extract_user_content_salt(&b);
+        assert_eq!(sa.as_deref(), Some("Describe the red square."));
+        assert_eq!(sb.as_deref(), Some("Count the circles."));
+        let shared_prompt = [1u32, 2, 3, 4, 5];
+        assert_ne!(
+            RampMeter::session_key_with_salt(None, &shared_prompt, sa.as_deref()),
+            RampMeter::session_key_with_salt(None, &shared_prompt, sb.as_deref())
+        );
     }
 }

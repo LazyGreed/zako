@@ -511,7 +511,106 @@ pub fn extract_response_content(body: &Value) -> String {
     truncate_utf8(&body.to_string(), MAX_CONTENT_BYTES)
 }
 
-pub fn append_sse_delta(content: &mut String, reasoning: &mut String, val: &Value) {
+#[derive(Debug, Default)]
+struct StreamedToolCallSlot {
+    id: String,
+    kind: String,
+    name: String,
+    arguments: String,
+}
+
+/// Coalesces streamed OpenAI `delta.tool_calls` fragments into complete tool call
+/// objects so the request log emits a single `[tool_calls] [...]` block instead of
+/// one marker line per SSE chunk.
+#[derive(Debug, Default)]
+pub struct StreamedToolCallAcc {
+    slots: Vec<StreamedToolCallSlot>,
+    total_bytes: usize,
+}
+
+impl StreamedToolCallAcc {
+    pub fn push_deltas(&mut self, deltas: &[Value]) {
+        for item in deltas {
+            if self.total_bytes >= MAX_CONTENT_BYTES {
+                break;
+            }
+            let idx = item
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|i| i as usize)
+                .unwrap_or(0)
+                .min(64);
+            if self.slots.len() <= idx {
+                self.slots.resize_with(idx + 1, StreamedToolCallSlot::default);
+            }
+            let slot = &mut self.slots[idx];
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                if !id.is_empty() {
+                    slot.id = id.to_string();
+                }
+            }
+            if let Some(kind) = item.get("type").and_then(Value::as_str) {
+                if !kind.is_empty() {
+                    slot.kind = kind.to_string();
+                }
+            }
+            if let Some(func) = item.get("function") {
+                if let Some(name) = func.get("name").and_then(Value::as_str) {
+                    if !name.is_empty() {
+                        slot.name.push_str(name);
+                        self.total_bytes += name.len();
+                    }
+                }
+                if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                    let rem = MAX_CONTENT_BYTES.saturating_sub(self.total_bytes);
+                    if rem > 0 {
+                        let before = slot.arguments.len();
+                        push_capped(&mut slot.arguments, args, before + rem);
+                        self.total_bytes += slot.arguments.len() - before;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn flush_into(&self, content: &mut String) {
+        let assembled: Vec<Value> = self
+            .slots
+            .iter()
+            .filter(|s| !s.id.is_empty() || !s.name.is_empty() || !s.arguments.is_empty())
+            .map(|s| {
+                serde_json::json!({
+                    "id": s.id,
+                    "type": if s.kind.is_empty() { "function" } else { s.kind.as_str() },
+                    "function": {
+                        "name": s.name,
+                        "arguments": s.arguments,
+                    }
+                })
+            })
+            .collect();
+        if assembled.is_empty() {
+            return;
+        }
+        if !content.is_empty() && !content.ends_with('\n') {
+            push_capped(content, "\n", MAX_CONTENT_BYTES);
+        }
+        push_capped(content, "[tool_calls] ", MAX_CONTENT_BYTES);
+        push_capped(
+            content,
+            &serde_json::to_string(&Value::Array(assembled)).unwrap_or_default(),
+            MAX_CONTENT_BYTES,
+        );
+        push_capped(content, "\n", MAX_CONTENT_BYTES);
+    }
+}
+
+pub fn append_sse_delta(
+    content: &mut String,
+    reasoning: &mut String,
+    tool_calls: &mut StreamedToolCallAcc,
+    val: &Value,
+) {
     if let Some(err) = val.get("error") {
         if !err.is_null() {
             let msg = err
@@ -537,12 +636,7 @@ pub fn append_sse_delta(content: &mut String, reasoning: &mut String, val: &Valu
                 }
                 if let Some(tc) = delta.get("tool_calls").and_then(Value::as_array) {
                     if !tc.is_empty() {
-                        if !content.is_empty() && !content.ends_with('\n') {
-                            push_capped(content, "\n", MAX_CONTENT_BYTES);
-                        }
-                        push_capped(content, "[tool_calls] ", MAX_CONTENT_BYTES);
-                        push_capped(content, &serde_json::to_string(tc).unwrap_or_default(), MAX_CONTENT_BYTES);
-                        push_capped(content, "\n", MAX_CONTENT_BYTES);
+                        tool_calls.push_deltas(tc);
                     }
                 }
             } else if let Some(txt) = first.get("text").and_then(Value::as_str) {
@@ -792,5 +886,25 @@ mod tests {
         assert_eq!(row.status, "error");
         assert_eq!(row.http_status, Some(400));
         assert!(row.response_content.contains("does not support audio input"));
+    }
+
+    #[test]
+    fn streamed_tool_calls_coalesce_into_single_marker() {
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut acc = StreamedToolCallAcc::default();
+        let chunks = [
+            serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":""}}]}}]}),
+            serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":\""}}]}}]}),
+            serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"Phnom Penh\"}"}}]}}]}),
+        ];
+        for c in &chunks {
+            append_sse_delta(&mut content, &mut reasoning, &mut acc, c);
+        }
+        assert!(content.is_empty(), "should not emit fragmented markers mid-stream");
+        acc.flush_into(&mut content);
+        assert_eq!(content.matches("[tool_calls] ").count(), 1);
+        assert!(content.contains("get_weather"));
+        assert!(content.contains("Phnom Penh"));
     }
 }

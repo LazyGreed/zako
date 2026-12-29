@@ -1146,56 +1146,179 @@ fn flush_utf8_tokens(
     prefix
 }
 
-fn build_choice_logprobs(
+fn build_token_logprob_item(
     tok: &TokenizerWrapper,
-    tokens: &[u32],
-    logprobs: &[zako_ipc::TokenLogprob],
-) -> Option<ChoiceLogprobs> {
-    build_choice_logprobs_filtered(tok, tokens, logprobs, false)
+    t_str: String,
+    lp: &zako_ipc::TokenLogprob,
+) -> TokenLogprobItem {
+    let top_logprobs = lp
+        .top
+        .iter()
+        .map(|&(top_id, top_lp)| {
+            let s = tok.decode(&[top_id], false).unwrap_or_default();
+            TopLogprobItem {
+                bytes: s.as_bytes().to_vec(),
+                token: s,
+                logprob: top_lp,
+            }
+        })
+        .collect();
+    TokenLogprobItem {
+        bytes: t_str.as_bytes().to_vec(),
+        token: t_str,
+        logprob: lp.logprob,
+        top_logprobs,
+    }
 }
 
-fn build_choice_logprobs_filtered(
+/// Groups a UTF-8-complete token slice into minimal UTF-8-complete spans so split
+/// multi-byte characters stay together while normal tokens remain 1-to-1.
+fn split_utf8_token_groups(
     tok: &TokenizerWrapper,
     tokens: &[u32],
     logprobs: &[zako_ipc::TokenLogprob],
-    filter_content_only: bool,
-) -> Option<ChoiceLogprobs> {
-    if tokens.is_empty() || logprobs.len() != tokens.len() {
-        return None;
+) -> Vec<(String, Vec<TokenLogprobItem>)> {
+    let mut groups = Vec::with_capacity(tokens.len());
+    let mut cur_ids: Vec<u32> = Vec::new();
+    let mut cur_lps: Vec<&zako_ipc::TokenLogprob> = Vec::new();
+    for (idx, (&tid, lp)) in tokens.iter().zip(logprobs.iter()).enumerate() {
+        cur_ids.push(tid);
+        cur_lps.push(lp);
+        let decoded = tok.decode(&cur_ids, false).unwrap_or_default();
+        let is_last = idx + 1 == tokens.len();
+        if !decoded.contains('\u{FFFD}') || is_last {
+            let items = if cur_ids.len() == 1 {
+                vec![build_token_logprob_item(tok, decoded.clone(), cur_lps[0])]
+            } else {
+                cur_ids
+                    .iter()
+                    .zip(cur_lps.iter())
+                    .map(|(&id, lp_i)| {
+                        let s = tok.decode(&[id], false).unwrap_or_default();
+                        build_token_logprob_item(tok, s, lp_i)
+                    })
+                    .collect()
+            };
+            groups.push((decoded, items));
+            cur_ids.clear();
+            cur_lps.clear();
+        }
     }
-    let mut parser = filter_content_only.then(|| ReasoningToolParser::new(false, false));
-    let mut content = Vec::with_capacity(tokens.len());
-    for (&tid, lp) in tokens.iter().zip(logprobs.iter()) {
-        let t_str = tok.decode(&[tid], false).unwrap_or_default();
-        if let Some(ref mut p) = parser {
-            let delta = p.push(&t_str);
-            if delta.content.is_empty() {
+    groups
+}
+
+/// Tracks visible-content `TokenLogprobItem`s in lockstep with an active `ReasoningToolParser`
+/// so buffered tokens (partial `<` or split UTF-8) are preserved and bundled closing-tag tokens
+/// (e.g. `</think>Hello`) never leak raw control tags into `choices[0].logprobs`.
+#[derive(Default)]
+struct VisibleLogprobsTracker {
+    buffered: std::collections::VecDeque<(String, Vec<TokenLogprobItem>)>,
+}
+
+impl VisibleLogprobsTracker {
+    fn extract_visible(&mut self, visible: &str, reasoning_prefix: &str) -> Vec<TokenLogprobItem> {
+        if visible.is_empty() || self.buffered.is_empty() {
+            return Vec::new();
+        }
+        let mut concat = String::new();
+        for (g_text, _) in &self.buffered {
+            concat.push_str(g_text);
+        }
+        let search_from = if !reasoning_prefix.is_empty() {
+            concat
+                .find(reasoning_prefix)
+                .map(|p| p + reasoning_prefix.len())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let Some(rel_pos) = concat[search_from..].find(visible) else {
+            return Vec::new();
+        };
+        let start = search_from + rel_pos;
+        let end = start + visible.len();
+
+        let mut out = Vec::new();
+        let mut cursor = 0usize;
+        let mut remaining = std::collections::VecDeque::new();
+        for (g_text, g_items) in self.buffered.drain(..) {
+            let g_start = cursor;
+            let g_end = cursor + g_text.len();
+            cursor = g_end;
+
+            if g_end <= start {
+                // Strictly before visible span (stripped reasoning/control tag).
                 continue;
             }
-        }
-        let top_logprobs = lp
-            .top
-            .iter()
-            .map(|&(top_id, top_lp)| {
-                let s = tok.decode(&[top_id], false).unwrap_or_default();
-                TopLogprobItem {
-                    bytes: s.as_bytes().to_vec(),
-                    token: s,
-                    logprob: top_lp,
+            if g_start >= end {
+                // Strictly after visible span (still buffered in parser, e.g. partial `<`).
+                remaining.push_back((g_text, g_items));
+                continue;
+            }
+            if g_start >= start && g_end <= end {
+                out.extend(g_items);
+                continue;
+            }
+            // Partial overlap (e.g. bundled `</think>Hello` or `hi<` where `<` stays buffered).
+            let ov_start = start.max(g_start) - g_start;
+            let ov_end = end.min(g_end) - g_start;
+            if ov_start < ov_end && g_text.is_char_boundary(ov_start) && g_text.is_char_boundary(ov_end) {
+                let slice = &g_text[ov_start..ov_end];
+                if let Some(mut item) = g_items.last().cloned() {
+                    item.token = slice.to_string();
+                    item.bytes = slice.as_bytes().to_vec();
+                    out.push(item);
                 }
-            })
-            .collect();
-        content.push(TokenLogprobItem {
-            bytes: t_str.as_bytes().to_vec(),
-            token: t_str,
-            logprob: lp.logprob,
-            top_logprobs,
-        });
+            }
+            if g_end > end {
+                let tail_off = end - g_start;
+                if g_text.is_char_boundary(tail_off) {
+                    let tail_str = g_text[tail_off..].to_string();
+                    let tail_items: Vec<TokenLogprobItem> = g_items
+                        .last()
+                        .cloned()
+                        .map(|mut item| {
+                            item.token = tail_str.clone();
+                            item.bytes = tail_str.as_bytes().to_vec();
+                            vec![item]
+                        })
+                        .unwrap_or_default();
+                    remaining.push_back((tail_str, tail_items));
+                }
+            }
+        }
+        self.buffered = remaining;
+        out
     }
-    if content.is_empty() {
-        return None;
+
+    fn push_group(
+        &mut self,
+        g_text: String,
+        g_items: Vec<TokenLogprobItem>,
+        delta: &crate::parser::ParsedDelta,
+    ) -> Vec<TokenLogprobItem> {
+        self.buffered.push_back((g_text, g_items));
+        if !delta.content.is_empty() {
+            return self.extract_visible(&delta.content, &delta.reasoning);
+        }
+        if !delta.reasoning.is_empty() || !delta.tool_calls.is_empty() {
+            self.buffered.clear();
+        } else {
+            while self.buffered.len() > 64 {
+                self.buffered.pop_front();
+            }
+        }
+        Vec::new()
     }
-    Some(ChoiceLogprobs { content })
+
+    fn finish(&mut self, tail: &crate::parser::ParsedDelta) -> Vec<TokenLogprobItem> {
+        if !tail.content.is_empty() {
+            self.extract_visible(&tail.content, &tail.reasoning)
+        } else {
+            self.buffered.clear();
+            Vec::new()
+        }
+    }
 }
 
 async fn collect_non_streaming_events(
@@ -2372,10 +2495,7 @@ async fn handle_chat_completions(
         .or_else(|| req.user.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string));
     let rm_first_user_salt: Option<String> = req.messages.iter().find_map(|m| {
         if m.role.eq_ignore_ascii_case("user") {
-            let txt = m.content.as_str().map(str::trim).unwrap_or("");
-            if !txt.is_empty() {
-                return Some(txt.chars().take(256).collect());
-            }
+            return crate::domain::RampMeter::extract_user_content_salt(&m.content);
         }
         None
     });
@@ -2541,6 +2661,7 @@ async fn handle_chat_completions(
                 .with_tool_schemas(tools_for_parser.as_deref());
             let mut pending_toks: Vec<u32> = Vec::new();
             let mut pending_lps: Vec<zako_ipc::TokenLogprob> = Vec::new();
+            let mut lp_tracker = VisibleLogprobsTracker::default();
             let mut comp_count = 0u32;
             let mut failed = false;
             let mut aborted = false;
@@ -2630,16 +2751,30 @@ async fn handle_chat_completions(
                                 let drained_toks = pending_toks.clone();
                                 let decoded = flush_utf8_tokens(&tok, &mut pending_toks, false);
                                 let consumed = before_len.saturating_sub(pending_toks.len());
-                                let raw_chunk_logprobs = if want_logprobs && consumed > 0 && pending_lps.len() >= consumed {
-                                    let lps_slice: Vec<_> = pending_lps.drain(..consumed).collect();
-                                    build_choice_logprobs(&tok, &drained_toks[..consumed], &lps_slice)
-                                } else {
-                                    None
-                                };
-                                if decoded.is_empty() {
-                                    continue;
-                                }
-                                let delta = parser.push(&decoded);
+                                let (delta, visible_chunk_lps) =
+                                    if want_logprobs && consumed > 0 && pending_lps.len() >= consumed {
+                                        let lps_slice: Vec<_> = pending_lps.drain(..consumed).collect();
+                                        let groups = split_utf8_token_groups(
+                                            &tok,
+                                            &drained_toks[..consumed],
+                                            &lps_slice,
+                                        );
+                                        let mut agg = crate::parser::ParsedDelta::default();
+                                        let mut vis_lps = Vec::new();
+                                        for (g_text, g_items) in groups {
+                                            let sub = parser.push(&g_text);
+                                            vis_lps.extend(lp_tracker.push_group(g_text, g_items, &sub));
+                                            agg.reasoning.push_str(&sub.reasoning);
+                                            agg.content.push_str(&sub.content);
+                                            agg.tool_calls.extend(sub.tool_calls);
+                                        }
+                                        (agg, vis_lps)
+                                    } else {
+                                        if decoded.is_empty() {
+                                            continue;
+                                        }
+                                        (parser.push(&decoded), Vec::new())
+                                    };
                                 if delta.is_empty() {
                                     continue;
                                 }
@@ -2651,8 +2786,8 @@ async fn handle_chat_completions(
                                 } else {
                                     (String::new(), false)
                                 };
-                                let chunk_logprobs = if !filtered_content.is_empty() {
-                                    raw_chunk_logprobs
+                                let chunk_logprobs = if !filtered_content.is_empty() && !visible_chunk_lps.is_empty() {
+                                    Some(ChoiceLogprobs { content: visible_chunk_lps })
                                 } else {
                                     None
                                 };
@@ -2757,16 +2892,25 @@ async fn handle_chat_completions(
                                 done_stats = Some(stats);
                                 comp_count = stats.completion_tokens.max(comp_count);
                                 if !pending_toks.is_empty() {
-                                    let decoded = tok.decode(&pending_toks, false).unwrap_or_default();
-                                    let tail_logprobs = if want_logprobs {
-                                        build_choice_logprobs(&tok, &pending_toks, &pending_lps)
+                                    let (delta, vis_tail_lps) = if want_logprobs && pending_lps.len() >= pending_toks.len() {
+                                        let groups = split_utf8_token_groups(&tok, &pending_toks, &pending_lps);
+                                        let mut agg = crate::parser::ParsedDelta::default();
+                                        let mut vis_lps = Vec::new();
+                                        for (g_text, g_items) in groups {
+                                            let sub = parser.push(&g_text);
+                                            vis_lps.extend(lp_tracker.push_group(g_text, g_items, &sub));
+                                            agg.reasoning.push_str(&sub.reasoning);
+                                            agg.content.push_str(&sub.content);
+                                            agg.tool_calls.extend(sub.tool_calls);
+                                        }
+                                        (agg, vis_lps)
                                     } else {
-                                        None
+                                        let decoded = tok.decode(&pending_toks, false).unwrap_or_default();
+                                        (parser.push(&decoded), Vec::new())
                                     };
                                     pending_toks.clear();
                                     pending_lps.clear();
-                                    let delta = parser.push(&decoded);
-                                    if !delta.is_empty() || tail_logprobs.is_some() {
+                                    if !delta.is_empty() || !vis_tail_lps.is_empty() {
                                         if !delta.tool_calls.is_empty() {
                                             saw_tool_calls = true;
                                         }
@@ -2774,6 +2918,11 @@ async fn handle_chat_completions(
                                             stop_filter.push(&delta.content)
                                         } else {
                                             (String::new(), false)
+                                        };
+                                        let tail_logprobs = if !filtered_content.is_empty() && !vis_tail_lps.is_empty() {
+                                            Some(ChoiceLogprobs { content: vis_tail_lps })
+                                        } else {
+                                            None
                                         };
                                         if !filtered_content.is_empty()
                                             || !delta.reasoning.is_empty()
@@ -2806,6 +2955,11 @@ async fn handle_chat_completions(
                                     }
                                 }
                                 let tail = parser.finish();
+                                let vis_finish_lps = if want_logprobs {
+                                    lp_tracker.finish(&tail)
+                                } else {
+                                    Vec::new()
+                                };
                                 let (mut tail_content, _) = if !tail.content.is_empty() {
                                     stop_filter.push(&tail.content)
                                 } else {
@@ -2813,7 +2967,16 @@ async fn handle_chat_completions(
                                 };
                                 let rem = stop_filter.finish();
                                 tail_content.push_str(&rem);
-                                if !tail_content.is_empty() || !tail.reasoning.is_empty() || !tail.tool_calls.is_empty() {
+                                let finish_logprobs = if !tail_content.is_empty() && !vis_finish_lps.is_empty() {
+                                    Some(ChoiceLogprobs { content: vis_finish_lps })
+                                } else {
+                                    None
+                                };
+                                if !tail_content.is_empty()
+                                    || !tail.reasoning.is_empty()
+                                    || !tail.tool_calls.is_empty()
+                                    || finish_logprobs.is_some()
+                                {
                                     if !tail.tool_calls.is_empty() {
                                         saw_tool_calls = true;
                                     }
@@ -2824,7 +2987,7 @@ async fn handle_chat_completions(
                                         model: canonical_cl.clone(),
                                         choices: vec![ChatChunkChoice {
                                             index: 0,
-                                            logprobs: None,
+                                            logprobs: finish_logprobs,
                                             delta: ChatDelta {
                                                 role: None,
                                                 content: if tail_content.is_empty() { None } else { Some(tail_content) },
@@ -2987,17 +3150,38 @@ async fn handle_chat_completions(
             }
         };
 
-    let raw_text = tok.decode(&all_tokens, false).unwrap_or_default();
     let mut parser = ReasoningToolParser::new(starts_in_think, has_tools)
         .with_glimmer_header(entry.is_glimmer() && thinking_enabled)
         .with_prefilled_tool_call(prefilled_tool_body.as_deref())
         .with_prefilled_atem_tool_call(prefilled_atem_body.as_deref())
         .with_tool_schemas(effective_tools.as_deref());
-    let mut parsed = parser.push(&raw_text);
-    let tail = parser.finish();
-    parsed.reasoning.push_str(&tail.reasoning);
-    parsed.content.push_str(&tail.content);
-    parsed.tool_calls.extend(tail.tool_calls);
+    let (mut parsed, nonstream_logprobs) = if want_logprobs && !all_tokens.is_empty() && all_logprobs.len() == all_tokens.len() {
+        let mut lp_tracker = VisibleLogprobsTracker::default();
+        let mut agg = crate::parser::ParsedDelta::default();
+        let mut vis_lps = Vec::new();
+        for (g_text, g_items) in split_utf8_token_groups(&tok, &all_tokens, &all_logprobs) {
+            let sub = parser.push(&g_text);
+            vis_lps.extend(lp_tracker.push_group(g_text, g_items, &sub));
+            agg.reasoning.push_str(&sub.reasoning);
+            agg.content.push_str(&sub.content);
+            agg.tool_calls.extend(sub.tool_calls);
+        }
+        let tail = parser.finish();
+        vis_lps.extend(lp_tracker.finish(&tail));
+        agg.reasoning.push_str(&tail.reasoning);
+        agg.content.push_str(&tail.content);
+        agg.tool_calls.extend(tail.tool_calls);
+        let lp_opt = (!vis_lps.is_empty()).then_some(ChoiceLogprobs { content: vis_lps });
+        (agg, lp_opt)
+    } else {
+        let raw_text = tok.decode(&all_tokens, false).unwrap_or_default();
+        let mut agg = parser.push(&raw_text);
+        let tail = parser.finish();
+        agg.reasoning.push_str(&tail.reasoning);
+        agg.content.push_str(&tail.content);
+        agg.tool_calls.extend(tail.tool_calls);
+        (agg, None)
+    };
 
     let (truncated_content, stopped_by_seq) = truncate_at_stop_strings(&parsed.content, &stop_strings);
     parsed.content = truncated_content;
@@ -3054,11 +3238,7 @@ async fn handle_chat_completions(
         model: canonical,
         choices: vec![ChatChoice {
             index: 0,
-            logprobs: if want_logprobs {
-                build_choice_logprobs_filtered(&tok, &all_tokens, &all_logprobs, true)
-            } else {
-                None
-            },
+            logprobs: nonstream_logprobs,
             message: ChatMessage {
                 role: "assistant".to_string(),
                 content: serde_json::Value::String(parsed.content),
@@ -4514,5 +4694,39 @@ mod finish_reason_tests {
             crate::http::prepare_completion_prompt(false, "The capital of Cambodia is").as_ref(),
             "The capital of Cambodia is"
         );
+    }
+
+    #[test]
+    fn test_visible_logprobs_tracker_reasoning_buffered_and_bundled_tags() {
+        let mk = |t: &str, lp: f32| crate::http::TokenLogprobItem {
+            token: t.to_string(),
+            logprob: lp,
+            bytes: t.as_bytes().to_vec(),
+            top_logprobs: vec![],
+        };
+
+        let mut parser = crate::parser::ReasoningToolParser::new(true, false);
+        let mut tracker = crate::http::VisibleLogprobsTracker::default();
+        let seq = [
+            ("hidden ", -0.1),
+            ("thought", -0.2),
+            ("</think>Hello", -0.3),
+            (" ", -0.4),
+            ("<", -0.5),
+            ("3", -0.6),
+        ];
+        let mut out = Vec::new();
+        for (txt, lp) in seq {
+            let sub = parser.push(txt);
+            out.extend(tracker.push_group(txt.to_string(), vec![mk(txt, lp)], &sub));
+        }
+        let tail = parser.finish();
+        out.extend(tracker.finish(&tail));
+
+        let toks: Vec<&str> = out.iter().map(|i| i.token.as_str()).collect();
+        assert_eq!(toks, vec!["Hello", " ", "<", "3"]);
+        assert_eq!(out[0].logprob, -0.3);
+        assert_eq!(out[2].logprob, -0.5);
+        assert_eq!(out[3].logprob, -0.6);
     }
 }

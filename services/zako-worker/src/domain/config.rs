@@ -516,7 +516,8 @@ impl ModelPoolEntry {
                 kv_fixed_per_slot_gib: swa_bf16_per_slot_gib,
                 kv_pool_gib: self.kv_pool_gib,
                 kv_pool_utilization: self.kv_pool_utilization,
-                keep_l0_k: self.keep_l0_k,
+                keep_l0_k: self.keep_l0_k && self.kv == KvMode::Fp8,
+                keep_l0_v: self.keep_l0_k && self.kv == KvMode::Fp8,
             }
         } else if self.is_gemma4() {
             // Gemma 4 26B-A4B 5:1 hybrid: 5 global layers (2 KV heads, dim 512) scale with max_seq;
@@ -538,6 +539,7 @@ impl ModelPoolEntry {
                 kv_pool_gib: self.kv_pool_gib,
                 kv_pool_utilization: self.kv_pool_utilization,
                 keep_l0_k: self.keep_l0_k,
+                keep_l0_v: self.keep_l0_k,
             }
         } else {
             qwen4_preset_config(self.max_seq, self.kv)
@@ -569,7 +571,10 @@ impl ModelPoolEntry {
         } else {
             cfg.max_slots = self.max_slots.max(1);
         }
-        cfg.keep_l0_k = self.keep_l0_k;
+        if !self.is_glimmer() && !self.is_gemma4() {
+            cfg.keep_l0_k = self.keep_l0_k;
+            cfg.keep_l0_v = false;
+        }
         cfg
     }
 
@@ -641,6 +646,8 @@ pub struct ModelResourceConfig {
     pub kv_pool_utilization: Option<f64>,
     /// KeepL0 (arXiv:2612.38796): widen Layer 0 Keys to BF16.
     pub keep_l0_k: bool,
+    /// Widen Layer 0 Values to BF16 as well (zako-gemma4 and zako-glimmer FP8 keep both K and V).
+    pub keep_l0_v: bool,
 }
 
 /// Output of `calculate_model_resources` matching Python `model_configs.py`.
@@ -681,6 +688,7 @@ pub fn gemma4_hybrid_config(
         kv_pool_gib: None,
         kv_pool_utilization: None,
         keep_l0_k: false,
+        keep_l0_v: false,
     }
 }
 
@@ -701,6 +709,7 @@ pub fn qwen4_preset_config(max_ctx: u32, kv_mode: KvMode) -> ModelResourceConfig
         kv_pool_gib: None,
         kv_pool_utilization: None,
         keep_l0_k: false,
+        keep_l0_v: false,
     }
 }
 
@@ -720,12 +729,13 @@ pub fn calculate_model_resources(
         * (cfg.num_kv_heads as f64)
         * (cfg.head_dim as f64)
         * bytes_per_elem;
-    let l0_k_delta = if cfg.keep_l0_k && cfg.num_layers > 0 && bytes_per_elem < 2.0 {
-        (cfg.num_kv_heads as f64) * (cfg.head_dim as f64) * (2.0 - bytes_per_elem)
+    let l0_bf16_tensors = (cfg.keep_l0_k as u8 + cfg.keep_l0_v as u8) as f64;
+    let l0_delta = if l0_bf16_tensors > 0.0 && cfg.num_layers > 0 && bytes_per_elem < 2.0 {
+        l0_bf16_tensors * (cfg.num_kv_heads as f64) * (cfg.head_dim as f64) * (2.0 - bytes_per_elem)
     } else {
         0.0
     };
-    let kv_bytes_per_token = base_kv_bytes_per_token + l0_k_delta;
+    let kv_bytes_per_token = base_kv_bytes_per_token + l0_delta;
     let kv_per_slot_gib =
         (kv_bytes_per_token * (cfg.max_ctx as f64)) / GIB + cfg.kv_fixed_per_slot_gib;
     let kv_total_gib = match cfg.kv_pool_gib {
@@ -1089,5 +1099,25 @@ mod tests {
             calculate_model_resources(&bf16, None).kv_bytes_per_token,
             57_344.0
         );
+    }
+
+    #[test]
+    fn keep_l0_k_and_v_doubles_layer0_bf16_delta() {
+        let mut base = qwen4_preset_config(32768, KvMode::Fp8);
+        base.keep_l0_k = false;
+        base.keep_l0_v = false;
+        let res_base = calculate_model_resources(&base, None);
+
+        let mut k_only = base.clone();
+        k_only.keep_l0_k = true;
+        let res_k = calculate_model_resources(&k_only, None);
+
+        let mut k_and_v = k_only.clone();
+        k_and_v.keep_l0_v = true;
+        let res_kv = calculate_model_resources(&k_and_v, None);
+
+        let single_delta = (base.num_kv_heads as f64) * (base.head_dim as f64) * 1.0;
+        assert!((res_k.kv_bytes_per_token - res_base.kv_bytes_per_token - single_delta).abs() < 1e-6);
+        assert!((res_kv.kv_bytes_per_token - res_base.kv_bytes_per_token - 2.0 * single_delta).abs() < 1e-6);
     }
 }

@@ -30,7 +30,7 @@ use crate::protocol::responses::{
 use crate::protocol::SseEvent;
 use crate::server::{is_hop_by_hop, json_response, FeMetrics, FeState, RespBody};
 use crate::storage::request_log::{
-    append_sse_delta, combine_response_content, extract_request_content,
+    append_sse_delta, combine_response_content, extract_request_content, StreamedToolCallAcc,
     extract_response_content, RequestLogEntry, RequestLogGuard, RequestLogTracker,
 };
 use crate::storage::usage::UsageEvent;
@@ -2129,6 +2129,7 @@ struct TranslatedSseBody<B> {
     request_log: Option<RequestLogGuard>,
     sse_content: String,
     sse_reasoning: String,
+    sse_tool_calls: StreamedToolCallAcc,
     strip_usage_chunk: bool,
     pending_skip_blank: bool,
 }
@@ -2165,6 +2166,7 @@ impl<B> TranslatedSseBody<B> {
             request_log: None,
             sse_content: String::new(),
             sse_reasoning: String::new(),
+            sse_tool_calls: StreamedToolCallAcc::default(),
             strip_usage_chunk: false,
             pending_skip_blank: false,
         }
@@ -2245,6 +2247,7 @@ impl<B> TranslatedSseBody<B> {
             });
         }
         if let Some(g) = self.request_log.take() {
+            self.sse_tool_calls.flush_into(&mut self.sse_content);
             let resp_txt = combine_response_content(&self.sse_content, &self.sse_reasoning);
             if !self.finished && !self.saw_done && !self.saw_error {
                 g.finish_aborted(
@@ -2318,7 +2321,7 @@ impl<B> TranslatedSseBody<B> {
         if let Ok(mut val) = serde_json::from_str::<Value>(payload_str) {
             self.saw_error |= !val["error"].is_null();
             if self.request_log.is_some() {
-                append_sse_delta(&mut self.sse_content, &mut self.sse_reasoning, &val);
+                append_sse_delta(&mut self.sse_content, &mut self.sse_reasoning, &mut self.sse_tool_calls, &val);
             }
             if let Some(u) = val.get("usage") {
                 if let Some(pt) = u.get("prompt_tokens").and_then(Value::as_i64) {
