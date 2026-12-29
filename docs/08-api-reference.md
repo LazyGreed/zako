@@ -13,7 +13,7 @@
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/v1/chat/completions` | Chat inference (non-streaming & SSE `stream: true`), tool calls, reasoning effort, JSON/grammar constraints |
-| `POST` | `/v1/completions` | Legacy text completions (non-streaming & SSE `stream: true`) |
+| `POST` | `/v1/completions` | Legacy text completions (non-streaming & SSE `stream: true`; raw Gemma 4 IT prompts without `<|turn>`/`<bos>` auto-wrap in `<bos><|turn>model\n<|thought|>\n<thought|>{prompt}`) |
 | `POST` | `/v1/messages` | Anthropic Messages-compatible chat inference & SSE streaming (strips Claude Code `x-anthropic-billing-header` for prefix-cache hits; normalizes `max_tokens: 0` → `1`) |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token-count preflight (`{"input_tokens": N}`) |
 | `POST` | `/v1/responses` | OpenAI Responses-compatible inference & SSE streaming (`prompt_cache_key`, `reasoning.effort`, `text.format` JSON/schema, `reasoning` summary items, and `cached_tokens`/`reasoning_tokens` usage details) |
@@ -52,8 +52,8 @@
 - **`response_format`**:
   - `{"type": "json_object"}` — activates native JSON grammar constraint in `zako-worker`.
   - `{"type": "json_schema", "json_schema": {"name": "...", "schema": {...}}}` — passes schema keys to constrained decoding.
-- **`tools` / `tool_choice`**: OpenAI function-calling schema supported across Qwen 4 and Gemma 4 templates. `tool_choice: "required"` and named-function objects (`{"type":"function","function":{"name":"..."}}`) enforce GPU logit-mask grammar decoding (`gpu_grammar_mask.cuh` modes `TOOL_CALL_GEMMA4 = 3` and `TOOL_CALL_QWEN = 4` via `zako-ipc`) on grammar-enabled engines (`zako-gemma4`, `zako-lamq14`), falling back to system-prompt steering on engines without grammar masking; malformed object `tool_choice` values (e.g. missing `function.name`) return `400 Bad Request`.
-- **`logprobs` / `top_logprobs`**: Supported end-to-end (`0..=20`) in both non-streaming JSON and streaming SSE responses on `zako-lamq14` and `zako-gemma4`.
+- **`tools` / `tool_choice`**: OpenAI function-calling schema supported across Qwen 4, Gemma 4, and Glimmer templates. `tool_choice: "required"` and named-function objects (`{"type":"function","function":{"name":"..."}}`) enforce GPU logit-mask grammar decoding (`gpu_grammar_mask.cuh` modes `TOOL_CALL_GEMMA4 = 3` and `TOOL_CALL_QWEN = 4` with schema parameter-type enforcement `ANY`/`STRING`/`NUMBER`/`BOOL`/`ARRAY`/`OBJECT` via `tool|param=t`) on grammar-enabled engines (`zako-gemma4`, `zako-lamq14`); `tool_choice: "none"` clears effective tools and injects an explicit tool-disabled system hint. Malformed object `tool_choice` values return `400 Bad Request`.
+- **`logprobs` / `top_logprobs`**: Supported end-to-end (`0..=20`) in both non-streaming JSON and streaming SSE responses with stateful FIFO `VisibleLogprobsTracker` filtering so reasoning/control tags never leak into `choices[0].logprobs`.
 - **`prompt_cache_key` & SSE Keep-Alives**: Top-level `prompt_cache_key` deterministically steers multi-turn requests to the warm prefix-cache node. Streaming SSE responses emit `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`, and periodic `: keep-alive` frames (`ZAKO_FE_SSE_KEEPALIVE_SECS`, default `15`, `0` to disable) to survive intermediate proxy idle timeouts.
 - **Multimodal (`qwen4-*`, `gemma-4-*`)**: Accepts OpenAI `image_url` (`data:image/...;base64,...`) content parts routed to the native vision tower. Request body ceiling defaults to `64 MiB` (`ZAKO_FE_MAX_BODY_BYTES` on `zako-fe` and `ZAKO_MAX_BODY_BYTES` on `zako-worker`, CLI `--max-body-bytes`, bounds `1 MiB..=512 MiB`).
 

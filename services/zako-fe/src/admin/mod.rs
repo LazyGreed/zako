@@ -2154,14 +2154,23 @@ pub fn handle_admin_route_with_peer(
         let kv_heads = body.get("num_kv_heads").and_then(Value::as_f64).unwrap_or(4.0);
         let head_dim = body.get("head_dim").and_then(Value::as_f64).unwrap_or(256.0);
         let ctx_len = body.get("max_ctx").and_then(Value::as_f64).unwrap_or(32768.0);
-        let kv_bytes = match body.get("kv_mode").and_then(Value::as_str).unwrap_or("int8") {
+        let kv_bytes = match body.get("kv_mode").and_then(Value::as_str).unwrap_or("fp8") {
             "fp16" | "bf16" => 2.0,
             "fp8" | "int8" => 1.0,
-            "fp4" | "turbo4" => 0.5,
+            "fp4" | "nvfp4" | "int4" | "e2m1" | "turbo4" => 0.5,
             "turbo3" => 0.375,
             _ => 1.0,
         };
-        let kv_gib = (2.0 * layers * kv_heads * head_dim * ctx_len * kv_bytes) / (1024.0_f64.powi(3));
+        let keep_l0_k = body.get("keep_l0_k").and_then(Value::as_bool).unwrap_or(false);
+        let keep_l0_v = body.get("keep_l0_v").and_then(Value::as_bool).unwrap_or(false);
+        let l0_factor = if keep_l0_k && kv_bytes < 2.0 {
+            if keep_l0_v { 2.0 } else { 1.0 }
+        } else {
+            0.0
+        };
+        let l0_delta_bytes = l0_factor * kv_heads * head_dim * (2.0 - kv_bytes) * ctx_len;
+        let kv_gib = (2.0 * layers * kv_heads * head_dim * ctx_len * kv_bytes + l0_delta_bytes)
+            / (1024.0_f64.powi(3));
         return Some(ok_json(json!({
             "weights_gib": weights,
             "kv_gib": (kv_gib * 100.0).round() / 100.0,

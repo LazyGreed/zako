@@ -15,7 +15,7 @@ Zako separates inference into two layers: **native C++/CUDA engine binaries** (z
    - `zako-core`: Full-residency Qwen 4 MoE (`sm_86` / `sm_120a` / `sm_121a`) with paged INT8/INT4 KV, radix prefix cache, and DFlash2 speculative decoding.
    - `zako-lamq14`: Memory-constrained Qwen 4 MoE streaming cold experts from pinned host RAM over PCIe while keeping hot experts, QSA attention, and GDN state inside `<= 10 GiB` VRAM.
    - `zako-gemma4`: Gemma 4 dense (`12B`) and MoE (`26B-A4B`) engine with NVFP4 weights, sliding-window + global paged FP8 KV, vision tower, and batched CUDA Graph decode.
-   - `zako-glimmer`: Muse Glimmer 1.5 (`30B`) dense `52L` `3:1` SWA-2048 / Global-NoPE GQA NVFP4 CUDA engine with DFlash-2 `5L` speculative decoding (`glimmer_dflash2.cuh`), vision tower (`glimmer_vision.cuh`), and ZKIP UDS serving.
+   - `zako-glimmer`: Muse Glimmer 1.5 (`30B`) dense `52L` `3:1` SWA-2048 / Global-NoPE GQA NVFP4 CUDA engine with `swa_ring_cap() = sliding_window + chunk_cap` ring-buffer sizing (preventing chunked-prefill overwrite), DFlash-2 `5L` speculative decoding (`glimmer_dflash2.cuh`), vision tower (`glimmer_vision.cuh`), and ZKIP UDS serving.
 
 ## Core CUDA Kernels
 
@@ -32,7 +32,7 @@ Zako separates inference into two layers: **native C++/CUDA engine binaries** (z
 - **Tier-0 VRAM / UMA Paged KV**: Eagerly allocated by default (`ZAKO_DYNAMIC_KV=0`) at engine load (`engine_iq_init.cuh` / `zako_gemma4_loader.cuh`) up to `max_seq`, indexed through `d_page_table` + `d_k_page_ptrs` / `d_v_page_ptrs`.
 - **Opt-In Dynamic KV Slab Grow & Idle Shrink (`ZAKO_DYNAMIC_KV=1`)**: Caps initial Tier-0 VRAM to `ZAKO_KV_MIN_WARM_SLABS * 16` pages (`default 2` slabs = `32` pages) and grows on demand via `cudaMallocAsync` (`cudaMemPoolAttrReleaseThreshold = 0`) with zero-copy `cudaHostAllocMapped` fallback. Idle slabs with `refcount == 0` past `ZAKO_KV_SHRINK_IDLE_SEC` (`default 60s`) are reclaimed via `cudaFreeAsync` + `cudaMemPoolTrimTo`, updating pre-allocated `d_k_page_ptrs`/`d_v_page_ptrs` in place with zero CUDA Graph invalidation and bounded physical page ID reuse (`kv_page_pool.hpp`).
 - **Tier-1 Host Spill Slabs (`PagedKvPool`, `kv_page_pool.hpp`)**: Dynamically allocated on demand in `slab_pages_` chunks guarded by `MemAvailableGuard` (`ZAKO_HOST_KV_CAP_MIB`, `ZAKO_HOST_KV_HEADROOM_MIB`).
-- **KeepL0 Mixed-Precision KV Protection (`--keep-l0-k` / `keep_l0_k`, arXiv:2612.38796)**: Opt-in static placement policy that keeps Layer 0 post-RoPE Keys (`K[0]`) in `BF16` across prefill and decode while leaving `V[0]` and all `l >= 1` layers quantized (`INT8`/`INT4`/`FP4`/`FP8`/`Turbo4`/`Turbo3`), using variable-stride paged slabs with one shared block table (`+H_KV * d * (2 - bytes_per_elem)` B/tok, e.g. `+1.79%` over FP8 at `L=28, H_KV=4, d=128`).
+- **KeepL0 Mixed-Precision KV Protection (`--keep-l0-k` / `keep_l0_k`, arXiv:2612.38796)**: Opt-in static placement policy keeping Layer 0 post-RoPE Keys (`K[0]`) in `BF16` on `zako-core`/`zako-lamq14` (`1×` Eq. (8) delta: `+H_KV * d * (2 - bytes_per_elem)` B/tok) and both `K[0]` + `V[0]` in `BF16` on `zako-gemma4`/`zako-glimmer` FP8 (`2×` delta via `keep_l0_v`), using variable-stride paged slabs with one shared block table.
 - **Prefix Caching (`radix_kv_tree.hpp`, `gemma4_prefix_cache.hpp`)**: Greedy-Dual-Size (GD-Size) leaf eviction weighted by recompute cost / page count + fork/end-only GDN checkpoint pruning.
 
 ## Open Engineering Tracks

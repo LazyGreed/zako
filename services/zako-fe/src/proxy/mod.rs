@@ -834,7 +834,7 @@ pub async fn handle_inference(
     // Parse protocol & normalize request payload into OpenAI format for translation routes.
     // Keep the single parsed OpenAI `Value` so routing/quota inspection avoids re-parsing
     // multi-megabyte multimodal JSON bodies multiple times on the hot path.
-    let (kind, requested_model, is_stream, upstream_path, mut forward_bytes, mut parsed_forward) =
+    let (kind, requested_model, is_stream, upstream_path, forward_bytes, parsed_forward) =
         if path == "/v1/messages" {
             let Ok(payload) = serde_json::from_slice::<Value>(&body_bytes) else {
                 return json_response(
