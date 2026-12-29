@@ -13,7 +13,7 @@
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/v1/chat/completions` | Chat inference (non-streaming & SSE `stream: true`), tool calls, reasoning effort, JSON/grammar constraints |
-| `POST` | `/v1/completions` | Legacy text completions (non-streaming & SSE `stream: true`; raw Gemma 4 IT prompts without `<|turn>`/`<bos>` auto-wrap in `<bos><|turn>model\n<|thought|>\n<thought|>{prompt}`) |
+| `POST` | `/v1/completions` | Legacy text completions (non-streaming & SSE `stream: true`; raw Gemma 4 IT prompts auto-wrap in model-turn framing) |
 | `POST` | `/v1/messages` | Anthropic Messages-compatible chat inference & SSE streaming (strips Claude Code `x-anthropic-billing-header` for prefix-cache hits; normalizes `max_tokens: 0` → `1`) |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token-count preflight (`{"input_tokens": N}`) |
 | `POST` | `/v1/responses` | OpenAI Responses-compatible inference & SSE streaming (`prompt_cache_key`, `reasoning.effort`, `text.format` JSON/schema, `reasoning` summary items, and `cached_tokens`/`reasoning_tokens` usage details) |
