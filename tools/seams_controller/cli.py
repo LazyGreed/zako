@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""CLI for the SEAMS Atomic Scope Controller wired to Zako."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+from .atomic import snapshot_workspace
+from .controller import ScopeController
+from .zako_client import ZakoClient, run_scope_reviewer
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    ctrl = ScopeController.from_workspace(Path(args.workspace))
+    ctrl.save_state(Path(args.state_dir))
+    print(json.dumps(ctrl.boundary_summary(), indent=2))
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    ctrl = ScopeController.load_state(Path(args.state_dir))
+    print(json.dumps(ctrl.boundary_summary(), indent=2))
+    return 0
+
+
+def _cmd_review(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    ctrl = ScopeController.load_state(state_dir)
+    report = Path(args.report).read_text(encoding="utf-8") if args.report else "No report provided."
+    client = ZakoClient(base_url=args.base_url, api_key=args.api_key)
+    prop = run_scope_reviewer(
+        client=client,
+        model=args.model,
+        boundary_summary=ctrl.boundary_summary(),
+        evolve_report=report,
+        controller_outcome={"status": "retained_cumulative"},
+        max_leaves=ctrl.config.max_expansions_per_review,
+        max_tokens=args.max_tokens,
+    )
+    res = ctrl.apply_reviewer_expansion(prop.leaf_ids, prop.reason)
+    ctrl.save_state(state_dir)
+    print(json.dumps({
+        "proposal": {"leaf_ids": prop.leaf_ids, "reason": prop.reason},
+        "applied": {"admitted": res.admitted, "rejected": res.rejected},
+        "usage": {
+            "prompt_tokens": prop.prompt_tokens,
+            "completion_tokens": prop.completion_tokens,
+            "cached_tokens": prop.cached_tokens,
+        },
+        "boundary": ctrl.boundary_summary(),
+    }, indent=2))
+    return 0
+
+
+def _cmd_smoke(args: argparse.Namespace) -> int:
+    """Live end-to-end smoke test: decompose seed harness -> probe -> evolve -> Zako Scope Reviewer."""
+    with tempfile.TemporaryDirectory(prefix="seams_smoke_") as tmp:
+        ws = Path(tmp) / "harness"
+        ws.mkdir()
+        (ws / "system_prompt.md").write_text("# Role\nBe concise.\n\n# Recovery\nRetry once.\n", encoding="utf-8")
+        (ws / "shell_tool.py").write_text("def run_cmd(cmd: str) -> str:\n    return cmd\n", encoding="utf-8")
+        (ws / "middleware.py").write_text("def on_stall(state: dict) -> str:\n    return 'continue'\n", encoding="utf-8")
+
+        ctrl = ScopeController.from_workspace(ws)
+        snap0 = snapshot_workspace(ws)
+
+        # Stage 2: Initial Probe admits prompt recovery, leaves middleware frozen
+        rec_id = "prompt:system_prompt.md#heading:recovery"
+        ctrl.record_probe_outcome([rec_id], paired_gain=2.5, hard_crash=False)
+        s0 = ctrl.finalize_initial_scope()
+
+        # Stage 3: Valid in-scope edit to Recovery section
+        (ws / "system_prompt.md").write_text(
+            "# Role\nBe concise.\n\n# Recovery\nRetry once and inspect stderr.\n", encoding="utf-8"
+        )
+        snap1 = snapshot_workspace(ws)
+        out1 = ctrl.verify_and_process_candidate(snap0, snap1, paired_gain=1.5)
+
+        # Live read-only Scope Reviewer call via Zako gateway
+        client = ZakoClient(base_url=args.base_url, api_key=args.api_key)
+        evolve_report = (
+            "Prompt recovery rules improved Pass@1 by +1.5pp, but trajectories still stall on long shell loops. "
+            "We need to inject stall recovery directly inside middleware `middleware:middleware.py#func:on_stall` "
+            "(currently frozen)."
+        )
+        prop = run_scope_reviewer(
+            client=client,
+            model=args.model,
+            boundary_summary=ctrl.boundary_summary(),
+            evolve_report=evolve_report,
+            controller_outcome={"iteration": out1.iteration, "accepted": out1.accepted, "paired_gain": out1.paired_gain},
+            max_leaves=ctrl.config.max_expansions_per_review,
+            max_tokens=args.max_tokens,
+        )
+        exp = ctrl.apply_reviewer_expansion(prop.leaf_ids, prop.reason)
+        print(json.dumps({
+            "model": args.model,
+            "s0": s0,
+            "iter1_accepted": out1.accepted,
+            "reviewer_proposal": {"leaf_ids": prop.leaf_ids, "reason": prop.reason},
+            "expansion_applied": {"admitted": exp.admitted, "rejected": exp.rejected},
+            "usage": {
+                "prompt_tokens": prop.prompt_tokens,
+                "completion_tokens": prop.completion_tokens,
+                "cached_tokens": prop.cached_tokens,
+            },
+            "boundary_after": ctrl.boundary_summary(),
+        }, indent=2))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="SEAMS Atomic Scope Controller CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init")
+    p_init.add_argument("--workspace", required=True)
+    p_init.add_argument("--state-dir", required=True)
+    p_init.set_defaults(func=_cmd_init)
+
+    p_stat = sub.add_parser("status")
+    p_stat.add_argument("--state-dir", required=True)
+    p_stat.set_defaults(func=_cmd_status)
+
+    p_rev = sub.add_parser("review")
+    p_rev.add_argument("--state-dir", required=True)
+    p_rev.add_argument("--model", default="qwen4-35b-a3b")
+    p_rev.add_argument("--report", default="")
+    p_rev.add_argument("--base-url", default="http://127.0.0.1:8990")
+    p_rev.add_argument("--api-key", default="")
+    p_rev.add_argument("--max-tokens", type=int, default=1024)
+    p_rev.set_defaults(func=_cmd_review)
+
+    p_sm = sub.add_parser("smoke")
+    p_sm.add_argument("--model", default="qwen4-35b-a3b")
+    p_sm.add_argument("--base-url", default="http://127.0.0.1:8990")
+    p_sm.add_argument("--api-key", default="")
+    p_sm.add_argument("--max-tokens", type=int, default=1024)
+    p_sm.set_defaults(func=_cmd_smoke)
+
+    ns = ap.parse_args(argv)
+    return ns.func(ns)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
