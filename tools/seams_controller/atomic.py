@@ -232,6 +232,14 @@ def diff_workspace(
         a_units = dict(_extract_units_for_file(rel, a_txt))
         ns = _infer_namespace(rel)
         matched_any = False
+        # If a modified Python file has a syntax error, attribute the breakage to its indexed leaves
+        if rel.endswith(".py") and list(a_units.keys()) == ["module:raw"]:
+            file_leaves = [cid for cid, comp in index.items() if comp.rel_path == rel]
+            if file_leaves:
+                for cid in file_leaves:
+                    modified_ids.append(cid)
+                    fps[cid] = (sha256_text(b_txt), sha256_text(a_txt))
+                continue
         for sel in sorted(set(b_units.keys()) | set(a_units.keys())):
             if b_units.get(sel) == a_units.get(sel):
                 continue

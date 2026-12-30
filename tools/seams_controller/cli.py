@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .atomic import snapshot_workspace
 from .controller import ScopeController
+from .evolve import TaskSpec, run_evolution_loop
 from .zako_client import ZakoClient, run_scope_reviewer
 
 
@@ -112,6 +113,54 @@ def _cmd_smoke(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def _cmd_evolve_smoke(args: argparse.Namespace) -> int:
+    """Live end-to-end paired-rollout evolution loop smoke test against Zako."""
+    with tempfile.TemporaryDirectory(prefix="seams_evolve_") as tmp:
+        ws = Path(tmp) / "harness"
+        st = Path(tmp) / "state"
+        ws.mkdir()
+        (ws / "system_prompt.md").write_text(
+            "# Role\nYou solve coding and math tasks.\n\n"
+            "# OutputFormat\nAnswer briefly.\n",
+            encoding="utf-8",
+        )
+        (ws / "middleware.py").write_text("def on_stall(state: dict) -> str:\n    return 'continue'\n", encoding="utf-8")
+
+        ctrl = ScopeController.from_workspace(ws)
+        ctrl.record_probe_outcome(["prompt:system_prompt.md#heading:outputformat"], paired_gain=1.0)
+        ctrl.finalize_initial_scope()
+
+        tasks = [
+            TaskSpec(
+                task_id="arith_tag",
+                prompt="Compute 17 * 23 and wrap ONLY the final integer in <ans>...</ans> tags.",
+                expected_substr="<ans>391</ans>",
+            ),
+            TaskSpec(
+                task_id="hex_tag",
+                prompt="Convert decimal 255 to uppercase hexadecimal without 0x prefix and wrap in <ans>...</ans>.",
+                expected_substr="<ans>FF</ans>",
+            ),
+        ]
+        client = ZakoClient(base_url=args.base_url, api_key=args.api_key)
+        summary = run_evolution_loop(
+            workspace=ws,
+            controller=ctrl,
+            tasks=tasks,
+            client=client,
+            model=args.model,
+            reviewer_model=args.reviewer_model or args.model,
+            iterations=args.iterations,
+            concurrency=args.concurrency,
+            review_interval=args.review_interval,
+            max_tokens=args.max_tokens,
+            state_dir=st,
+        )
+        print(json.dumps(summary.to_dict(), indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="SEAMS Atomic Scope Controller CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -140,6 +189,18 @@ def main(argv: list[str] | None = None) -> int:
     p_sm.add_argument("--api-key", default="")
     p_sm.add_argument("--max-tokens", type=int, default=1024)
     p_sm.set_defaults(func=_cmd_smoke)
+
+
+    p_ev = sub.add_parser("evolve-smoke")
+    p_ev.add_argument("--model", default="qwen4-35b-a3b")
+    p_ev.add_argument("--reviewer-model", default="")
+    p_ev.add_argument("--base-url", default="http://127.0.0.1:8990")
+    p_ev.add_argument("--api-key", default="")
+    p_ev.add_argument("--iterations", type=int, default=2)
+    p_ev.add_argument("--concurrency", type=int, default=4)
+    p_ev.add_argument("--review-interval", type=int, default=1)
+    p_ev.add_argument("--max-tokens", type=int, default=512)
+    p_ev.set_defaults(func=_cmd_evolve_smoke)
 
     ns = ap.parse_args(argv)
     return ns.func(ns)
