@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .atomic import diff_workspace, snapshot_workspace
+from .atomic import _extract_markdown_sections, _infer_namespace, diff_workspace, snapshot_workspace
 from .controller import CandidateOutcome, ExpansionResult, ScopeController
 from .zako_client import ExpansionProposal, ZakoClient, run_scope_reviewer
 
@@ -120,10 +120,40 @@ def check_python_syntax_crash(before: dict[str, str], after: dict[str, str]) -> 
     return sorted(broken)
 
 
-def build_variant_system_prompt(snapshot: dict[str, str]) -> str:
-    """Assemble harness prompt instructions from tracked Markdown files in snapshot."""
-    parts = [snapshot[k].strip() for k in sorted(snapshot.keys()) if k.endswith(".md") and snapshot[k].strip()]
-    return "\n\n".join(parts) if parts else "You are a precise assistant. Follow instructions carefully."
+def build_variant_system_prompt(
+    snapshot: dict[str, str],
+    editable_ids: set[str] | None = None,
+) -> str:
+    """Assemble harness prompt instructions from tracked Markdown files in snapshot.
+
+    When `editable_ids` is provided, frozen/fixed sections are placed FIRST in stable
+    sorted order and active/probationary mutable sections are placed LAST so `base` and
+    `cand` paired rollouts share the longest possible KV prefix on Zako's radix cache.
+    """
+    if editable_ids is None:
+        parts = [snapshot[k].strip() for k in sorted(snapshot.keys()) if k.endswith(".md") and snapshot[k].strip()]
+        return "\n\n".join(parts) if parts else "You are a precise assistant. Follow instructions carefully."
+
+    frozen_parts: list[str] = []
+    mutable_parts: list[str] = []
+    for rel in sorted(snapshot.keys()):
+        if not rel.endswith(".md"):
+            continue
+        text = snapshot[rel]
+        if not text.strip():
+            continue
+        ns = _infer_namespace(rel)
+        for selector, chunk in _extract_markdown_sections(text):
+            cleaned = chunk.strip()
+            if not cleaned:
+                continue
+            cid = f"{ns}:{rel}#{selector}"
+            if cid in editable_ids:
+                mutable_parts.append(cleaned)
+            else:
+                frozen_parts.append(cleaned)
+    combined = frozen_parts + mutable_parts
+    return "\n\n".join(combined) if combined else "You are a precise assistant. Follow instructions carefully."
 
 
 def _extract_usage_tokens(resp: dict[str, Any]) -> tuple[int, int]:
@@ -146,11 +176,12 @@ def evaluate_paired_rollouts(
     concurrency: int = 4,
     max_tokens: int = 512,
     temperature: float = 0.0,
+    editable_ids: set[str] | None = None,
 ) -> PairedEvalReport:
     """Run concurrent paired base vs. candidate rollouts over the Zako gateway."""
     t0 = time.perf_counter()
-    base_sys = build_variant_system_prompt(before_snapshot)
-    cand_sys = build_variant_system_prompt(after_snapshot)
+    base_sys = build_variant_system_prompt(before_snapshot, editable_ids=editable_ids)
+    cand_sys = build_variant_system_prompt(after_snapshot, editable_ids=editable_ids)
 
     def _run_one(variant: str, sys_prompt: str, task: TaskSpec) -> tuple[str, str, bool, int, int, str | None]:
         try:
@@ -326,6 +357,7 @@ def run_evolution_loop(
             tasks=tks,
             concurrency=concurrency,
             max_tokens=max_tokens,
+            editable_ids=controller.editable_ids(),
         )
     if reviewer is None and client is not None:
         reviewer = lambda bnd, rep, out: run_scope_reviewer(

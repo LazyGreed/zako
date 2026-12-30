@@ -11,6 +11,8 @@ from pathlib import Path
 from .atomic import snapshot_workspace
 from .controller import ScopeController
 from .evolve import TaskSpec, run_evolution_loop
+from .probe import run_initial_probe
+from .tasks import get_default_tasks
 from .zako_client import ZakoClient, run_scope_reviewer
 
 
@@ -161,6 +163,102 @@ def _cmd_evolve_smoke(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def _cmd_probe(args: argparse.Namespace) -> int:
+    ws = Path(args.workspace)
+    st = Path(args.state_dir)
+    ctrl = ScopeController.from_workspace(ws)
+    client = ZakoClient(base_url=args.base_url, api_key=args.api_key)
+    tasks = get_default_tasks()[: args.num_tasks]
+    summary = run_initial_probe(
+        workspace=ws,
+        controller=ctrl,
+        tasks=tasks,
+        client=client,
+        model=args.model,
+        max_attempts_per_component=args.max_attempts,
+        max_components=args.max_components,
+        concurrency=args.concurrency,
+        max_tokens=args.max_tokens,
+        state_dir=st,
+    )
+    print(json.dumps(summary.to_dict(), indent=2))
+    return 0
+
+
+def _cmd_bench_evolve(args: argparse.Namespace) -> int:
+    """Run Stage 2 probe (optional) + Stage 3 8-task SEAMS evolution benchmark against Zako."""
+    with tempfile.TemporaryDirectory(prefix="seams_bench_") as tmp:
+        ws = Path(tmp) / "harness"
+        st = Path(tmp) / "state"
+        ws.mkdir()
+        (ws / "system_prompt.md").write_text(
+            "# Role\n"
+            "You are a precise software engineering and mathematics verification agent. "
+            "Always follow all constraints, preserve exact formatting, and verify intermediate calculations "
+            "carefully before producing the final answer.\n\n"
+            "# Constraints\n"
+            "Never fabricate outputs. Do not include markdown fences inside <ans>...</ans> tags. "
+            "Always emit the exact requested delimiter.\n\n"
+            "# Verification\n"
+            "Check your answer once.\n\n"
+            "# OutputFormat\n"
+            "Wrap the final answer in <ans>...</ans>.\n",
+            encoding="utf-8",
+        )
+        (ws / "middleware.py").write_text(
+            "def on_stall(state: dict) -> str:\n    return 'continue'\n",
+            encoding="utf-8",
+        )
+
+        ctrl = ScopeController.from_workspace(ws)
+        client = ZakoClient(base_url=args.base_url, api_key=args.api_key)
+        tasks = get_default_tasks()
+        probe_summary = None
+        if args.run_probe:
+            probe_summary = run_initial_probe(
+                workspace=ws,
+                controller=ctrl,
+                tasks=tasks[:4],
+                client=client,
+                model=args.model,
+                max_attempts_per_component=1,
+                max_components=args.max_probe_components,
+                concurrency=args.concurrency,
+                max_tokens=args.max_tokens,
+                state_dir=st,
+            )
+            if not ctrl.editable_ids():
+                ctrl.components["prompt:system_prompt.md#heading:verification"].state = "active"
+        else:
+            ctrl.record_probe_outcome(["prompt:system_prompt.md#heading:verification"], paired_gain=1.0)
+            ctrl.finalize_initial_scope()
+
+        evo_summary = run_evolution_loop(
+            workspace=ws,
+            controller=ctrl,
+            tasks=tasks,
+            client=client,
+            model=args.model,
+            reviewer_model=args.reviewer_model or args.model,
+            iterations=args.iterations,
+            concurrency=args.concurrency,
+            review_interval=args.review_interval,
+            max_tokens=args.max_tokens,
+            state_dir=st,
+        )
+        payload = {
+            "probe": probe_summary.to_dict() if probe_summary is not None else None,
+            "evolution": evo_summary.to_dict(),
+        }
+        if args.output:
+            out_path = Path(args.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(payload, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="SEAMS Atomic Scope Controller CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -201,6 +299,34 @@ def main(argv: list[str] | None = None) -> int:
     p_ev.add_argument("--review-interval", type=int, default=1)
     p_ev.add_argument("--max-tokens", type=int, default=512)
     p_ev.set_defaults(func=_cmd_evolve_smoke)
+
+
+    p_pr = sub.add_parser("probe")
+    p_pr.add_argument("--workspace", required=True)
+    p_pr.add_argument("--state-dir", required=True)
+    p_pr.add_argument("--model", default="qwen4-35b-a3b")
+    p_pr.add_argument("--base-url", default="http://127.0.0.1:8990")
+    p_pr.add_argument("--api-key", default="")
+    p_pr.add_argument("--max-attempts", type=int, default=2)
+    p_pr.add_argument("--max-components", type=int, default=None)
+    p_pr.add_argument("--num-tasks", type=int, default=4)
+    p_pr.add_argument("--concurrency", type=int, default=4)
+    p_pr.add_argument("--max-tokens", type=int, default=512)
+    p_pr.set_defaults(func=_cmd_probe)
+
+    p_be = sub.add_parser("bench-evolve")
+    p_be.add_argument("--model", default="qwen4-35b-a3b")
+    p_be.add_argument("--reviewer-model", default="gemma-4-26b-a4b-it")
+    p_be.add_argument("--base-url", default="http://127.0.0.1:8990")
+    p_be.add_argument("--api-key", default="")
+    p_be.add_argument("--run-probe", action="store_true")
+    p_be.add_argument("--max-probe-components", type=int, default=3)
+    p_be.add_argument("--iterations", type=int, default=3)
+    p_be.add_argument("--concurrency", type=int, default=8)
+    p_be.add_argument("--review-interval", type=int, default=1)
+    p_be.add_argument("--max-tokens", type=int, default=512)
+    p_be.add_argument("--output", default="")
+    p_be.set_defaults(func=_cmd_bench_evolve)
 
     ns = ap.parse_args(argv)
     return ns.func(ns)

@@ -12,9 +12,12 @@ from tools.seams_controller.evolve import (
     TaskPairResult,
     TaskSpec,
     _parse_edit_json,
+    build_variant_system_prompt,
     restore_workspace,
     run_evolution_loop,
 )
+from tools.seams_controller.probe import run_initial_probe
+from tools.seams_controller.tasks import get_default_tasks
 from tools.seams_controller.zako_client import ExpansionProposal, _parse_expansion_json
 
 
@@ -206,6 +209,66 @@ class TestSeamsController(unittest.TestCase):
             self.assertEqual(ctrl.components[c_mw].state, "frozen")
             self.assertIn("return False", (ws / "middleware.py").read_text(encoding="utf-8"))
             self.assertTrue((st / "atomic_leaves.json").exists())
+            self.assertTrue((st / "modification_boundary.json").exists())
+
+
+    def test_prefix_cache_prompt_ordering(self) -> None:
+        snap = {
+            "prompt.md": "# MutableFirst\nEdit me.\n\n# FrozenSecond\nKeep me stable.\n",
+        }
+        editable = {"prompt:prompt.md#heading:mutablefirst"}
+        ordered = build_variant_system_prompt(snap, editable_ids=editable)
+        self.assertLess(ordered.index("# FrozenSecond"), ordered.index("# MutableFirst"))
+        # Backward compatibility when editable_ids is None
+        legacy = build_variant_system_prompt(snap)
+        self.assertLess(legacy.index("# MutableFirst"), legacy.index("# FrozenSecond"))
+
+    def test_stage2_initial_prober_and_tasks(self) -> None:
+        tasks = get_default_tasks()
+        self.assertEqual(len(tasks), 8)
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            st = Path(tmp) / "state"
+            ws.mkdir()
+            self._make_seed(ws)
+            ctrl = ScopeController.from_workspace(ws)
+            c_rec = "prompt:prompt.md#heading:recovery"
+            c_mw = "middleware:middleware.py#func:check_stall"
+
+            def fake_proposer(cid: str, snap: dict[str, str], fb: str) -> tuple[dict[str, str], str]:
+                if cid == c_rec:
+                    return {"prompt.md": "# Role\nBase role.\n\n# Recovery\nImproved recovery.\n"}, "probe rec"
+                if cid == c_mw:
+                    return {"middleware.py": "def check_stall( -> broken\n"}, "probe broken mw"
+                return {}, "skip"
+
+            def fake_eval(bef: dict[str, str], aft: dict[str, str], tks: list[TaskSpec]) -> PairedEvalReport:
+                return PairedEvalReport(
+                    base_passed=1,
+                    cand_passed=2,
+                    total=2,
+                    paired_gain_pp=50.0,
+                    hard_crash=False,
+                    infra_invalid=False,
+                    tasks=[],
+                    wall_s=0.01,
+                )
+
+            summary = run_initial_probe(
+                workspace=ws,
+                controller=ctrl,
+                tasks=tasks[:2],
+                max_attempts_per_component=1,
+                state_dir=st,
+                proposer=fake_proposer,
+                evaluator=fake_eval,
+            )
+            self.assertIn(c_rec, summary.admitted_s0)
+            self.assertIn(c_mw, summary.fixed_components)
+            self.assertEqual(ctrl.components[c_rec].state, "active")
+            self.assertEqual(ctrl.components[c_mw].state, "fixed")
+            self.assertIn("Base recovery.", (ws / "prompt.md").read_text(encoding="utf-8"))
+            self.assertIn("return False", (ws / "middleware.py").read_text(encoding="utf-8"))
             self.assertTrue((st / "modification_boundary.json").exists())
 
 
