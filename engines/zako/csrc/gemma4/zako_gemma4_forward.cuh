@@ -23,6 +23,32 @@ inline int gemma4_moe_tc_mode() {
     return mode;
 }
 
+inline int gemma4_device_sm_major() {
+    static const int sm_major = []() {
+        int dev = 0;
+        int major = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return 0;
+        return major;
+    }();
+    return sm_major;
+}
+
+inline bool gemma4_moe_mxf4_supported() {
+    if (gemma4_moe_tc_mode() != 3) return false;
+    static const bool supported = []() {
+        const int major = gemma4_device_sm_major();
+        if (major >= 12) return true;
+        std::fprintf(
+            stderr,
+            "[gemma4] WARNING: ZAKO_GEMMA4_MOE_TC=3 requires SM120+ (Blackwell), detected sm_%d; falling back to m16n8k16 TC kernel.\n",
+            major
+        );
+        return false;
+    }();
+    return supported;
+}
+
 inline bool gemma4_moe_tc_enabled_for_batch(int B) {
     const int mode = gemma4_moe_tc_mode();
     if (mode == 0) return false;
@@ -814,7 +840,7 @@ inline void Gemma4Engine::forward_device(
                     constexpr int kTcWarps = 4;
                     dim3 g_gu((cfg.moe_intermediate_size + kTcWarps * 16 - 1) / (kTcWarps * 16), cfg.num_experts);
                     dim3 g_dn((D + kTcWarps * 16 - 1) / (kTcWarps * 16), cfg.num_experts);
-                    if (gemma4_moe_tc_mode() == 3 && (D % 64 == 0) && (cfg.moe_intermediate_size % 64 == 0)) {
+                    if (gemma4_moe_mxf4_supported() && (D % 64 == 0) && (cfg.moe_intermediate_size % 64 == 0)) {
                         moe_nvfp4_grouped_gate_up_geglu_mxf4_kernel<<<g_gu, kTcWarps * 32, 0, stream>>>(
                             d_h_norm, d_exp_counts, d_exp_offsets, d_exp_slots,
                             dl.d_exp_gate_p, dl.d_exp_gate_s, dl.d_exp_gate_igs,

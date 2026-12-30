@@ -546,19 +546,35 @@ impl StreamedToolCallAcc {
             let slot = &mut self.slots[idx];
             if let Some(id) = item.get("id").and_then(Value::as_str) {
                 if !id.is_empty() {
-                    slot.id = id.to_string();
+                    self.total_bytes = self.total_bytes.saturating_sub(slot.id.len());
+                    slot.id.clear();
+                    let rem = MAX_CONTENT_BYTES.saturating_sub(self.total_bytes);
+                    if rem > 0 {
+                        push_capped(&mut slot.id, id, rem);
+                        self.total_bytes += slot.id.len();
+                    }
                 }
             }
             if let Some(kind) = item.get("type").and_then(Value::as_str) {
                 if !kind.is_empty() {
-                    slot.kind = kind.to_string();
+                    self.total_bytes = self.total_bytes.saturating_sub(slot.kind.len());
+                    slot.kind.clear();
+                    let rem = MAX_CONTENT_BYTES.saturating_sub(self.total_bytes);
+                    if rem > 0 {
+                        push_capped(&mut slot.kind, kind, rem);
+                        self.total_bytes += slot.kind.len();
+                    }
                 }
             }
             if let Some(func) = item.get("function") {
                 if let Some(name) = func.get("name").and_then(Value::as_str) {
                     if !name.is_empty() {
-                        slot.name.push_str(name);
-                        self.total_bytes += name.len();
+                        let rem = MAX_CONTENT_BYTES.saturating_sub(self.total_bytes);
+                        if rem > 0 {
+                            let before = slot.name.len();
+                            push_capped(&mut slot.name, name, before + rem);
+                            self.total_bytes += slot.name.len() - before;
+                        }
                     }
                 }
                 if let Some(args) = func.get("arguments").and_then(Value::as_str) {
@@ -886,6 +902,21 @@ mod tests {
         assert_eq!(row.status, "error");
         assert_eq!(row.http_status, Some(400));
         assert!(row.response_content.contains("does not support audio input"));
+    }
+
+    #[test]
+    fn streamed_tool_calls_caps_id_kind_and_name_within_budget() {
+        let mut acc = StreamedToolCallAcc::default();
+        let huge = "x".repeat(MAX_CONTENT_BYTES * 2);
+        acc.push_deltas(&[serde_json::json!({
+            "index": 0,
+            "id": huge,
+            "type": huge,
+            "function": { "name": huge, "arguments": huge }
+        })]);
+        assert!(acc.total_bytes <= MAX_CONTENT_BYTES);
+        let slot = &acc.slots[0];
+        assert!(slot.id.len() + slot.kind.len() + slot.name.len() + slot.arguments.len() <= MAX_CONTENT_BYTES);
     }
 
     #[test]

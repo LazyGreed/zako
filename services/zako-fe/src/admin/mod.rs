@@ -2163,8 +2163,8 @@ pub fn handle_admin_route_with_peer(
         };
         let keep_l0_k = body.get("keep_l0_k").and_then(Value::as_bool).unwrap_or(false);
         let keep_l0_v = body.get("keep_l0_v").and_then(Value::as_bool).unwrap_or(false);
-        let l0_factor = if keep_l0_k && kv_bytes < 2.0 {
-            if keep_l0_v { 2.0 } else { 1.0 }
+        let l0_factor = if kv_bytes < 2.0 {
+            (keep_l0_k as u8 + keep_l0_v as u8) as f64
         } else {
             0.0
         };

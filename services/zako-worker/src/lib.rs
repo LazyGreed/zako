@@ -16,7 +16,7 @@ pub use domain::{
     WorkerResult, WORKER_SECRET_HEADER,
 };
 pub use engine::{
-    build_engine_args, build_engine_args_in, ensure_engine_alive, EngineEvent, EngineHandle,
+    build_engine_args, validate_draft_len, build_engine_args_in, ensure_engine_alive, EngineEvent, EngineHandle,
 };
 pub use http::{
     build_router, parse_max_body_bytes, resolve_sampling, resolve_sampling_for_mode,

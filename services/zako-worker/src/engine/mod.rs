@@ -1240,6 +1240,47 @@ impl EngineHandle {
 
 /// Build CLI arguments for spawning an engine subprocess, resolving logical model names
 /// against `models_dir` and using `--model-dir` / `--spec-mode` for `zako-lamq14`.
+pub fn validate_draft_len(engine_bin: &Path, entry: &ModelPoolEntry) -> Result<(), WorkerError> {
+    let Some(draft_len) = entry.draft_len else {
+        return Ok(());
+    };
+    if draft_len == 0 {
+        return Ok(());
+    }
+    let bin_name = engine_bin
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let is_lamq14 = entry.is_lamq14() || bin_name.to_ascii_lowercase().contains("lamq14");
+    if is_lamq14 {
+        if matches!(draft_len, 4 | 8 | 12 | 16) {
+            return Ok(());
+        }
+        return Err(WorkerError::BadRequest(format!(
+            "unsupported draft_len {draft_len} for zako-lamq14 (supported: 0, 4, 8, 12, 16)"
+        )));
+    }
+    if bin_name.contains("zako-core") {
+        if (2..=8).contains(&draft_len) {
+            return Ok(());
+        }
+        return Err(WorkerError::BadRequest(format!(
+            "unsupported draft_len {draft_len} for zako-core (supported: 0 or 2..=8)"
+        )));
+    }
+    if bin_name.contains("zako-gemma4") {
+        if (1..=16).contains(&draft_len) {
+            return Ok(());
+        }
+        return Err(WorkerError::BadRequest(format!(
+            "unsupported draft_len {draft_len} for zako-gemma4 (supported: 0 or 1..=16)"
+        )));
+    }
+    Err(WorkerError::BadRequest(format!(
+        "draft_len {draft_len} is not supported by engine '{bin_name}'"
+    )))
+}
+
 pub fn build_engine_args_in(
     engine_bin: &Path,
     entry: &ModelPoolEntry,
@@ -1429,6 +1470,7 @@ fn spawn_engine_child(
             .env("ZAKO_BATCH_INTERACTIVE_PREFILL_DECODE_MS", "150")
             .env_remove("ZAKO_CHUNKED_PREFILL_TOKENS");
     }
+    validate_draft_len(engine_bin, entry)?;
     for arg in build_engine_args(engine_bin, entry, uds_path) {
         cmd.arg(arg);
     }
@@ -1697,4 +1739,28 @@ mod tests {
         srv.await.unwrap();
         let _ = std::fs::remove_file(&sock_path);
     }
+
+    #[test]
+    fn validate_draft_len_enforces_per_engine_bounds() {
+        let mut entry: ModelPoolEntry = serde_json::from_str(r#"{"model_id":"test"}"#).unwrap();
+        entry.draft_len = Some(8);
+        assert!(validate_draft_len(Path::new("/bin/zako-lamq14"), &entry).is_ok());
+        assert!(validate_draft_len(Path::new("/bin/zako-core"), &entry).is_ok());
+        assert!(validate_draft_len(Path::new("/bin/zako-gemma4"), &entry).is_ok());
+        assert!(validate_draft_len(Path::new("/bin/zako-glimmer"), &entry).is_err());
+
+        entry.draft_len = Some(6);
+        assert!(validate_draft_len(Path::new("/bin/zako-lamq14"), &entry).is_err());
+        assert!(validate_draft_len(Path::new("/bin/zako-core"), &entry).is_ok());
+
+        entry.draft_len = Some(12);
+        assert!(validate_draft_len(Path::new("/bin/zako-lamq14"), &entry).is_ok());
+        assert!(validate_draft_len(Path::new("/bin/zako-core"), &entry).is_err());
+        assert!(validate_draft_len(Path::new("/bin/zako-gemma4"), &entry).is_ok());
+
+        entry.draft_len = Some(0);
+        assert!(validate_draft_len(Path::new("/bin/zako-lamq14"), &entry).is_ok());
+        assert!(validate_draft_len(Path::new("/bin/zako-glimmer"), &entry).is_ok());
+    }
+
 }
